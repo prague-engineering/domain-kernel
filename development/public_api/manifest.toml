@@ -7,6 +7,7 @@ python = ["3.13", "3.14"]
 returned = ["JsonSchemaDocument", "JsonSchemaProjection", "LinkmlProjection", "RdfDocument", "RdfProjection", "ProjectionAssessment", "ModelDraft","ReviewImpact","ReviewClosure","ScopedReview","DiscoveryScope","DiscoveryOutcome","ReviewGap","ProposalValidator", "DiscoveryInput", "ValidatedBatch", "EvidenceReader", "DefinitionSupport", "SupportDecision", "Model", "Project", "DomainModelBundle", "ProjectInfo", "ReviewCase", "ReviewReceipt",
     "PreparedPublication", "Candidate", "Approval", "ModelInfo", "ModelContent", "ConfigurationReport", "ConfigurationSetting", "DatabaseInspection"]
 checked_alpha = [
+    "evaluation",
     "DataAccess",
     "DataAction",
     "DataAuthority",
@@ -94,6 +95,7 @@ sharepoint = ["SharePointReaderAdapter"]
 
 # Every script listed here runs in the named installation profile.
 [runners]
+evaluation = "core"
 release = "core"
 authoring = "core"
 review = "core"
@@ -120,6 +122,13 @@ pipeline = "core"
 "Model.record_decision" = "await(*, case: ReviewCase | None=None, decision: ReviewAction | None=None, preview: ReviewImpact | None=None, assessments: Sequence[ImpactAssessment]=(), idempotency_key: str | None=None) -> ReviewReceipt"
 "Project.get_source" = "await(*, name: str | None=None, source_id: SourceId | None=None) -> Source"
 "ReviewCase.same_as" = "call(*, definition: Definition | None=None, local_definition: Definition | None=None, reference_definition: ReferenceDefinition | None=None, reason: str) -> MapToDefinition | MapToReference"
+
+[journeys.cases]
+primary = "evaluation.EvaluationCase.prepare"
+consumer = "evaluation.cases"
+lifecycle = "Authorize all pinned sources, prepare a reader input and bind private expectations separately."
+errors = ["PermissionError", "ValueError", "TypeError"]
+advanced = { "evaluation.Expectations.bind" = "Verify questions and evidence against a prepared case.", "evaluation.BoundExpectations.manifest" = "Associate an exact answer key with a case and input revision." }
 
 [journeys.attribution]
 primary = "AuthorizationPolicy"
@@ -277,7 +286,6 @@ ontology_inspection = { owner = 96, consumer = "ontology.inspect", target = "Ope
 pack_authoring = { owner = 124, consumer = "packs.authoring", target = "Author and curate drafts, compare versions, register and retrieve an exact pack for detached use" }
 ontology_conversion = { owner = 125, consumer = "ontology.conversion", target = "Seed a model draft from selected asserted OWL terms and inspect its mapping report before adoption" }
 pack_upgrade = { owner = 126, consumer = "packs.upgrade", target = "Propose, review and recalculate scoped reference pack changes, resolve alignments and preserve published releases" }
-cases = { owner = 88, consumer = "evaluation.cases", target = "Reusable cases and blinded inputs" }
 scoring = { owner = 89, consumer = "evaluation.score", target = "Meaning-preserving evaluation alternatives" }
 evaluation = { owner = 90, consumer = "evaluation.compare", target = "Installed evaluation and replay" }
 tutorial = { owner = 97, consumer = "tutorial.journey", target = "Genuine notebook and advanced interoperability tour" }
@@ -398,6 +406,7 @@ experimental = [
     "reason_ontology", "slice_model",
 ]
 alpha = [
+    "evaluation",
     "DataAccess",
     "DataAction",
     "DataAuthority",
