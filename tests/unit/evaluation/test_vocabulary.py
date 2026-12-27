@@ -18,29 +18,41 @@ _QUANTITY = dk.DefinitionId(value="quantity")
 _SUPPLIER = dk.DefinitionId(value="supplier")
 
 
-def workflow(*, exception: bool) -> dk.ProcessDefinition:
+def workflow(*, exception: bool, guard: dk.Condition | None = None) -> dk.ProcessDefinition:
     buyer = dk.Role(name="buyer", meaning="Checks the shipping advice.")
-    check = dk.Activity(name="check", roles=(buyer,), inputs=(_ORDER,))
+    check = dk.Activity(
+        name="check",
+        roles=(buyer,),
+        inputs=(_ORDER,),
+        decision=dk.DefinitionId(value="alert") if guard else None,
+    )
     start = dk.Event(name="received", kind=dk.EventKind.START)
     end = dk.Event(name="received-goods", kind=dk.EventKind.END)
     gateway = dk.Gateway(
         name="review", kind=dk.GatewayKind.EXCLUSIVE, direction=dk.GatewayDirection.SPLIT
     )
-    missing = dk.Condition(
+    missing = guard or dk.Condition(
         name="missing", expression="Supplier missing", description="The supplier is unknown."
     )
-    flows = [
-        dk.Flow(name="start", source=start, target=check),
-        dk.Flow(name="verify", source=check, target=gateway),
-        dk.Flow(
-            name="repeat",
-            source=gateway,
-            target=check,
-            kind=dk.FlowKind.CONDITIONAL,
-            condition=missing,
-        ),
-        dk.Flow(name="finish", source=gateway, target=end, kind=dk.FlowKind.DEFAULT),
-    ]
+    activities = [check]
+    flows = [dk.Flow(name="start", source=start, target=check)]
+    if guard is not None:
+        confirm = dk.Activity(name="confirm", decision=dk.DefinitionId(value="confirm-alert"))
+        activities.append(confirm)
+        flows.append(dk.Flow(name="consult", source=check, target=confirm))
+    flows.extend(
+        (
+            dk.Flow(name="verify", source=activities[-1], target=gateway),
+            dk.Flow(
+                name="repeat",
+                source=gateway,
+                target=check,
+                kind=dk.FlowKind.CONDITIONAL,
+                condition=missing,
+            ),
+            dk.Flow(name="finish", source=gateway, target=end, kind=dk.FlowKind.DEFAULT),
+        )
+    )
     events = [start, end]
     if exception:
         failure = dk.Event(name="failure", kind=dk.EventKind.EXCEPTION)
@@ -53,7 +65,7 @@ def workflow(*, exception: bool) -> dk.ProcessDefinition:
         )
     return dk.ProcessDefinition(
         roles=(buyer,),
-        activities=(check,),
+        activities=activities,
         conditions=(missing,),
         events=events,
         gateways=(gateway,),
@@ -287,6 +299,9 @@ def test_nested_changes_affect_grading_only(
     assert {body.kind for body in mutations.values()} == set(dk.DefinitionKind)
     for name, changed in mutations.items():
         scope = bodies
+        if name == "supplied_by":
+            # Compare directions without a rule that requires the original source.
+            scope = {slot: bodies[slot] for slot in ("order", "supplier", "supplied_by")}
         if name in {"units", "module"}:
             diagnostic = "ontology_term_missing" if name == "module" else "quantity"
             with pytest.raises(ValueError, match=diagnostic):
@@ -319,6 +334,116 @@ def test_ordered_decision_rows_have_an_independent_wire_vector(key: ev.Expectati
     assert updated.serialize() == reversed_bytes
     assert updated.digest == digest(reversed_bytes)
     assert updated.digest != initial.digest
+
+
+def test_shared_guard_keeps_its_decision_across_reopening(
+    key: ev.Expectations, prepared: ev.PreparedCase
+) -> None:
+    def bind(*, selected: str) -> ev.BoundExpectations:
+        tables = {"alert": decision(), "confirm-alert": decision()}
+        guard = tables[selected].conditions[0]
+        return model(
+            key=key,
+            bodies={
+                **tables,
+                "order": dk.ConceptDefinition(),
+                "flow": workflow(exception=False, guard=guard),
+            },
+        ).bind(case=prepared)
+
+    original = bind(selected="alert")
+    other = bind(selected="confirm-alert")
+    assert original.digest != other.digest
+    assert original.serialize() == bind(selected="alert").serialize()
+    for bound, selected in ((original, "alert"), (other, "confirm-alert")):
+        reopened = ev.BoundExpectations.deserialize(payload=bound.serialize())
+        slots = reopened.expectations.alternatives[0].slots
+        process = next(slot.body for slot in slots if slot.id.value == "flow")
+        assert isinstance(process, dk.ProcessDefinition)
+        (guard,) = process.conditions
+        assert [flow.condition_id for flow in process.flows if flow.condition_id] == [guard.id]
+        tables = {
+            slot.id.value: slot.body
+            for slot in slots
+            if isinstance(slot.body, dk.BusinessDecisionDefinition)
+        }
+        assert [name for name, table in tables.items() if guard in table.conditions] == [selected]
+        assert tables[selected].rules[0].condition_ids == (guard.id,)
+        assert reopened.manifest(case=prepared) == bound.manifest(case=prepared)
+
+
+@pytest.mark.parametrize("ambiguous", [False, True], ids=["unbound", "ambiguous"])
+def test_symbolic_guard_requires_one_matching_decision(
+    key: ev.Expectations, *, ambiguous: bool
+) -> None:
+    table = decision()
+    guard = (table if ambiguous else decision()).conditions[0]
+    with pytest.raises(ValueError, match="unbound_condition"):
+        _ = model(
+            key=key,
+            bodies={
+                "order": dk.ConceptDefinition(),
+                "alert": table,
+                "confirm-alert": table,
+                "flow": workflow(exception=False, guard=guard),
+            },
+        )
+
+
+@pytest.mark.parametrize("conditional", [False, True], ids=["unconditional", "conditional"])
+def test_rule_requires_its_relationship_source(key: ev.Expectations, *, conditional: bool) -> None:
+    bodies = vocabulary()
+    rule = bodies["rule"]
+    assert isinstance(rule, dk.RuleDefinition)
+    assert rule.cardinality is not None
+    if not conditional:
+        bodies["rule"] = replace(rule, cardinality=replace(rule.cardinality, when=None))
+    bodies["supplied_by"] = changes(bodies)["supplied_by"]
+    with pytest.raises(ValueError, match="invalid_rule_binding"):
+        _ = model(key=key, bodies=bodies)
+
+
+def test_rule_requires_a_compatible_trigger(key: ev.Expectations) -> None:
+    bodies = vocabulary()
+    rule = bodies["rule"]
+    assert isinstance(rule, dk.RuleDefinition)
+    assert rule.cardinality is not None
+    assert rule.cardinality.when is not None
+    trigger = replace(rule.cardinality.when, value=True)
+    bodies["rule"] = replace(rule, cardinality=replace(rule.cardinality, when=trigger))
+    with pytest.raises(ValueError, match="invalid_rule_binding"):
+        _ = model(key=key, bodies=bodies)
+
+
+@pytest.mark.parametrize(
+    ("membership", "code", "valid"),
+    [
+        (dk.ValueSetMembership.CLOSED, "kg", True),
+        (dk.ValueSetMembership.CLOSED, "unknown", False),
+        (dk.ValueSetMembership.OPEN, "unknown", True),
+    ],
+)
+def test_rule_respects_closed_and_open_vocabularies(
+    key: ev.Expectations, membership: dk.ValueSetMembership, code: str, *, valid: bool
+) -> None:
+    bodies = vocabulary()
+    order, rule, units = bodies["order"], bodies["rule"], bodies["units"]
+    assert isinstance(order, dk.ConceptDefinition)
+    assert isinstance(rule, dk.RuleDefinition)
+    assert rule.cardinality is not None
+    assert isinstance(units, dk.ValueSetDefinition)
+    unit = dk.AttributeDefinition.value_set(name="unit", value_set=dk.DefinitionId(value="units"))
+    bodies["order"] = replace(order, attributes=(*order.attributes, unit))
+    del bodies["quantity"], bodies["typed"]
+    bodies["units"] = replace(units, membership=membership)
+    trigger = dk.AttributeEquals(attribute=unit.id, value=code)
+    bodies["rule"] = replace(rule, cardinality=replace(rule.cardinality, when=trigger))
+    if valid:
+        result = model(key=key, bodies=bodies)
+        assert ev.Expectations.deserialize(payload=result.serialize()) == result
+    else:
+        with pytest.raises(ValueError, match="invalid_rule_binding"):
+            _ = model(key=key, bodies=bodies)
 
 
 def _nested(*, order: tuple[str, str]) -> dict[str, dk.DefinitionBody]:

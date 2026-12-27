@@ -16,7 +16,7 @@ from domain_kernel._evaluation.domain.sources import (
     Locator,
     Parser,
     SourcePin,
-    locate_line,
+    locate_lines,
 )
 from domain_kernel.shared.hashing import Hashing
 from domain_kernel.shared.validators.sequence_validation import SequenceValidation
@@ -159,5 +159,8 @@ class PreparedCase:
         """Capture an exact half-open character span for an authoring line label."""
         for source, text in zip(self.case.sources, self.input.sources, strict=True):
             if source.pin == pin:
-                return locate_line(pin=pin, parser=self.input.parser, text=text, line=line)
+                if type(line) is not int or line < 1:
+                    raise ValueError("Use a positive line number")
+                (record,) = locate_lines(pin=pin, parser=self.input.parser, text=text, lines={line})
+                return record
         raise ValueError("Unknown evidence source or revision")

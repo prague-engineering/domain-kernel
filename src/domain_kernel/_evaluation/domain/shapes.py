@@ -4,11 +4,13 @@ from collections.abc import Sequence
 from dataclasses import fields, replace
 
 from domain_kernel._evaluation.domain.codec import canonical
+from domain_kernel.modeling.domain.identifiers.condition_id import ConditionId
 from domain_kernel.shared.domain.codecs.record_restoration import RecordRestoration
 from domain_kernel.shared.domain.entities.activity import Activity
 from domain_kernel.shared.domain.entities.attribute_definition import AttributeDefinition
 from domain_kernel.shared.domain.entities.condition import Condition
 from domain_kernel.shared.domain.policies.local_parts_policy import LocalPartsPolicy
+from domain_kernel.shared.domain.policies.shape_binding_policy import ShapeBindingPolicy
 from domain_kernel.shared.domain.policies.shape_graph_validation_policy import (
     ShapeGraphValidationPolicy,
 )
@@ -120,19 +122,53 @@ def _declarations(*, body: DefinitionBody) -> DefinitionBody:
     return body
 
 
+def _guard_ids(
+    *, bodies: dict[DefinitionReference, DefinitionBody]
+) -> dict[DefinitionReference, dict[ConditionId, ConditionId]]:
+    """Resolve exact guards before replacing generated IDs. Slots are ordered by author name."""
+    positions = {ref: index for index, ref in enumerate(bodies)}
+    links: dict[DefinitionReference, dict[ConditionId, ConditionId]] = {}
+    for ref, process in bodies.items():
+        if not isinstance(process, ProcessDefinition):
+            continue
+        owners = ShapeBindingPolicy.guard_owners(process=process, bodies=bodies)
+        has_decision = any(activity.decision_id is not None for activity in process.activities)
+        for guard in process.conditions:
+            owner = owners.get(guard.id)
+            if owner is None:
+                if guard.input_ids:
+                    raise ValueError("Invalid expectation graph (unbound_condition)")
+                if has_decision:
+                    # Keep an independent guard distinct from same-position decision parts.
+                    links.setdefault(ref, {})[guard.id] = ConditionId(value=f"local-{guard.name}")
+                continue
+            shared = ConditionId(value=f"guard-{positions[owner]}-{guard.name}")
+            links.setdefault(ref, {})[guard.id] = shared
+            links.setdefault(owner, {})[guard.id] = shared
+    return links
+
+
 def normalize_bodies(
     *, supplied: dict[DefinitionReference, DefinitionBody]
 ) -> dict[DefinitionReference, DefinitionBody]:
     """Qualify all edges before replacing generated IDs with their canonical positions."""
-    bodies = {key: _declarations(body=value) for key, value in supplied.items()}
-    issues = ShapeGraphValidationPolicy.validate_body_graph(bodies=bodies, ontologies=())
+    issues = ShapeGraphValidationPolicy.validate_body_graph(bodies=supplied, ontologies=())
     if issues:
         message = f"Invalid expectation graph ({issues[0].code})"
         raise ValueError(message)
-    normalized = LocalPartsPolicy.comparable_shape_bodies(bodies=bodies, replacements={})
+    guards = _guard_ids(bodies=supplied)
+    bodies = {key: _declarations(body=value) for key, value in supplied.items()}
+    normalized = LocalPartsPolicy.comparable_shape_bodies(
+        bodies=bodies, replacements={}, condition_ids=guards
+    )
     # Trigger attributes belong to the focus concept, outside the rule's local parts.
     for identity, body in normalized.items():
-        if isinstance(body, RuleDefinition) and (rule := body.cardinality) and rule.when:
+        if not isinstance(body, RuleDefinition):
+            continue
+        rule = body.cardinality
+        if rule is not None and not ShapeBindingPolicy.valid_rule(rule=rule, bodies=bodies):
+            raise ValueError("Invalid expectation graph (invalid_rule_binding)")
+        if rule is not None and rule.when:
             before, after = bodies[rule.focus], normalized[rule.focus]
             if not isinstance(before, ConceptDefinition) or not isinstance(
                 after, ConceptDefinition
@@ -141,11 +177,9 @@ def normalize_bodies(
             remapped = {
                 old.id: new.id for old, new in zip(before.attributes, after.attributes, strict=True)
             }
-            if rule.when.attribute not in remapped:
-                raise ValueError("Unknown rule trigger attribute")
             trigger = replace(rule.when, attribute=remapped[rule.when.attribute])
-            normalized[identity] = replace(body, cardinality=replace(rule, when=trigger))
-        current = normalized[identity]
-        if isinstance(current, RuleDefinition):
-            normalized[identity] = replace(current, constraints=_ordered(parts=current.constraints))
+            rule = replace(rule, when=trigger)
+        normalized[identity] = replace(
+            body, cardinality=rule, constraints=_ordered(parts=body.constraints)
+        )
     return {key: normalized_body(value) for key, value in normalized.items()}

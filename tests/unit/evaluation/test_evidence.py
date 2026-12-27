@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
+from typing import Literal
 
 import pytest
 
@@ -137,3 +138,45 @@ def test_exact_order_passages(prepared: ev.PreparedCase, key: ev.Expectations) -
         _ = replace(key, required=(left, replace(right, witnesses=left.witnesses), join))
     with pytest.raises(ValueError, match="sufficient evidence"):
         _ = replace(left, witnesses=())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("separator", ["\n", "\r\n"], ids=["lf", "crlf"])
+async def test_sparse_and_repeated_witnesses_keep_exact_coordinates(
+    key: ev.Expectations, separator: Literal["\n", "\r\n"]
+) -> None:
+    record = "číslo"
+    raw = separator.join([record] * 1000).encode()
+    item = source(name="records", content=raw, license_name="CC0")
+    case = replace(order_case(), sources=(item,), parser=ev.Parser(separator=separator))
+    prepared = await case.prepare(bindings={item.pin: raw})
+    first = prepared.locate(pin=item.pin, line=1)
+
+    def passage(line: int) -> ev.Locator:
+        start = (line - 1) * (len(record) + len(separator))
+        return replace(first, line=line, span=dk.DocumentSpan(start=start, end=start + len(record)))
+
+    last = passage(1000)
+    promise, receipt, join = key.required
+
+    def supported(fact: ev.Observable, *members: ev.Locator) -> ev.Observable:
+        return replace(fact, witnesses=(replace(fact.witnesses[0], members=members),))
+
+    expected = replace(
+        key,
+        required=(
+            supported(promise, last, passage(90)),
+            supported(receipt, first),
+            supported(join, first, last),
+        ),
+    )
+    bound = expected.bind(case=prepared)
+    assert bound.manifest(case=prepared).expectation_digest == bound.digest
+
+    for wrong, message in (
+        (replace(last, span=first.span), "capture or record mismatch"),
+        (passage(1001), "Missing evidence line"),
+    ):
+        invalid = replace(expected, required=(*expected.required[:2], supported(join, wrong)))
+        with pytest.raises(ValueError, match=message):
+            _ = invalid.bind(case=prepared)

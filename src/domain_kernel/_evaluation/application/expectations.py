@@ -10,6 +10,7 @@ from domain_kernel._evaluation.domain.alternatives import Alternative
 from domain_kernel._evaluation.domain.codec import Artifact, canonical, check, unique
 from domain_kernel._evaluation.domain.identifiers import CaseId, ObservableId
 from domain_kernel._evaluation.domain.observables import Observable, Probe, ProbeKind, Rubric
+from domain_kernel._evaluation.domain.sources import Locator, SourcePin, locate_lines
 from domain_kernel.shared.hashing import Hashing
 from domain_kernel.shared.identifiers.content_hash import ContentHash
 
@@ -97,11 +98,23 @@ class Expectations(Artifact):
         questions = {item.id for item in case.case.questions}
         if any(item.question not in questions for item in (*self.required, *self.probes)):
             raise ValueError("Unknown competency question")
+        requested: dict[SourcePin, set[Locator]] = {}
         for fact in self.required:
             for group in fact.witnesses:
                 for locator in group.members:
-                    if case.locate(pin=locator.pin, line=locator.line) != locator:
-                        raise ValueError("Evidence capture or record mismatch")
+                    requested.setdefault(locator.pin, set()).add(locator)
+        for source, text in zip(case.case.sources, case.input.sources, strict=True):
+            if witnesses := requested.pop(source.pin, None):
+                resolved = locate_lines(
+                    pin=source.pin,
+                    parser=case.input.parser,
+                    text=text,
+                    lines={item.line for item in witnesses},
+                )
+                if resolved != witnesses:
+                    raise ValueError("Evidence capture or record mismatch")
+        if requested:
+            raise ValueError("Unknown evidence source or revision")
         return BoundExpectations(case_id=case.case.id, expectations=self)
 
 

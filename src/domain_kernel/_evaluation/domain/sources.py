@@ -111,17 +111,19 @@ class _Capture:
     parser: Parser
 
 
-def locate_line(*, pin: SourcePin, parser: Parser, text: str, line: int) -> Locator:
-    """Resolve a record by position even when multiple records have identical text."""
-    if type(line) is not int or line < 1:
-        raise ValueError("Use a positive line number")
+def locate_lines(*, pin: SourcePin, parser: Parser, text: str, lines: set[int]) -> set[Locator]:
+    """Scan once through the last requested record. Retain only requested spans."""
+    digest = Hashing.hash_bytes(content=canonical(record=_Capture(pin=pin, parser=parser)))
+    capture = EvidenceCaptureId(value=digest.value)
+    resolved: set[Locator] = set()
     start = 0
-    for _ in range(line - 1):
+    last = max(lines)
+    for line in range(1, last + 1):
         end = text.find(parser.separator, start)
-        if end == -1:
+        if end == -1 and line < last:
             raise ValueError("Missing evidence line")
+        if line in lines:
+            span = DocumentSpan(start=start, end=len(text) if end == -1 else end)
+            resolved.add(Locator(pin=pin, capture=capture, line=line, span=span))
         start = end + len(parser.separator)
-    end = text.find(parser.separator, start)
-    span = DocumentSpan(start=start, end=len(text) if end == -1 else end)
-    capture = Hashing.hash_bytes(content=canonical(record=_Capture(pin=pin, parser=parser)))
-    return Locator(pin=pin, capture=EvidenceCaptureId(value=capture.value), line=line, span=span)
+    return resolved
