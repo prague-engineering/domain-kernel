@@ -25,12 +25,38 @@ evidence:
 [Issue #88](https://github.com/prague-engineering/domain-kernel/issues/88)
 had no mandatory predecessor. GitHub main and the initial clean checkout
 matched the base above. The implementation and acceptance target is Git tree
-`412b90324012c2fc9b45146206e60533af34e002` before this record. To reproduce the change
-reference from the PR head, exclude the evidence directory to avoid self-reference.
+`412b90324012c2fc9b45146206e60533af34e002` before this record. Reproduce the change
+reference from the implementation commit, excluding the evidence directory.
 
 ```sh
-git diff --full-index --binary --no-color --no-renames b8ef59d04531cc7bcc514870edd04b92593b030d HEAD -- . ':(exclude)docs/evidence/**' | shasum -a 256
+git diff --full-index --binary --no-color --no-renames b8ef59d04531cc7bcc514870edd04b92593b030d 584d786cff58bb527dd02f1444bca59617435a83 -- . ':(exclude)docs/evidence/**' | shasum -a 256
 ```
+
+## Temporary Pillow disposition for PR #158
+
+On 27 December 2026 the maintainer approved a separate exception for
+[#158](https://github.com/prague-engineering/domain-kernel/pull/158) after the
+[locked audit](https://github.com/prague-engineering/domain-kernel/actions/runs/52163168764/job/161300628082)
+failed on [GHSA-rr9w-vmjp-9cg9](https://github.com/advisories/GHSA-rr9w-vmjp-9cg9).
+The [reviewed OSV record](https://osv.dev/vulnerability/GHSA-rr9w-vmjp-9cg9)
+listed no fix and [PyPI](https://pypi.org/project/pillow/) still listed
+13.0.0 as the latest release. Controlled CI inputs allow verification to
+continue while the risk of a process crash in ImageMath remains.
+
+The [audit script](../../development/audit_locked.sh) limits approval to SDK
+0.1.0a1 on the same-repository branch `feat/88-evaluation-cases` in PR #158
+against `main` at `b8ef59d04531cc7bcc514870edd04b92593b030d` and the first
+CI attempt on its confirmed merge from that base. All other runs stay strict.
+The [installation checks](../../development/consumer_install/pillow.py) require
+the audit output and matching revision. Only transitive Pillow 13.0.0 in the
+six approved document profiles qualifies. Reports retain the finding.
+
+The [scope tests](../../tests/unit/tooling/test_pillow_exception.py) cover
+approval and refusal. All other findings still block. The seven-day cooldown
+is unchanged. Missing evidence, a changed advisory, a new release or
+7 January 2027 at 00:00 UTC ends the exception, whichever comes first.
+Remove it and repeat both audits when ordinary enforcement resumes.
+This amendment leaves the original acceptance results below unchanged.
 
 ## Independent review
 
