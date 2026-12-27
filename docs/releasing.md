@@ -104,8 +104,8 @@ for archive in "$release_check_dir"/dist/domain-kernel-tour-*.zip; do
 done
 ```
 
-With the disposable PostgreSQL DSN configured, run the isolated matrix for both Python versions.
-It checks the core wheel and sdist and every runtime extra individually and together. The
+With the disposable PostgreSQL DSN configured, run the locked matrix for both Python versions.
+It checks the core wheel and sdist, each adapter with its prerequisites and the combined extras. The
 consumer check uses a separate working directory, the built package's typing metadata and
 an independently reloaded publication. The tour check unpacks the tested archive and runs
 the notebook against that version's wheel in a fresh offline kernel.
@@ -126,7 +126,155 @@ Matching artifacts confirm reproducibility for the current checkout and build en
 
 Keep the same shell session for the remaining verification steps so that `$release_check_dir` remains available.
 
-### Verify the Installed Wheel
+### Verify independent installations
+
+The preceding matrix checks the versions in `uv.lock`. Its specialty and media
+profiles also install `documents`. Keep that regression check. The independent
+[installer](../development/consumer_install/installer.py) gives uv just the selected
+artifact and extras in an empty environment outside the checkout. The host uses
+the lock for verification tools and for comparing the result after resolution.
+
+Use a clean Linux environment without Java, CPython 3.13 and 3.14, the pinned uv,
+FFmpeg, and a disposable PostgreSQL database selected by `DK_TEST_POSTGRES_DSN`.
+The locked SDK controls also require Bash, jq and sha256sum on the host.
+If any is missing, the release preflight tests skip and control export fails.
+Use the [CI container and service configuration](../.github/workflows/ci.yml)
+for qualification. Allow installation access to PyPI and its file host, OSV
+queries and the hash-verified `o200k_base` tokenizer vocabulary from
+`openaipublic.blob.core.windows.net`. The examples use synthetic data.
+They require no provider credentials, speech weights or live model requests.
+
+Use the same build directory as above. Keep the checkout and inputs unchanged
+between commands. Each interpreter has 17 installations. The final command
+requires exactly 34 distinct Linux results and rejects a different revision,
+digest, interpreter, resolver, missing observation or unsuccessful check.
+Each installation uses its own empty uv cache. The SDK suite supplies the
+mandatory negative controls for each interpreter. Save its JUnit report
+outside the checkout. The controls command accepts multiple JUnit paths
+when the suite is split into disjoint groups. Every input suite must record
+the same checkout revision and interpreter at test time. Run the exporter
+with that interpreter before changing the checkout. The exporter rejects
+missing, repeated or mismatched identities.
+
+```sh
+reports="$release_check_dir/independent"
+for python_version in 3.13 3.14; do
+  uv run --locked --python "$python_version" --extra ontology --extra linkml \
+    --extra documents --extra discovery-workflow --extra matching --extra s3 \
+    --extra sharepoint --extra postgres pytest -m "not notebook" \
+    --junitxml="$release_check_dir/sdk-$python_version.xml"
+  uv run --locked --no-sync --python "$python_version" python -m development.consumer_install.controls \
+    --junit "$release_check_dir/sdk-$python_version.xml" --output "$reports/$python_version"
+  uv run --locked --no-sync --python "$python_version" python -m development.consumer_install run \
+    --python "$python_version" --wheel "$release_check_dir"/dist/*.whl \
+    --source "$release_check_dir"/dist/*.tar.gz --output "$reports"
+done
+uv run --locked python -m development.consumer_install verify \
+  --wheel "$release_check_dir"/dist/*.whl --source "$release_check_dir"/dist/*.tar.gz \
+  --reports "$reports"
+```
+
+To investigate a failure, add one or more `--row` arguments to `run` and
+select a fresh `--output` location. For example, `--row documents+inference`
+exercises Word ingestion, scripted extraction, the exact citation and
+[offline recovery](../examples/notebooks/README.md#recover-a-staged-request-offline).
+Preserve the failing report. After a correction rebuild the pair and repeat
+affected checks in fresh environments. An interrupted or partial run cannot
+qualify the candidate.
+
+#### Profile coverage and limits
+
+These are required checks for each interpreter. Read the corresponding
+`<python>/<row>/result.json` for the tested candidate. A row is unverified
+until its checks pass. See the [implementation evidence](evidence/dk1-002-installation.md)
+for current results and outstanding qualification. The eleven single-extra
+rows use wheels with exactly one requested extra.
+
+| Row | Required behavior and limits |
+| --- | --- |
+| `core-wheel`, `core-sdist` | Typed SDK, provider-free recruitment quickstart, detached portable bundle and no optional integrations. Only core tests both formats. |
+| `documents` | Supported Docling formats, chunks and tabular cases. Upstream MediaWiki support does not extend the SDK catalog. OCR and layout weights need separate provisioning. |
+| `documents-specialty` | Resolve alone and import `odfdo`. Use the pair below for processing. |
+| `documents-media` | Resolve alone and import `whisper`. Use the pair below for processing. |
+| `inference` | Import LiteLLM and exercise local gateway contracts. Provider access and model quality remain untested. |
+| `linkml` | LinkML projection with the installed runtime. |
+| `matching` | Reconciliation with RapidFuzz. |
+| `ontology` | RDF loading and projections with RDFLib and pySHACL. No Java, OwlStruct or SABRINA qualification. |
+| `postgres` | Psycopg persistence and transaction cases on disposable PostgreSQL. SQLite stays built in. |
+| `s3` | Versioned reads and conditional writes using the installed adapter and controlled responses. |
+| `sharepoint` | Graph downloads, cancellation and credential handling against local responses. Neither remote adapter check uses a live tenant. |
+| `discovery-workflow` | Empty compatibility extra. Exercise compact and staged discovery through the retained `LangGraphDiscoveryGateway` without external LangGraph. |
+| `documents+documents-specialty` | Read a synthetic OpenDocument file with the base parser and extension. |
+| `documents+documents-media` | Decode a WAV with Whisper and FFmpeg. Transcription is scripted. |
+| `documents+inference` | Recover the signed-delivery policy and a fresh lookup checkpoint. Verify that pre-change keys are refused, including with the current SDK defaults. |
+| `combined` | All eleven extras, applicable integration cases, both processing extensions and combined projections. |
+
+Other combinations have no independent result here. Automated discovery,
+[PostgreSQL](architecture/persistence-and-reliability.md) and
+[similarity scoring](architecture/workspace-and-configuration.md) remain
+experimental. The database requires operator-managed schema setup. Matching
+provides suggestions for review. The [matrix](../development/consumer_install/matrix.py)
+must match project, wheel and sdist metadata. Reconcile any extra change
+before accepting the candidate.
+
+#### Read the evidence
+
+Read `commands.json`, `resolver.log`, `check.txt`, `freeze.txt`, `inventory.json`
+and `origins.json` first. The installer records the graph and runs isolated
+consumer journeys before adding the minimal test tools. Inspect `pristine.json`
+for the exercised integrations and `media.txt` and `specialty.txt` for paired
+processing and missing-prerequisite controls. The verifier rechecks the graph
+and records the versions and import roots added by the test environment
+in `harness.json`. SDK and runtime imports of those additions fail the
+observation. Reconciliation checks the exact command order from creation
+and the empty-environment probe through the final installed tests. The [case catalogue](../development/consumer_install/scenarios.toml)
+lists the required parameter variants and controls independently of collection.
+Inspect each interpreter's `controls.json` and each row's `cases.json`,
+`cases.xml` and `isolation.txt`. The detached suite records its Python
+version, installation path, profile, revision and wheel digest. Only
+PostgreSQL-specific cases on SQLite have an expected exclusion. The Python
+observer checks paths during import, code execution and shutdown. It records
+process IDs and installation-specific command fingerprints, including the
+recovery readers. It also checks connection attempts and worker launches.
+Operating-system isolation remains the runner's responsibility.
+
+`lock-diff.json` gives locked and installed versions in that order. The
+verifier recomputes the comparison using the candidate lock. A different
+compatible version can pass. `build.json` separates registry build requirements
+from uv's built-in SDK backend. Reconcile every source build in `resolver.log` with
+its metadata or build environment, requirements and installation summaries.
+The final `DK build environments` record contains the distributions observed
+in uv's isolated environments during the backend calls. Each environment
+must agree with both static and dynamically requested tools. Missing or
+unreadable observations block qualification. The built-in SDK backend is
+recorded separately.
+
+`ages.json` gives the UTC evaluation clock,
+file names, registry hashes and timestamps. Compare them with the selected
+PyPI records in `registry.json`. Unknown dates and files younger
+than seven days fail. `audit.json` records dated OSV results for the actual
+runtime and build inventories. Keep failing profiles visible even if core
+passes. An unresolved finding blocks qualification. For #75 only, retain the
+raw result and run `bash development/audit_locked.sh` separately to evaluate
+the [temporary Pillow disposition](evidence/dk1-002-installation.md#temporary-pillow-disposition).
+In affected rows `audit.json` retains both the advisory and its exception.
+Reconciliation checks the exception again against PyPI and OSV. This
+disposition never applies to a release. Do not narrow a runtime
+constraint without a reproducer. The existing `soupsieve>=4.0.0` minimum
+covers Beautiful Soup dependencies of Docling and notebook conversion
+([GHSA-mmhr-3c5m-f64f](https://github.com/advisories/GHSA-mmhr-3c5m-f64f),
+[original correction](https://github.com/prague-engineering/domain-kernel/commit/6359df3)).
+No constraint is needed merely because a compatible resolution differs from the lock.
+
+Also run `uv audit --locked`, `pnpm install --frozen-lockfile`, `pnpm audit:docs`,
+`gh actions-lock --verify --no-narrow` and `bash development/check_action_controls.sh`.
+Use `uv run --locked --no-sync pytest -q tests/integration/discovery` in the
+prepared SDK test environment. Independent review, a reader following the
+setup instructions outside the checkout, and separate acceptance must cover
+the same candidate before handing its inventory to #93. Repeat qualification
+on the assembled release candidate under #99.
+
+### Inspect the locked core wheel
 
 Install the wheel and its hash-verified runtime dependencies into an isolated environment outside the source tree.
 

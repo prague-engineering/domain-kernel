@@ -19,6 +19,7 @@ from domain_kernel.discovery.infrastructure.checkpoint.receipt import Receipt
 class Checkpoint(BaseModel):
     """An immutable stage snapshot referenced by the run's small completion pointer."""
 
+    request_key: str
     stage: str
     batches: list[BatchResult]
     aliases: dict[str, Alias | VerifiedAlias]

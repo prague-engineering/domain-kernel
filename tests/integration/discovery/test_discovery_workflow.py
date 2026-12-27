@@ -24,10 +24,14 @@ from domain_kernel.discovery.application.schemas.claims.verdicts import Verdicts
 from tests.support.discovery.create_discovery_workspace import (
     create_discovery_workspace,
 )
+from tests.support.discovery.handlers import traced_handlers
+from tests.support.discovery.lookup import lookup_claims
 from tests.support.discovery.v23_gateway import V23Gateway
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+    from tests.support.discovery.observations import Observations
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
@@ -129,7 +133,7 @@ def _field_grades(request: ModelRequest, *, edges: bool = False) -> dict[str, ob
 
 @pytest.mark.parametrize("verification", ["fields", "aggregate"])
 async def test_staged_discovery_requires_quoted_evidence_and_replays(
-    tmp_path: Path, verification: Literal["fields", "aggregate"]
+    tmp_path: Path, record_observation: Observations, verification: Literal["fields", "aggregate"]
 ) -> None:
 
     class Stages:
@@ -154,27 +158,7 @@ async def test_staged_discovery_requires_quoted_evidence_and_replays(
                 )
             else:
                 self.calls.append("extract")
-                claim = {
-                    "kind": "concept",
-                    "name": "lookup-code",
-                    "title": "Lookup code",
-                    "meaning": "A code locates a provision.",
-                    "source": None,
-                    "target": None,
-                    "evidence": [{"citation": 1, "quote": "This code locates a provision"}],
-                    "conditions": [],
-                    "exceptions": [],
-                }
-                data = {
-                    "claims": [
-                        claim,
-                        {
-                            **claim,
-                            "name": "unfounded",
-                            "evidence": [{"citation": 1, "quote": "absent"}],
-                        },
-                    ]
-                }
+                data = lookup_claims()
             return ModelResponse(output_json=json.dumps(data), model_id="local/test")
 
     stages = Stages()
@@ -193,8 +177,14 @@ async def test_staged_discovery_requires_quoted_evidence_and_replays(
             return await gateway.generate(request=request)
 
     model, revision = await create_discovery_workspace(path=tmp_path, gateway=Capture())
-    first = await model.extract_proposals(source_revisions=[revision])
+    with traced_handlers() as trace:
+        first = await model.extract_proposals(source_revisions=[revision])
     assert [p.definition.name for p in first.proposals] == ["lookup-code"]
+    assert trace == ["extract", "coverage", "verify", "repair", "reconcile", "edges"]
+    assert stages.calls == ["extract", "coverage", "verify"]
+    record_observation.measure(
+        "execution", handlers=trace, attempts=stages.calls, result="lookup-code"
+    )
     second = await model.extract_proposals(source_revisions=[revision])
     assert [p.definition.name for p in second.proposals] == ["lookup-code"]
 

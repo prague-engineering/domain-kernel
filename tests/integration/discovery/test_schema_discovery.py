@@ -65,6 +65,7 @@ if TYPE_CHECKING:
         DiscoveryResult,
         SourceRevision,
     )
+    from tests.support.discovery.observations import Observations
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
@@ -248,7 +249,7 @@ class _WholeQuestionGateway(ModelGateway):
 
 @pytest.mark.parametrize("proposal_limit", [None, 10])
 async def test_discover_defaults_to_whole_question_review(
-    tmp_path: Path, *, proposal_limit: int | None
+    tmp_path: Path, record_observation: Observations, *, proposal_limit: int | None
 ) -> None:
     gateway = _WholeQuestionGateway(mode="default")
     model, sources = await _workspace(path=tmp_path, gateway=gateway, proposal_limit=proposal_limit)
@@ -264,6 +265,13 @@ async def test_discover_defaults_to_whole_question_review(
     repeated = await model.discover(sources=sources, idempotency_key="default")
     assert repeated == run
     assert gateway.stages == ["schema-compact-draft", "schema-compact-repair"]
+    record_observation.measure(
+        "compact",
+        attempts=gateway.stages,
+        scopes=gateway.scopes,
+        failures=len(run.failures),
+        replay=repeated == run,
+    )
 
 
 @pytest.mark.parametrize("size", [512 * 1024, 512 * 1024 + 1])

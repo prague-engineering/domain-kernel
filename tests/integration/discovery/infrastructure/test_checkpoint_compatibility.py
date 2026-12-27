@@ -1,49 +1,49 @@
-"""Replay a synthetic graph checkpoint written before discovery was reorganized."""
+"""A pre-cut checkpoint cannot prove the identity of any current request."""
 
 from __future__ import annotations
 
-from pathlib import Path
+from dataclasses import replace
+from typing import TYPE_CHECKING
 
 import pytest
-from pydantic import BaseModel
 
-from domain_kernel import LangGraphDiscoveryGateway, ModelResponse
-from tests.support.discovery.make_request import make_request
+from domain_kernel import LangGraphDiscoveryGateway
+from tests.support.discovery.lookup import lookup_fixture, lookup_request
+from tests.support.discovery.offline import NO_MATCH, observe, snapshot
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from tests.support.discovery.observations import Observations
+
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
 
-class _CompletedGraphFixture(BaseModel):
-    """Pin the exact stage pointer, bytes, and final provider result."""
-
-    checkpoint_key: str
-    checkpoint_digest: str
-    checkpoint_json: str
-    expected: ModelResponse
-
-
-async def test_replay_original_graph_checkpoint_without_a_provider(tmp_path: Path) -> None:
-    fixture_path = Path(__file__).parent / "fixtures" / "completed_graph_checkpoint.json"
-    fixture = _CompletedGraphFixture.model_validate_json(fixture_path.read_bytes())
-    objects = tmp_path / "checkpoints" / "objects"
+@pytest.mark.parametrize("limit", [None, 131072], ids=["unset", "sdk-default"])
+async def test_pre_cut_checkpoint_is_never_reused(
+    tmp_path: Path, limit: int | None, record_observation: Observations
+) -> None:
+    source = tmp_path / "source"
+    fixture = lookup_fixture()
+    objects = source / "checkpoints" / "objects"
     objects.mkdir(parents=True)
-    _ = (objects / fixture.checkpoint_digest).write_text(fixture.checkpoint_json)
-    _ = (objects.parent / fixture.checkpoint_key).write_text(fixture.checkpoint_digest)
-
+    _ = (objects / fixture.checkpoint_digest).write_bytes(fixture.checkpoint_json.encode())
+    _ = (objects.parent / fixture.checkpoint_key).write_bytes(fixture.checkpoint_digest.encode())
     gateway = LangGraphDiscoveryGateway(
         evidence_bound=False,
         verification="aggregate",
         profile="discovery-standards-v1",
-        directory=tmp_path,
+        directory=tmp_path / "unused",
         gateway=None,
     )
-    request = make_request(
-        name="lookup",
-        text="This code locates a provision.",
-        scope="Understand lookup codes.",
-        arm="pre-refactor",
+    before = snapshot(source)
+    await observe(
+        record=record_observation,
+        gateway=gateway,
+        directory=source,
+        request=replace(lookup_request(), discovery_output_bytes=limit),
+        expected=NO_MATCH,
     )
-    result = await gateway.generate(request=request)
-
-    assert result == fixture.expected
-    assert not (tmp_path / "stages.sqlite3").exists()
+    assert snapshot(source) == before
+    assert lookup_fixture() == fixture

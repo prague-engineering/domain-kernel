@@ -7,7 +7,10 @@ import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final
+from typing import TYPE_CHECKING, Final
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 _PROBE: Final = Path(__file__).parent / "public_api/distribution_probe.py"
 
@@ -19,6 +22,7 @@ class InstalledPackage:
     workspace: Path
     python: str
     executable: Path
+    record: Callable[[tuple[str, ...]], None] | None = None
 
     def run(
         self,
@@ -28,6 +32,8 @@ class InstalledPackage:
         env: dict[str, str] | None = None,
     ) -> None:
         """Propagate the installed application's exit status and diagnostics."""
+        if self.record:
+            self.record((str(self.executable), *args))
         _ = subprocess.run(  # noqa: S603 -- arguments come from the reviewed package checks
             [self.executable, *args], cwd=cwd or self.workspace, env=env, check=True
         )

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import socket
 from dataclasses import replace
 from typing import TYPE_CHECKING, Literal, override
 
@@ -33,11 +34,15 @@ from domain_kernel import (
 from domain_kernel.discovery.application.schemas.decisions.audit import Audit
 from domain_kernel.discovery.infrastructure import litellm_gateway, openai_decisions
 from domain_kernel.discovery.infrastructure.checkpoint.stage_checkpoints import StageCheckpoints
+from tests.support.discovery.delivery import Capture
+from tests.support.discovery.offline import NO_MATCH, copy_checkpoints, observe, restored
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
     from pathlib import Path
 
     from domain_kernel.shared.json_value import JsonValue
+    from tests.support.discovery.observations import Observations
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 _MAP = TypeAdapter(dict[str, object])
@@ -141,17 +146,38 @@ class _CustomProvider(ModelGateway):
     "setting",
     ["default", "opt-out", "custom", "foreign", "mixed", "timeout", "partial", "failed-fallback"],
 )
-async def test_default_decisions_and_fallback_in_public_discovery(  # noqa: PLR0915 - Check the same public draft, recovery and replay boundary.
+async def test_default_decisions_and_fallback_in_public_discovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, setting: _Setting
+) -> None:
+    await _exercise(tmp_path=tmp_path, monkeypatch=monkeypatch, setting=setting)
+
+
+async def test_offline_decisions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, record_observation: Observations
+) -> None:
+    def deny(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("Unexpected network access")
+
+    monkeypatch.setattr(socket.socket, "connect", deny)
+    await _exercise(
+        tmp_path=tmp_path, monkeypatch=monkeypatch, setting="default", offline=record_observation
+    )
+
+
+async def _exercise(  # noqa: PLR0915 - Keep the existing default transport fixture identical for both journeys.
+    *,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    *,
     setting: _Setting,
+    offline: Observations | None = None,
 ) -> None:
+    attempts: list[str] = []
     text, claims = _fixture_claims()
     endpoint_requests: list[list[str]] = []
     sent: list[dict[str, object]] = []
 
     async def completion(**kwargs: object) -> object:
+        attempts.append("model")
         assert kwargs["model"] == "openai/gpt-6-luna"
         assert kwargs["reasoning_effort"] == "xhigh"
         messages = _ROWS.validate_python(kwargs["messages"])
@@ -181,17 +207,7 @@ async def test_default_decisions_and_fallback_in_public_discovery(  # noqa: PLR0
             "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(output)}}],
         }
 
-    async def classify(
-        *, body: JsonValue, api_key: str, timeout_seconds: float, client_request_id: str
-    ) -> tuple[object, str | None]:
-        assert api_key == "fixture-key"
-        assert client_request_id
-        assert 0 < timeout_seconds <= _DEADLINE
-        sent.append(_MAP.validate_python(body))
-        if setting == "timeout":
-            await asyncio.Future[None]()
-        return _answer_packet(body=body, setting=setting)
-
+    classify = _classification(attempts=attempts, sent=sent, setting=setting)
     monkeypatch.setattr(LiteLLMGateway, "_completion", staticmethod(lambda: completion))
     monkeypatch.setattr(openai_decisions.OpenAIDecisions, "post", staticmethod(classify))
     transport = LiteLLMGateway(
@@ -218,7 +234,8 @@ async def test_default_decisions_and_fallback_in_public_discovery(  # noqa: PLR0
         if setting == "mixed"
         else {},
     )
-    config = ClientConfiguration(base_dir=tmp_path, model_gateway=gateway)
+    capture = Capture(gateway=gateway)
+    config = ClientConfiguration(base_dir=tmp_path, model_gateway=capture if offline else gateway)
     project = await Client(actor="editor", config=config).create_project(name="routing")
     source = await project.ingest_source(
         name="statement",
@@ -243,6 +260,12 @@ async def test_default_decisions_and_fallback_in_public_discovery(  # noqa: PLR0
         assert gateway.directory.joinpath("endpoint-decisions.sqlite3").is_file()
         return
     draft = await model.extract_proposals(source_revisions=[source.revision])
+    if offline:
+        await _recover_default(
+            capture=capture, attempts=attempts, tmp_path=tmp_path, record=offline
+        )
+        assert not (await model.list_review_cases()).items
+        return
     alignment = await model.propose_alignment(discovery_id=draft.id)
     expected = [f"{left.lower()}-{action}-{right.lower()}" for left, action, right in _PAIRS]
     assert len(sent) == (0 if setting in ("opt-out", "custom", "mixed", "foreign") else 1)
@@ -287,3 +310,65 @@ async def test_default_decisions_and_fallback_in_public_discovery(  # noqa: PLR0
         ]
         assert len(sent) == 1
         assert len(endpoint_requests) == 1
+
+
+async def _recover_default(
+    *, capture: Capture, attempts: list[str], tmp_path: Path, record: Observations
+) -> None:
+    gateway = capture.gateway
+    assert gateway.decisions_enabled is None
+    assert gateway.decisions_active
+    assert attempts.count("decisions") == 1
+    assert "model" in attempts
+    record.measure("capture", attempts=attempts)
+    record("capture")
+    attempts.clear()
+    (pair,) = capture.calls
+    request, response = pair
+    for field, altered in (
+        ("table", replace(request, inputs=(replace(request.inputs[0], is_table=True),))),
+        ("aliases", replace(request, approved_concept_aliases=(("role", ("Aster",)),))),
+    ):
+        directory = copy_checkpoints(original=gateway.directory, directory=tmp_path / field)
+        await observe(
+            record=record, gateway=gateway, directory=directory, request=altered, expected=NO_MATCH
+        )
+        await observe(
+            record=record, gateway=gateway, directory=directory, request=request, expected=response
+        )
+        assert not attempts
+        record.measure(field, attempts=attempts)
+        record(field)
+    for name, config, result in (
+        ("active", gateway, response),
+        ("disabled", replace(gateway, decisions_enabled=False), NO_MATCH),
+        ("restored", gateway, response),
+    ):
+        directory = copy_checkpoints(original=gateway.directory, directory=tmp_path / name)
+        await observe(
+            record=record, gateway=config, directory=directory, request=request, expected=result
+        )
+        assert not attempts
+        record.measure(name, attempts=attempts)
+        record(name)
+    restored(
+        source=gateway.directory, request=request, expected=response, gateway=gateway, record=record
+    )
+
+
+def _classification(
+    *, attempts: list[str], sent: list[dict[str, object]], setting: _Setting
+) -> Callable[..., Awaitable[tuple[object, str | None]]]:
+    async def classify(
+        *, body: JsonValue, api_key: str, timeout_seconds: float, client_request_id: str
+    ) -> tuple[object, str | None]:
+        attempts.append("decisions")
+        assert api_key == "fixture-key"
+        assert client_request_id
+        assert 0 < timeout_seconds <= _DEADLINE
+        sent.append(_MAP.validate_python(body))
+        if setting == "timeout":
+            await asyncio.Future[None]()
+        return _answer_packet(body=body, setting=setting)
+
+    return classify

@@ -582,6 +582,7 @@ class ExtractionStages:
                 {name for c in batch.candidates for name in (c.source, c.target) if name} - known
             )
             if self._state.config.mention_detector:
+                self._state.require_inference(mentions=True)
                 context["mention_profile"] = self._state.config.mention_detector.profile
                 context["mentions"] = [
                     {"citation": n, **hint.model_dump()}

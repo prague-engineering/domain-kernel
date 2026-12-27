@@ -95,6 +95,7 @@ class StageInference:
                 issue=Issue(code="stage_frame_limit", path=(stage.value,), message=message),
             )
 
+        self._state.require_inference()
         async with self._state.slots:
             recording = self._state.stage_recordings.get(stage, self._state.recording)
 

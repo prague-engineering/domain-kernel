@@ -30,7 +30,7 @@ class StageCheckpoint:
         if not self._state.config.retain_responses:
             return None
 
-        saved = await asyncio.to_thread(self._state.checkpoints.load)
+        saved, self._state.checkpoint_only = await asyncio.to_thread(self._load)
         if saved is not None:
             self._state.receipts = saved.receipts
             self._state.aliases = saved.aliases
@@ -43,6 +43,21 @@ class StageCheckpoint:
 
         return saved
 
+    def _load(self) -> tuple[Checkpoint | None, bool]:
+        """Determine capabilities once, before a miss could create a new journal."""
+        config = self._state.config
+        disconnected = (
+            config.gateway is None
+            and all(route.gateway is None for route in config.stage_routes.values())
+            and config.decision_provider() is None
+        )
+        journals = [self._state.recording, *self._state.stage_recordings.values()]
+        if self._state.decisions_gate is not None:
+            journals.append(self._state.decisions_gate.journal)
+        return self._state.checkpoints.load(), disconnected and not any(
+            journal.path.exists() for journal in journals
+        )
+
     def checkpointed(
         self, name: str, node: Callable[[_State], Awaitable[_State]]
     ) -> Callable[[_State], Awaitable[_State]]:
@@ -51,8 +66,9 @@ class StageCheckpoint:
         async def checkpoint(state: _State) -> _State:
             """Run the stage before advancing its private checkpoint."""
             result = await node(state)
-            if self._state.config.retain_responses:
+            if self._state.config.retain_responses and not self._state.checkpoint_only:
                 snapshot = Checkpoint(
+                    request_key=self._state.checkpoint_key,
                     stage=name,
                     batches=result["batches"],
                     receipts=self._state.receipts,

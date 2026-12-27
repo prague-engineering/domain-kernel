@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 from typing import TYPE_CHECKING
@@ -98,6 +99,8 @@ def test_candidate_checks(
         "conclusion": "success",
     }
     env = {
+        # Use the same tool search path as the availability checks above.
+        "PATH": os.environ["PATH"],
         "GITHUB_SHA": _SHA,
         "GITHUB_REPOSITORY": _REPO,
         "GITHUB_RUN_ATTEMPT": "1",

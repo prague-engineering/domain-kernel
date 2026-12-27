@@ -62,10 +62,14 @@ from domain_kernel.discovery.infrastructure.checkpoint.stage_checkpoints import 
 from domain_kernel.discovery.infrastructure.decisions.gate import Gate
 from domain_kernel.discovery.infrastructure.decisions.gateway import Gateway
 from domain_kernel.discovery.infrastructure.langgraph.context import _Context
+from domain_kernel.discovery.infrastructure.langgraph.fresh_work_required_error import (
+    FreshWorkRequiredError,
+)
 from domain_kernel.discovery.infrastructure.langgraph.stage_helpers import (
     _TARGETED_RECOVERY,
 )
 from domain_kernel.discovery.infrastructure.local_replay_gateway import LocalReplayGateway
+from domain_kernel.discovery.infrastructure.replay.request_identity import RequestIdentity
 from domain_kernel.shared.domain.codecs.record_codec import RecordCodec
 from domain_kernel.shared.hashing import Hashing
 from domain_kernel.sources.domain.parsed import DocumentSpan
@@ -95,6 +99,7 @@ class ExecutionState:
         """Capture routing, replay identity, and evidence indexes for one request."""
         self.config = config
         self.request = request
+        self.checkpoint_only = False
         contract = config.binding_contract or ""
         self.source_identity_policy = config.source_identity_policy()
         self.stable_binding = contract == endpoint_contract.VERSION
@@ -159,42 +164,24 @@ class ExecutionState:
         intent = Hashing.hash_json(
             value=RecordCodec.to_value(
                 value=(
-                    "document-graph-v15-alias-proof",
+                    "document-graph-v17-bound-snapshot",
                     *(("adjacent-split-context-v1",) if config.preserve_split_context else ()),
                     *((openai_decisions.PROFILE,) if config.decisions_active else ()),
                     *((self.source_identity_policy,) if self.source_identity_policy else ()),
                     *((_TARGETED_RECOVERY,) if config.targeted_recovery else ()),
-                    *(
-                        (
-                            omission_windows.VERSION,
-                            request.discovery_continuation,
-                            request.discovery_pending_concepts,
-                        )
-                        if config.resumable_omissions
-                        else ()
-                    ),
+                    *((omission_windows.VERSION,) if config.resumable_omissions else ()),
                     *(
                         ("deferred-omissions-provider-output-limit",)
                         if self.deferred_omissions_use_provider_limit
                         else ()
                     ),
-                    *(
-                        (
-                            held_endpoints.VERSION,
-                            request.approved_concept_aliases,
-                            request.approved_concept_pins,
-                            request.discovery_output_bytes,
-                        )
-                        if config.held_endpoint_repair
-                        else ()
-                    ),
+                    *((held_endpoints.VERSION,) if config.held_endpoint_repair else ()),
                     *(
                         (
                             focused_omissions.VERSION,
                             focused_omissions.EXTRACT,
                             focused_omissions.VERIFY,
                             focused_omissions.ENDPOINTS,
-                            request.discovery_output_bytes,
                         )
                         if config.focused_omission_recovery
                         else ()
@@ -232,18 +219,20 @@ class ExecutionState:
                         )
                     ),
                     request.request_id,
-                    request.scope,
+                    RequestIdentity.fields(request),
                     config.profile,
                     config.batch_bytes,
                     config.max_request_bytes,
-                    request.instructions,
-                    request.context_json,
-                    request.response_schema_json,
+                    config.standalone_timeout,
+                    config.stage_max_attempts or 1,
+                    config.endpoint_concurrency,
+                    config.concurrency,
+                    config.batch_proposals,
+                    config.scope_shadow,
                     None
                     if config.mention_detector is None
                     else (config.mention_detector.profile, config.mention_detector.labels),
-                    tuple((p.text, p.evidence) for p in request.inputs),
-                    *((routing,) if routing else ()),
+                    routing,
                     *(
                         (
                             contract,
@@ -256,7 +245,6 @@ class ExecutionState:
                                     endpoint_contract.VERIFY_ENDPOINTS,
                                     endpoint_contract.MINING,
                                     json.dumps(EndpointVerdicts.model_json_schema()),
-                                    request.approved_concept_pins,
                                 )
                                 if self.stable_binding
                                 else ()
@@ -298,6 +286,17 @@ class ExecutionState:
             loc = evidence.locator
             if isinstance(loc, DocumentSpan) and loc.section is None and loc.page is not None:
                 self.pages[evidence.source, loc.page] = i
+
+    def require_inference(self, *, mentions: bool = False) -> None:
+        """Forbid fresh work before prediction, journal access or endpoint fallback."""
+        if self.checkpoint_only:
+            reason = (
+                "Offline recovery cannot run the mention detector."
+                if mentions
+                else "Offline recovery requires fresh inference."
+            )
+            msg = reason + " Supply a completed checkpoint or authorize ordinary resumption."
+            raise FreshWorkRequiredError(msg)
 
     def part(self, index: int) -> InferenceInput:
         """Read an issued inference passage by its one-based citation index."""

@@ -526,6 +526,27 @@ The workflow does not select an inference provider or model on behalf of the app
 
 A staged gateway journals responses against their exact request identity.
 
+Response journals use `model-response-v2`. Staged checkpoints use
+`document-graph-v17-bound-snapshot`. Both use the same request fields,
+including the stage, passage text, evidence, table flags, concept aliases
+and pins, continuation and pending concepts, configured timeouts and output
+limits. The endpoint decision gate journals the configured budget. Time
+spent waiting for a slot reduces the live transport timeout only.
+A response journal can reuse identical provider work across run IDs.
+Retry permission only governs cancelled reservations.
+
+The checkpoint also binds the run ID, workflow, execution settings and
+routing profiles. Removing transport delegates on a private copy preserves
+this identity. Each intermediate and completed object contains its request
+key. The reader verifies both the content digest and the request key before
+restoring any stage. This catches a valid pointer redirected to the wrong
+object. A digest alone cannot authenticate a capture from an untrusted
+writer. Protect the entire directory.
+
+Earlier keys and objects lack these guarantees. Preserve old captures
+separately and authorize a fresh run in an empty directory. There is no
+fallback or migration.
+
 This allows the workflow to recover previously completed inference work where the applicable recovery contract permits it.
 
 These journals may contain confidential source material and generated interpretations. Applications must keep them private and protect them according to their data-handling policies.

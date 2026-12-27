@@ -17,6 +17,7 @@ from domain_kernel.discovery.application.policies.endpoints import (
 from domain_kernel.discovery.application.requests.inference_input import InferenceInput
 from domain_kernel.discovery.application.schemas.decisions.call_receipt import CallReceipt
 from domain_kernel.discovery.application.schemas.decisions.reply import Reply
+from domain_kernel.discovery.infrastructure.decisions.gateway import Gateway
 from domain_kernel.discovery.infrastructure.openai_decisions import (
     PROFILE,
     OpenAIDecisions,
@@ -58,9 +59,8 @@ class Gate:
     ) -> set[str]:
         """Return IDs with sufficient Decisions support and retain the reason for every route."""
         remaining = request.timeout_seconds - (monotonic() - started)
-        deadline = monotonic() + min(
-            _MAX_SECONDS, self.stage_timeout_seconds, request.timeout_seconds / 10, remaining / 4
-        )
+        budget = min(_MAX_SECONDS, self.stage_timeout_seconds, request.timeout_seconds / 10)
+        deadline = monotonic() + min(budget, remaining / 4)
         outcomes: dict[str, tuple[str, float | None]] = {}
         for group in OpenAIDecisions.same_revision(candidates=candidates):
             ids = tuple(c.claim.claim_id for c in group)
@@ -86,6 +86,7 @@ class Gate:
                         inputs=tuple(
                             InferenceInput(text=c.quote, evidence=c.passage.evidence) for c in group
                         ),
+                        timeout_seconds=budget,
                         max_output_tokens=None,
                         use_provider_output_limit=False,
                         retry_cancelled=True,
@@ -122,11 +123,11 @@ class Gate:
                 asyncio.get_running_loop().time() + deadline - monotonic()
             ):
                 async with self.slots:
-                    response = await self.journal.generate(
-                        request=replace(
-                            pending, timeout_seconds=max(0.001, deadline - monotonic() - 0.02)
-                        )
-                    )
+                    # Elapsed time constrains dispatch, never the identity of a saved decision.
+                    journal = self.journal
+                    if isinstance(provider := journal.gateway, Gateway):
+                        journal = replace(journal, gateway=replace(provider, deadline=deadline))
+                    response = await journal.generate(request=pending)
 
             reply = Reply.model_validate_json(response.output_json)
         except TimeoutError:

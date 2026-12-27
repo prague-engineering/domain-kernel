@@ -39,23 +39,27 @@ class Gateway(ModelGateway):
     """Adapt the private gate packet to a detached replay receipt."""
 
     api_key: str = field(repr=False)
+    deadline: float | None = None
 
     @override
     async def generate(self, *, request: ModelRequest) -> ModelResponse:
         """Send the captured endpoint decision request and return sanitized provider metadata."""
         payload = _BODY.validate_json(request.context_json or "{}")
         started = monotonic()
+        timeout = request.timeout_seconds
+        if self.deadline is not None:
+            timeout = min(timeout, max(0.001, self.deadline - started - 0.02))
         request_id = uuid4().hex
         upstream = None
         usage = _Usage()
         _LOGGER.info("Dispatching Decisions request %s", request_id)
 
         try:
-            async with asyncio.timeout(request.timeout_seconds):
+            async with asyncio.timeout(timeout):
                 raw, upstream = await OpenAIDecisions.post(
                     body=payload,
                     api_key=self.api_key,
-                    timeout_seconds=request.timeout_seconds,
+                    timeout_seconds=timeout,
                     client_request_id=request_id,
                 )
 

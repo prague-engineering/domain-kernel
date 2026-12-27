@@ -50,10 +50,153 @@ jobs:
           printf '%s  %s\n' "$ACTIONS_LOCK_SHA256" "$RUNNER_TEMP/actions-lock/linux-amd64" | sha256sum --check --strict
           chmod +x "$RUNNER_TEMP/actions-lock/linux-amd64"
           "$RUNNER_TEMP/actions-lock/linux-amd64" --verify --no-narrow
+          bash development/check_action_controls.sh "$RUNNER_TEMP/actions-lock/linux-amd64"
+
+  candidate:
+    if: github.event_name != 'schedule'
+    name: Build independent installation inputs
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: '3.13'
+          enable-cache: false
+      - run: uv build --no-sources
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: independent-inputs
+          path: |
+            dist/*.whl
+            dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  independent:
+    name: Independent Python ${{ matrix.python }} (${{ matrix.group }})
+    needs: [candidate, security]
+    if: always() && !cancelled() && needs.candidate.result == 'success'
+    env:
+      DK75_PILLOW: ${{ needs.security.outputs.pillow }}
+    runs-on: ubuntu-latest
+    # Clean Debian userspace with no system JRE. The observer also checks bundled files.
+    container: debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        python: ['3.13', '3.14']
+        group: [base, documents, specialty, media, combined]
+    services:
+      postgres:
+        image: postgres:18.6-bookworm@sha256:f1ea2a1a4fb7b68d4836be1fdcb8a6466a89b072158bf9d97663600538c294c5
+        env:
+          POSTGRES_USER: dk_tour
+          POSTGRES_PASSWORD: disposable-ci
+          POSTGRES_DB: domain_kernel
+        options: >-
+          --health-cmd "pg_isready -U dk_tour -d domain_kernel"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - name: Prepare the disposable Linux environment
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git ca-certificates curl unzip ffmpeg libgomp1 libgl1
+          ! command -v java
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: ${{ matrix.python }}
+          enable-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: independent-inputs
+          path: ${{ runner.temp }}/candidate
+      - name: Run isolated installations and audit their actual resolutions
+        shell: bash
+        env:
+          DK_TEST_POSTGRES_DSN: postgresql://dk_tour:disposable-ci@postgres:5432/domain_kernel
+          GROUP: ${{ matrix.group }}
+          PYTHON: ${{ matrix.python }}
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          uv sync --locked --python "$PYTHON"
+          case "$GROUP" in
+            base) rows=(core-wheel core-sdist inference linkml matching ontology postgres s3 sharepoint discovery-workflow) ;;
+            documents) rows=(documents documents+inference) ;;
+            specialty) rows=(documents-specialty documents+documents-specialty) ;;
+            media) rows=(documents-media documents+documents-media) ;;
+            combined) rows=(combined) ;;
+            *) exit 1 ;;
+          esac
+          args=()
+          for row in "${rows[@]}"; do args+=(--row "$row"); done
+          uv run --locked --no-sync python -m development.consumer_install run --python "$PYTHON" \
+            --wheel "$RUNNER_TEMP"/candidate/*.whl --source "$RUNNER_TEMP"/candidate/*.tar.gz \
+            --output "$RUNNER_TEMP/observations" "${args[@]}"
+      - name: Preserve successful and failing observations
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: consumer-${{ matrix.python }}-${{ matrix.group }}
+          path: ${{ runner.temp }}/observations
+          if-no-files-found: error
+          retention-days: 14
 
   quality:
-    if: github.event_name != 'schedule'
+    if: always() && github.event_name != 'schedule'
     name: Quality (Python ${{ matrix.python }})
+    needs: [candidate, locked, independent, security]
+    env:
+      DK75_PILLOW: ${{ needs.security.outputs.pillow }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.13', '3.14']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: ${{ matrix.python }}
+          enable-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: independent-inputs
+          path: ${{ runner.temp }}/candidate
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: consumer-*
+          path: ${{ runner.temp }}/reports
+      - name: Require 34 complete installation reports for the same candidate
+        run: |
+          uv run --locked python -m development.consumer_install verify \
+            --wheel "$RUNNER_TEMP"/candidate/*.whl --source "$RUNNER_TEMP"/candidate/*.tar.gz \
+            --reports "$RUNNER_TEMP/reports"
+      - name: Require the locked suite and every consumer job to succeed
+        if: always()
+        run: |
+          test '${{ needs.candidate.result }}' = success
+          test '${{ needs.independent.result }}' = success
+          test '${{ needs.locked.result }}' = success
+          test '${{ needs.security.result }}' = success
+
+  locked:
+    if: github.event_name != 'schedule'
+    name: Locked quality (Python ${{ matrix.python }})
+    needs: candidate
     runs-on: ubuntu-latest
     # Allow for the longer 3.13 coverage run and its extra tour and SBOM checks.
     timeout-minutes: ${{ matrix.python == '3.13' && 75 || 60 }}
@@ -115,15 +258,23 @@ jobs:
           DK_TEST_POSTGRES_DSN: postgresql://dk_tour:disposable-ci@127.0.0.1:55432/domain_kernel
         run: |
           report="$RUNNER_TEMP/sdk-coverage"
-          pytest_args=()
+          pytest_args=("--junitxml=$report/pytest.xml")
           if [ '${{ matrix.python }}' = '3.13' ]; then
-            pytest_args+=("--cov-report=json:$report/coverage.json" "--cov-report=html:$report/html"
-              "--junitxml=$report/pytest.xml")
+            pytest_args+=("--cov-report=json:$report/coverage.json" "--cov-report=html:$report/html")
           fi
           uv run --locked --extra ontology --extra linkml --extra documents --extra discovery-workflow \
             --extra matching --extra s3 --extra sharepoint --extra postgres \
             pytest -m "not notebook" --cov --cov-report=term-missing "${pytest_args[@]}"
+          uv run --locked --no-sync python -m development.consumer_install.controls \
+            --junit "$report/pytest.xml" --output "$RUNNER_TEMP/controls"
         shell: bash
+      - name: Preserve mandatory control outcomes
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: consumer-controls-${{ matrix.python }}
+          path: ${{ runner.temp }}/controls/controls.json
+          if-no-files-found: error
+          retention-days: 14
       - name: Summarize SDK coverage
         if: matrix.python == '3.13'
         run: |
@@ -158,12 +309,17 @@ jobs:
             ${{ runner.temp }}/sdk-coverage/html
           if-no-files-found: error
           retention-days: 7
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: independent-inputs
+          path: ${{ runner.temp }}/candidate
       - name: Build wheel and source distribution twice and compare
         run: |
           uv build --no-sources
           uv build --no-sources --out-dir "$RUNNER_TEMP/rebuild"
           for artifact in dist/*.whl dist/*.tar.gz; do
             cmp "$artifact" "$RUNNER_TEMP/rebuild/$(basename "$artifact")"
+            cmp "$artifact" "$RUNNER_TEMP/candidate/$(basename "$artifact")"
           done
       - name: Check core wheel and sdist, each extra and combined extras in isolation
         env:
@@ -301,11 +457,13 @@ jobs:
 
   security:
     name: Dependency security
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
     permissions:
       contents: read
       pull-requests: read
+    outputs:
+      pillow: ${{ steps.audit.outputs.pillow }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -318,41 +476,13 @@ jobs:
           cache-dependency-glob: uv.lock
       # Native audit includes all extras and dependency groups without installing them.
       - name: Audit locked dependencies
+        id: audit
         shell: bash
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
           GH_TOKEN: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.token || '' }}
-        run: |
-          set -euo pipefail
-          args=()
-          today=$(date -u +%F)
-          # The document extras still require unpatched Pillow. The maintainer
-          # approved PR #151 and only the first CI attempt on its merge into main.
-          eligible=false
-          if [[ "$GITHUB_REPOSITORY" == prague-engineering/domain-kernel &&
-                "$BASE_SHA" == aaf10fedbbc2f15e363991c875fceb8e77ec22b7 ]] &&
-             version=$(uv version --short --locked) && [[ "$version" == 0.1.0a1 ]]; then
-            if [[ "$GITHUB_EVENT_NAME" == pull_request && "$GITHUB_REF" == refs/pull/151/merge ]]; then
-              eligible=true
-            elif [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main &&
-                    "$GITHUB_RUN_ATTEMPT" == 1 ]] &&
-                 gh api "repos/$GITHUB_REPOSITORY/pulls/151" |
-                   jq -e --arg sha "$GITHUB_SHA" '
-                     .merged == true and .base.ref == "main" and .merge_commit_sha == $sha
-                   ' > /dev/null; then
-              eligible=true
-            fi
-          fi
-          # Stop on a newer PyPI release even if the advisory feed lags.
-          if [[ "$eligible" == true && "$today" < 2027-01-07 ]] &&
-             locked=$(uv tree --locked --universal --depth 0 --package pillow --color never) &&
-             [[ "$locked" == 'pillow v13.0.0' ]] &&
-             curl -fsS --max-time 15 https://pypi.org/pypi/pillow/json |
-               jq -e '.info.version == "13.0.0"' > /dev/null; then
-            args=(--ignore-until-fixed GHSA-rr9w-vmjp-9cg9)
-            echo "::notice::Exception for ${args[1]} on $GITHUB_REF expires on a fix or 2027-01-07 UTC, whichever comes first."
-          fi
-          uv audit --locked "${args[@]}"
+        run: bash development/audit_locked.sh
 
   docs:
     if: github.event_name != 'schedule'
