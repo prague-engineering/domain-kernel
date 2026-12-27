@@ -67,10 +67,13 @@ pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 async def test_document_registry_matches_pinned_docling_input_catalog() -> None:
     from docling.datamodel.base_models import FormatToExtensions, InputFormat  # noqa: PLC0415
 
-    assert {kind.value for kind in DocumentFormat} == {kind.value for kind in InputFormat}
-    for kind, extensions in FormatToExtensions.items():
+    # Docling 2.159.1 also reads MediaWiki. The SDK has no MediaWiki contract.
+    upstream = {kind.value for kind in InputFormat}
+    assert {kind.value for kind in DocumentFormat} == upstream - {"mediawiki"}
+    for kind in DocumentFormat:
+        extensions = FormatToExtensions[InputFormat(kind.value)]
         assert {extension.casefold() for extension in extensions}.issubset(
-            DOCUMENT_EXTENSIONS[DocumentFormat(kind.value)]
+            DOCUMENT_EXTENSIONS[kind]
         )
 
 

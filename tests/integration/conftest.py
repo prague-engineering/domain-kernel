@@ -20,6 +20,7 @@ from domain_kernel._database import (
     SQLiteSettings,
 )
 from domain_kernel.configuration import Env, PostgreSQL
+from tests.support.discovery.observations import Observations
 from tests.support.persistence.database_backend import DatabaseBackend
 
 if TYPE_CHECKING:
@@ -33,6 +34,17 @@ type _Backend = Literal["sqlite", "postgresql"]
 class _Parameter(Protocol):
     @property
     def param(self) -> _Backend: ...
+
+
+class _ObservationRequest(Protocol):
+    @property
+    def node(self) -> pytest.Item: ...
+
+
+@pytest.fixture
+def record_observation(request: _ObservationRequest) -> Observations:
+    """Retain the installed scenario measurements and individual checks."""
+    return Observations(item=request.node)
 
 
 @pytest_asyncio.fixture(params=["sqlite", "postgresql"])

@@ -17,6 +17,9 @@ from domain_kernel.discovery.application.protocols.model_gateway import ModelGat
 from domain_kernel.discovery.domain.policies.schema_discovery_policy import SchemaDiscoveryPolicy
 from domain_kernel.discovery.infrastructure.langgraph.discovery_stage import DiscoveryStage
 from domain_kernel.discovery.infrastructure.langgraph.execution import _Execution
+from domain_kernel.discovery.infrastructure.langgraph.fresh_work_required_error import (
+    FreshWorkRequiredError,
+)
 from domain_kernel.discovery.infrastructure.langgraph.lang_graph_configuration import (
     LangGraphConfiguration,
 )
@@ -67,6 +70,10 @@ class LangGraphDiscoveryGateway(LangGraphConfiguration, ModelGateway):
         stages = self._stages(execution=execution)
         state: _State = {"batches": StageHelpers.groups(request, self.batch_bytes)}
         saved = await execution.checkpoint.restore()
+        if saved is None and execution.state.checkpoint_only:
+            raise InferenceError(
+                message="No saved result matches. Supply the original request and configuration."
+            )
         for name, node in stages:
             if saved is not None:
                 if name == saved.stage:
@@ -75,10 +82,15 @@ class LangGraphDiscoveryGateway(LangGraphConfiguration, ModelGateway):
                 continue
 
             run_stage = execution.checkpoint.checkpointed(name, node)
-            state = await run_stage(state)
+            try:
+                state = await run_stage(state)
+            except FreshWorkRequiredError as error:
+                raise InferenceError(message=str(error)) from None
 
         if saved is not None:
-            raise InferenceError(message="Unknown stage in the saved graph checkpoint.")
+            raise InferenceError(
+                message="Unsupported stage. Use a compatible reader or checkpoint."
+            )
 
         state = _STATE.validate_python(state)
 

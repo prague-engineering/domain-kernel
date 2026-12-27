@@ -329,6 +329,8 @@ class RelationshipStages:
             inputs=self._state.request.inputs,
             blocked_names=alias_names | self._state.approved | self._state.pending_concepts.keys(),
         )
+        if candidates:
+            self._state.require_inference()
         bypassed = await gate.route(
             request=self._state.request,
             audit=audit,

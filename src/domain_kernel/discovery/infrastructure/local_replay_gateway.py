@@ -23,6 +23,7 @@ from domain_kernel.discovery.application.protocols.schema_discovery_gateway impo
 )
 from domain_kernel.discovery.application.results.model_response import ModelResponse
 from domain_kernel.discovery.application.results.truncated_response import TruncatedResponse
+from domain_kernel.discovery.infrastructure.replay.request_identity import RequestIdentity
 from domain_kernel.discovery.infrastructure.replay.timed_out_response import _TimedOutResponse
 from domain_kernel.shared.domain.codecs.record_codec import RecordCodec
 from domain_kernel.shared.hashing import Hashing
@@ -143,20 +144,7 @@ class LocalReplayGateway(ModelGateway):
         """Reserve before dispatch and capture returned bytes before semantic validation."""
         key = Hashing.hash_json(
             value=RecordCodec.to_value(
-                value=(
-                    self.profile,
-                    request.scope,
-                    request.instructions,
-                    request.response_schema_json,
-                    request.context_json,
-                    tuple((part.text, part.evidence) for part in request.inputs),
-                    *(
-                        (request.max_output_tokens,)
-                        if request.max_output_tokens is not None
-                        else ()
-                    ),
-                    *(("provider-output-limit",) if request.use_provider_output_limit else ()),
-                )
+                value=("model-response-v2", self.profile, RequestIdentity.fields(request))
             )
         ).value
         cached = await self._reservation(key=key, retry_cancelled=request.retry_cancelled)

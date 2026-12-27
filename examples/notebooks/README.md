@@ -72,6 +72,7 @@ prepared environment.
 | If you need to… | Start here |
 |---|---|
 | Parse the original AI Act PDFs or an ELI workbook | [Legislative originals](#legislative-originals), [Docling](#document-parser-resources), [tabular sources](#tabular-resources) |
+| Reopen a retained staged result without a model call | [Offline recovery](#recover-a-staged-request-offline) |
 | Discover an ontology from your own PDF or run the separate pinned corpus | [Live discovery with LiteLLM](#live-discovery) |
 | Reuse definitions or load an ontology | [Reference packs and dependencies](#reference-packs-and-dependencies), [ontology resources](#ontology-resources) |
 | Classify a reviewed ontology or extract a STAR module | [Formal reasoning](#optional-formal-reasoning), [locality extraction](#optional-locality-module-extraction) |
@@ -172,6 +173,153 @@ file revision and Docling engine versions. Parse the selected pages and resolve 
 uv run --locked --group notebook --extra documents python -m examples.notebooks.inspect_originals \
   --originals "$DOMAIN_KERNEL_TOUR_ORIGINALS" --models "$DOMAIN_KERNEL_TOUR_DOCLING_MODELS"
 ```
+
+### Recover a staged request offline
+
+The `discovery-workflow` extra is empty and keeps older installation
+commands working. The public `domain_kernel.LangGraphDiscoveryGateway`
+runs the SDK's ordered stages without installing or importing LangGraph.
+Offline recovery uses [the same example](../recover_discovery.py) as the
+installed tests. It reopens a captured staged request. Compact discovery
+uses a different path.
+
+A parcel was scanned at 10:02 and signed for at 10:07. The example ingests
+a Word policy, proposes `delivery-time` with a scripted provider and checks
+the cited sentence through `project.get_evidence`. The policy chooses the
+signature. The example checks the definition and evidence, without computing
+a timestamp.
+
+Run this synthetic example from a checkout with the wheel from the
+[release checks](../../docs/releasing.md#verify-independent-installations).
+The commands copy the example and a scripted test fixture outside the checkout.
+They need no model credentials. Use the same shell in which you set
+`release_check_dir`.
+
+```sh
+wheel=$(echo "$release_check_dir"/dist/*.whl)
+work=$(mktemp -d)
+cp examples/recover_discovery.py tests/support/discovery/delivery.py "$work/"
+(
+  cd "$work"
+  uv venv --no-config --python 3.13 .venv
+  uv pip install --no-config --exclude-newer "7 days" --python .venv/bin/python \
+    "domain-kernel[documents,inference] @ file://$wheel"
+  uv pip check --no-config --python .venv/bin/python
+  .venv/bin/python -E -s - <<'PY'
+import asyncio
+import shutil
+from dataclasses import replace
+from pathlib import Path
+
+import domain_kernel as dk
+from delivery import MEANING, Script, delivery
+from recover_discovery import OfflineRecovery
+
+async def demo() -> None:
+    main, paragraph = Script(), Script()
+    gateway = dk.LangGraphDiscoveryGateway(
+        directory=Path.cwd() / "original",
+        gateway=main,
+        profile="dispatch",
+        stage_routes={
+            dk.DiscoveryStage.EXTRACT: dk.DiscoveryStageRoute(
+                profile="first-paragraph", gateway=paragraph
+            )
+        },
+        evidence_bound=False,
+        retain_responses=True,
+    )
+    request, saved = await delivery(workspace=Path.cwd(), gateway=gateway)
+    assert paragraph.attempts == ["extract"]
+    assert main.attempts == ["coverage", "verify"]
+    paragraph.stop = main.stop = True
+    copy = Path.cwd() / "private"
+    shutil.copytree(src=gateway.directory / "checkpoints", dst=copy / "checkpoints")
+    stage_only = replace(gateway, gateway=None)
+    assert request.context_json is not None
+    changed = replace(
+        request, context_json=request.context_json.replace("Delivery operations", "Invoicing")
+    )
+    try:
+        await OfflineRecovery.recover(gateway=stage_only, directory=copy, request=changed)
+    except dk.InferenceError as error:
+        print(error)
+    else:
+        raise AssertionError("Unexpected answer for invoicing")
+    response = await OfflineRecovery.recover(
+        gateway=stage_only, directory=copy, request=request
+    )
+    assert response == saved and MEANING in response.output_json
+    assert paragraph.attempts == ["extract"]
+    assert main.attempts == ["coverage", "verify"]
+    assert not list(copy.glob("*.sqlite3*"))
+    print(MEANING)
+
+asyncio.run(demo())
+PY
+)
+```
+
+Expect a message that no saved result matches and a request for the original
+inputs. Then expect “The time the recipient signs for the parcel.” The saved
+citation points to “Delivery time is the time the recipient signs for the
+parcel.” Both provider counts stay unchanged during recovery.
+
+#### Use your own saved work
+
+Only use retained checkpoints you are authorized to read. Preserve the
+original `ModelRequest` at entry to the staged gateway, including source
+identities, evidence, context and request ID. Keep the matching profile,
+settings and stage routes. Use a private, trusted copy of `checkpoints/`
+with its pointers and `objects/`. Exclude links, response journals
+(`stages.sqlite3`, `stage-routes.sqlite3`, `endpoint-decisions.sqlite3`)
+and sidecars. Do not share that directory with concurrent writers.
+Successful assembly can write an audit report in the copy.
+
+Pass the original configuration to `OfflineRecovery.recover` with that
+copy and request. The example deliberately leaves an extraction route
+connected in its input. Clearing only the primary gateway would still let
+that override send. The helper disconnects every route on a separate
+configuration, keeps stage profiles, freezes the effective endpoint
+decision mode and retains the mention detector's profile and ordered labels.
+It checks isolation before generation. Removing the overrides or changing
+the labels can change the checkpoint key. Never replace predictions with
+an empty list.
+
+Keep the original table flags, concept aliases and pins, pending concepts,
+continuation and output limits. An unset byte limit differs from the SDK's
+default of 131,072 bytes.
+
+**Checkpoint format change.** This alpha uses new checkpoint and journal
+keys. Each current snapshot must identify its request, even if its digest
+is valid. This version never falls back to earlier keys. A pre-change capture
+will report no match even with the original inputs. Preserve it separately
+and obtain authorization for a new run in a clean directory. Never rename
+an old pointer or copy response journals to force a match.
+
+#### Respond to a refusal
+
+Catch `domain_kernel.InferenceError`. A refusal yields no definition. Preserve
+the original and the failed copy. Fix the cause on another private copy.
+
+| Diagnostic | Safe action |
+| --- | --- |
+| Active primary, stage, endpoint provider or mention predictor | Disconnect the named route on the recovery copy before generation. Never fall back to the original client. |
+| No matching result | Restore the original document, source identities, question, profiles, labels and effective decision mode. A scan-time policy or an invoicing request needs separate work. |
+| Damaged pointer | Restore the verified pointer from backup. |
+| Referenced object missing | Restore the exact object named by the pointer. |
+| Integrity failure | Restore the verified bytes. Never recompute the pointer to bless damaged data. |
+| Checkpoint identity mismatch | Restore the matching pointer and object from the same verified capture. Never redirect a pointer to another result. |
+| Invalid checkpoint data | Restore a complete supported checkpoint on a new private copy. |
+| Required stage missing | Restore a complete supported checkpoint. |
+| Unsupported stage | Use a compatible reader or checkpoint. Do not guess which stages finished. |
+| A new prediction or fresh inference is required | Supply a completed checkpoint or obtain separate authorization for ordinary resumption. |
+
+With separate authorization the original scripted configuration can resume
+after a verified intermediate stage. For example, a saved coverage step
+continues at verification. A completed match needs no new provider call or
+response journal. Recovery requires checkpoints captured with the current
+staged request identity.
 
 ### Live discovery
 
