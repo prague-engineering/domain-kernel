@@ -44,6 +44,38 @@ It preserves [the #75 identity cut](dk1-002-installation.md) and does not
 restore acceptance of unbound checkpoints. The four product choices are
 documented in the [data-handling guide][guide].
 
+## Temporary Pillow disposition for PR #156
+
+**Amendment on 27 December 2026.** The maintainer approved a separate
+exception for [#156](https://github.com/prague-engineering/domain-kernel/pull/156).
+The [first CI run](https://github.com/prague-engineering/domain-kernel/actions/runs/52114347281)
+on head `ddcb1a3e06ac295dfefe084e38abe84333a54976` failed the locked
+audit and 12 of 34 Linux installation reports solely on
+[GHSA-rr9w-vmjp-9cg9](https://github.com/advisories/GHSA-rr9w-vmjp-9cg9).
+The [reviewed OSV record](https://osv.dev/vulnerability/GHSA-rr9w-vmjp-9cg9)
+listed no fix. [PyPI](https://pypi.org/project/pillow/) still listed
+Pillow 13.0.0 as the latest release. This allows verification with controlled
+inputs to proceed while the risk of a process crash in ImageMath remains.
+
+The [locked audit](../../development/audit_locked.sh) accepts this finding
+only for SDK 0.1.0a1 on the same-repository `dk1-003-data-handling` PR #156
+against `main` at `4f9f2a68e95e4ee3d5b49d67107bd8e3c6b84d6a` and the
+first CI run of its confirmed merge from that base. Local audits, other PRs,
+tags, schedules, manual runs and subsequent main runs stay strict.
+The [installation check](../../development/consumer_install/pillow.py)
+requires the audit output and the same GitHub revision. Only transitive
+Pillow 13.0.0 in `documents`, `documents-specialty`,
+`documents+documents-specialty`, `documents+documents-media`,
+`documents+inference` and `combined` qualifies.
+
+Keep the finding visible, the seven-day cooldown intact and all other
+findings blocking. The approval ends on a new release, a changed advisory,
+missing evidence or 7 January 2027 at 00:00 UTC, whichever comes first.
+Remove the exception and repeat both audits when ordinary enforcement
+resumes. The [scope tests](../../tests/unit/tooling/test_pillow_exception.py)
+cover the approval and refusal paths. This amendment leaves the historical
+verdicts below unchanged and grants no merge or release approval.
+
 ## Candidate and procedure
 
 The worktree identity returned by [revision()](../../development/consumer_install/report.py)
