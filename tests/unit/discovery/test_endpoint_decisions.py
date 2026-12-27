@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import replace
-from typing import TYPE_CHECKING, final
+from typing import TYPE_CHECKING
 
-import httpx
 import pytest
 
+from domain_kernel import InferenceDestination
 from domain_kernel.discovery.application.policies.endpoints import (
     endpoint_decisions_policy as endpoint_decisions,
 )
@@ -18,7 +19,9 @@ from domain_kernel.discovery.application.schemas.claims.identified_claim import 
 from domain_kernel.discovery.application.schemas.decisions.reply import Reply
 from domain_kernel.discovery.application.state.claim_graph import ClaimGraph
 from domain_kernel.discovery.infrastructure import openai_decisions
+from domain_kernel.discovery.infrastructure.managed_transport import Release
 from tests.support.discovery.make_request import make_request
+from tests.support.inference import synthetic_access
 
 if TYPE_CHECKING:
     from domain_kernel.shared.json_value import JsonValue
@@ -147,36 +150,28 @@ async def test_openai_transport_submits_the_choice_json_to_the_official_api(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     packet: dict[str, JsonValue] = {"model": "gpt-6-luna", "questions": [{"name": "fixture"}]}
-    calls: list[httpx.Request] = []
-
-    def respond(request: httpx.Request) -> httpx.Response:
-        calls.append(request)
-        return httpx.Response(
-            200, json={"answers": []}, headers={"x-request-id": "saved-provider-id"}
-        )
-
-    kwargs: list[dict[str, object]] = []
-
-    def client(**options: object) -> httpx.AsyncClient:
-        kwargs.append(options)
-        return httpx.AsyncClient(transport=httpx.MockTransport(respond))
-
-    @final
-    class Module:
-        AsyncClient = staticmethod(client)
-        TimeoutException = httpx.TimeoutException
-
-    def load_module(_name: str) -> type[Module]:
-        return Module
-
-    monkeypatch.setattr(openai_decisions, "import_module", load_module)
-    body, identifier = await openai_decisions.OpenAIDecisions.post(
-        body=packet, api_key="fixture-key", timeout_seconds=0.5, client_request_id="fixture-id"
+    target = InferenceDestination(
+        url="https://api.openai.com/v1/decisions", deployment="gpt-6-luna"
     )
-    (request,) = calls
-    assert str(request.url) == "https://api.openai.com/v1/decisions"
-    assert request.headers["Authorization"] == "Bearer fixture-key"
-    assert request.headers["X-Client-Request-Id"] == "fixture-id"
-    assert kwargs == [{"timeout": 0.5, "follow_redirects": False, "trust_env": False}]
+
+    async def send(
+        release: Release, *, api_key: str, timeout_seconds: float, request_id: str
+    ) -> tuple[object, str]:
+        assert release.handoff.destination == target
+        assert json.loads(release.handoff.content) == packet
+        assert api_key == "fixture-key"
+        assert timeout_seconds == expected_timeout
+        assert request_id == "fixture-id"
+        return {"answers": []}, "saved-provider-id"
+
+    expected_timeout = 0.5
+    monkeypatch.setattr(Release, "post", send)
+    body, identifier = await openai_decisions.OpenAIDecisions.post(
+        body=packet,
+        api_key="fixture-key",
+        timeout_seconds=0.5,
+        client_request_id="fixture-id",
+        access=synthetic_access(destination=target),
+    )
     assert body == {"answers": []}
     assert identifier == "saved-provider-id"

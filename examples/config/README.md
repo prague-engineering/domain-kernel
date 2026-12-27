@@ -23,9 +23,9 @@ for the supported states and recovery steps. Omit the database setting to use
 lazy initialization at the default path.
 
 Without a gateway, `Client(config="domain-kernel.toml")` is equivalent. To use a
-host-owned inference gateway, pass `model_gateway=gateway` to `from_toml()` or
-`ClientConfiguration(...)`, not to `Client` or the TOML file. Constructing the
-client does not run inference. The same setup works in a backend or Jupyter.
+host-owned inference gateway, wrap it in `HostManagedGateway(gateway=extension,
+integration_id="company")` and pass the result as `model_gateway` to
+`from_toml()` or `ClientConfiguration(...)`. Constructing the client does not run inference. The same setup works in a backend or Jupyter.
 
 The embedding application controls which projects a caller can access. Project
 selection scopes SDK operations; it is not an authentication mechanism.
@@ -306,7 +306,8 @@ example, they refer to objects below `manufacturing/` in the configured input
 bucket. The source descriptors remain unchanged. Resolve the configured provider
 and record its actual origin, version, and content digest when acquiring content.
 Configure a supported gateway, such as `LiteLLMGateway`, with your provider and
-model. No workflow or gateway opt-in is needed. See the
+model. [Authorize the exact endpoint and content](../../docs/architecture/data-handling.md)
+before sending. See the
 [discovery chapter](../../docs/architecture/discovery-and-reconciliation.md) for setup and resume.
 
 With the dotenv-enabled example, select `ReaderLocation(reader="manuals", path=...)`

@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import sys
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
@@ -32,6 +33,7 @@ from domain_kernel.sources.application.contracts import ReaderLocation
 from domain_kernel.sources.infrastructure.aws import AwsCredentialSnapshot, S3Connection
 from tests.support.discovery.delivery import POLICY, Script, delivery
 from tests.support.discovery.make_request import make_request
+from tests.support.inference import SYNTHETIC_LUNA, fixture_gateway
 
 
 async def _postgres() -> None:
@@ -149,7 +151,11 @@ def _structural(extra: str) -> None:
 async def _discovery(extra: str) -> None:
     script = Script()
     gateway = dk.LangGraphDiscoveryGateway(
-        directory=Path.cwd() / extra, profile="script", gateway=script, evidence_bound=False
+        retain_responses=True,
+        directory=Path.cwd() / extra,
+        profile="script",
+        gateway=fixture_gateway(script),
+        evidence_bound=False,
     )
     request = make_request(name="delivery", text=POLICY, scope="Delivery operations", arm="script")
     if extra == "documents":
@@ -167,12 +173,18 @@ async def _discovery(extra: str) -> None:
             "choices": [{"finish_reason": "stop", "message": {"content": "{}"}}],
         }
         with patch("litellm.acompletion", new_callable=AsyncMock, return_value=response) as call:
-            reply = await dk.LiteLLMGateway(api_key="fixture", reasoning_effort="xhigh").generate(
-                request=request
-            )
+            try:
+                _ = await dk.LiteLLMGateway(
+                    access=replace(SYNTHETIC_LUNA, state_directory=Path.cwd() / "private"),
+                    api_key="fixture",
+                    reasoning_effort="xhigh",
+                ).generate(request=request)
+            except dk.DispatchDeniedError as exc:
+                if "verifiable" not in str(exc):
+                    raise
+            else:
+                raise ValueError("Unverified scripted response accepted")
             call.assert_awaited_once()
-            if reply.output_json != "{}":
-                raise ValueError("Unexpected scripted completion")
         return
     if script.attempts != ["extract", "coverage", "verify"]:
         raise ValueError("Unexpected staged calls")

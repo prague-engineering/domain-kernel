@@ -19,9 +19,13 @@ from domain_kernel.sources.application.service import CaptureRequest, Sources
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
+    from domain_kernel._removal import PayloadService
     from domain_kernel.bundles import DomainModelBundle
     from domain_kernel.discovery.application.protocols.extract_proposals import ExtractProposals
+    from domain_kernel.discovery.application.results.model_response import ModelResponse
     from domain_kernel.discovery.application.settings.extraction_settings import ExtractionSettings
+    from domain_kernel.discovery.domain.identifiers.discovery_run_id import DiscoveryRunId
+    from domain_kernel.limits import LimitReport
     from domain_kernel.modeling.application.exports import ExportDestination
     from domain_kernel.modeling.application.validation import CompositeModelValidator
     from domain_kernel.modeling.domain.enums.model_kind import ModelKind
@@ -31,6 +35,12 @@ if TYPE_CHECKING:
     from domain_kernel.projects.domain.project_info import ProjectInfo
     from domain_kernel.reconciliation.application.ports import SimilarityScorer
     from domain_kernel.reference_packs.api.packs import ReferencePack
+    from domain_kernel.retained_data import (
+        PayloadReference,
+        RemovalPlan,
+        RemovalResult,
+        RetainedData,
+    )
     from domain_kernel.shared.application.protocols.catalog_transaction import CatalogTransaction
     from domain_kernel.shared.application.protocols.unit_of_work_factory import UnitOfWorkFactory
     from domain_kernel.shared.application.results.page import Page
@@ -70,6 +80,7 @@ class Project:
         publication_rules: PublicationRules,
         principal: Principal = DEFAULT_PRINCIPAL,
         source_runtime: SourceRuntime | None = None,
+        source_limits: LimitReport | None = None,
         extraction_settings: ExtractionSettings | None = None,
         similarity_scorer: SimilarityScorer | None = None,
         artifact_destinations: Mapping[str, ExportDestination] | None = None,
@@ -81,6 +92,7 @@ class Project:
         self._resources = resources
         self._publication_rules = publication_rules
         self._source_runtime = source_runtime
+        self._source_limits = source_limits
         self._extraction_settings = extraction_settings
         self._similarity_scorer = similarity_scorer
         self._artifact_destinations = artifact_destinations
@@ -134,6 +146,7 @@ class Project:
             artifact_destinations=self._artifact_destinations,
             validator=self._validator,
             extraction=self._extraction(),
+            data_authority=self._source_runtime.data_authority if self._source_runtime else None,
             similarity_scorer=self._similarity_scorer,
         )
 
@@ -149,6 +162,7 @@ class Project:
             artifact_destinations=self._artifact_destinations,
             validator=self._validator,
             extraction=self._extraction(),
+            data_authority=self._source_runtime.data_authority if self._source_runtime else None,
             similarity_scorer=self._similarity_scorer,
         )
 
@@ -196,6 +210,13 @@ class Project:
                 idempotency_key=idempotency_key,
             ),
         )
+
+    @property
+    def source_limits(self) -> LimitReport:
+        """Read captured source ceilings and their origins without opening a reader."""
+        if self._source_limits is None:
+            raise MissingCapabilityError(message="Configure project source capabilities")
+        return self._source_limits
 
     async def ingest_sources(
         self,
@@ -297,6 +318,45 @@ class Project:
             revision=revision,
             processing_fingerprint=processing_fingerprint,
         )
+
+    def _payloads(self) -> PayloadService:
+        from domain_kernel._journal_payloads import journals  # noqa: PLC0415
+        from domain_kernel._removal import PayloadService  # noqa: PLC0415
+
+        if self._source_runtime is None:
+            raise MissingCapabilityError(message="Configure project source capabilities")
+        selected = None if self._extraction_settings is None else self._extraction_settings.gateway
+        return PayloadService(
+            project=self.id,
+            actor=self._principal.actor,
+            resources=self._resources,
+            runtime=self._source_runtime,
+            journals=journals(gateway=selected),
+        )
+
+    async def inspect_retained_data(
+        self, *, source_revision: SourceRevision | None = None, run_id: DiscoveryRunId | None = None
+    ) -> RetainedData:
+        """Locate scoped managed copies and distinguish structural and shared records."""
+        return await self._payloads().inspect(
+            revision=source_revision, run=None if run_id is None else run_id.value
+        )
+
+    async def plan_data_removal(self, *, targets: Sequence[PayloadReference]) -> RemovalPlan:
+        """Inspect the consequences before choosing an idempotency key."""
+        return await self._payloads().plan(targets=tuple(targets))
+
+    async def remove_data(self, *, plan: RemovalPlan, idempotency_key: str) -> RemovalResult:
+        """Apply or resume the exact authorized removal and verify its effects."""
+        return await self._payloads().remove(plan=plan, key=idempotency_key)
+
+    async def verify_data_removal(self, *, removal_id: str) -> RemovalResult:
+        """Verify that the managed copies are no longer available."""
+        return await self._payloads().verify(identity=removal_id)
+
+    async def replay_response(self, *, payload: PayloadReference) -> ModelResponse:
+        """Read one authorized journal payload without generating a response."""
+        return await self._payloads().replay(target=payload)
 
     async def copy_source_original(
         self,

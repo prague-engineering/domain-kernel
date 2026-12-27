@@ -10,6 +10,7 @@ from pydantic import BaseModel
 
 import domain_kernel as dk
 from tests.support.discovery.make_request import make_request
+from tests.support.inference import fixture_gateway
 
 
 class LookupFixture(BaseModel):
@@ -92,9 +93,10 @@ async def capture_lookup(directory: Path) -> tuple[dk.ModelRequest, dk.ModelResp
     request = lookup_request()
     script = _LookupStages()
     gateway = dk.LangGraphDiscoveryGateway(
+        retain_responses=True,
         directory=directory,
         profile="discovery-standards-v1",
-        gateway=script,
+        gateway=fixture_gateway(script),
         evidence_bound=False,
         verification="aggregate",
     )

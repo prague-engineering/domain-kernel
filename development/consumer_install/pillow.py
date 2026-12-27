@@ -15,7 +15,6 @@ if TYPE_CHECKING:
     from development.consumer_install.inventory import Selection
 
 _ADVISORY: Final = "GHSA-rr9w-vmjp-9cg9"
-_BASE: Final = "e4527aca764e5ddef5abb3cfed083e9a5c8501f0"
 _EXPIRES: Final = datetime(2027, 1, 7, tzinfo=UTC)
 _REVIEWED: Final = "2026-12-22T00:45:13.627279936Z"
 _PROFILES: Final = frozenset(
@@ -75,9 +74,8 @@ class PillowException(BaseModel):
         affected = {key: items for key, items in findings.items() if items}
         authorized = (
             os.environ.get("GITHUB_ACTIONS") == "true"
-            and os.environ.get("DK75_PILLOW") == _ADVISORY
-            if "GITHUB_ACTIONS" in os.environ
-            else revision.startswith(_BASE + "+")
+            and os.environ.get("DK76_PILLOW") == _ADVISORY
+            and os.environ.get("GITHUB_SHA") == revision
         )
         if (
             not authorized

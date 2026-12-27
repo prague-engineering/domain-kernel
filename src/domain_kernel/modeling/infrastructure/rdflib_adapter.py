@@ -67,6 +67,7 @@ def _invoke[T](
                 action,
             ],
             input=RecordCodec.encode(value=message, root_type=type(message)),
+            env={},
             capture_output=True,
             check=False,
             timeout=message.limits.timeout_ms / 1000,

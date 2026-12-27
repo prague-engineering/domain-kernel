@@ -93,6 +93,7 @@ class PackageMatrix:
             suite = tuple(test for extra in extras for test in CHECKS[extra].tests)
             if profile == "combined":
                 suite += (
+                    "tests/integration/discovery/test_freight_data_handling.py",
                     "tests/integration/modeling/interchange/test_json_schema_projection.py",
                     "tests/integration/modeling/interchange/test_reviewed_projections.py",
                 )

@@ -131,11 +131,11 @@ class Gate:
 
             reply = Reply.model_validate_json(response.output_json)
         except TimeoutError:
-            reply = Reply(status="timeout", seconds=0)
+            raise
         except ValidationError:
             reply = Reply(status="malformed", seconds=0)
         except (InferenceError, OSError):
-            reply = Reply(status="unavailable", seconds=0)
+            raise
 
         audit.calls.append(
             CallReceipt(

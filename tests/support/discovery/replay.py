@@ -131,14 +131,17 @@ class Replay(BaseModel):
         provider = (
             dk.LiteLLMGateway(api_key="fixture-key", reasoning_effort="xhigh")
             if self.decisions
-            else Recorder()
+            else dk.HostManagedGateway(integration_id="no-send", gateway=Recorder())
         )
         original = dk.LangGraphDiscoveryGateway(
             directory=directory.parent / "original",
             profile=self.profile,
             gateway=provider if self.primary else None,
             stage_routes={
-                s: dk.DiscoveryStageRoute(profile=p, gateway=Recorder())
+                s: dk.DiscoveryStageRoute(
+                    profile=p,
+                    gateway=dk.HostManagedGateway(integration_id="no-send", gateway=Recorder()),
+                )
                 for s, p in self.routes.items()
             },
             proposal_batching=self.batching,

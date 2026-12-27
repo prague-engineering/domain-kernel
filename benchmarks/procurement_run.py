@@ -45,6 +45,7 @@ from domain_kernel import (
     Document,
     DocumentFormat,
     Excel,
+    HostManagedGateway,
     InferenceInput,
     LangGraphDiscoveryGateway,
     ModelKind,
@@ -628,7 +629,8 @@ async def run_packet(  # noqa: PLR0913 - Keep benchmark inputs and replay settin
         asyncio.to_thread(root.resolve), asyncio.to_thread(derived.resolve)
     )
     graph = LangGraphDiscoveryGateway(
-        gateway=provider,
+        retain_responses=True,
+        gateway=HostManagedGateway(integration_id="procurement-benchmark", gateway=provider),
         directory=workspace / "receipts",
         profile=profile,
     )
@@ -641,7 +643,7 @@ async def run_packet(  # noqa: PLR0913 - Keep benchmark inputs and replay settin
                 FilesystemReader(name="visible", root=visible_root),
             ],
             parsers=Parsers(documents=DoclingParser()),
-            retention=Retention(extracted_text=True),
+            retention=Retention(extracted_text=True).with_changes(model_responses=True),
         )
     )
     project = await client.create_project(name="discovery")

@@ -11,13 +11,18 @@ import domain_kernel as dk
 from tests.support.discovery.delivery import POLICY, Script
 from tests.support.discovery.handlers import traced_handlers
 from tests.support.discovery.make_request import make_request
+from tests.support.inference import fixture_gateway
 
 
 async def resume(directory: Path) -> None:
     request = make_request(name="delivery", text=POLICY, scope="Delivery operations", arm="resume")
     provider = Script()
     gateway = dk.LangGraphDiscoveryGateway(
-        directory=directory, profile="policy", gateway=provider, evidence_bound=False
+        retain_responses=True,
+        directory=directory,
+        profile="policy",
+        gateway=fixture_gateway(provider),
+        evidence_bound=False,
     )
     with traced_handlers() as trace:
         response = await gateway.generate(request=request)

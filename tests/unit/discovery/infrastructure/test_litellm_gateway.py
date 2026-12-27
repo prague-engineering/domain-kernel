@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sqlite3
+from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, ClassVar
@@ -9,10 +11,13 @@ from typing import TYPE_CHECKING, ClassVar
 import pytest
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 
+import domain_kernel as dk
 from domain_kernel import (
+    DispatchDeniedError,
     Evidence,
     EvidenceId,
     ExternalLocation,
+    InferenceDestination,
     InferenceError,
     InferenceInput,
     LiteLLMGateway,
@@ -27,6 +32,7 @@ from domain_kernel import (
 )
 from domain_kernel.discovery.infrastructure.openai_decisions import OpenAIDecisions
 from domain_kernel.shared.hashing import Hashing
+from tests.support.inference import SYNTHETIC_LUNA, select_transport, synthetic_access
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -79,8 +85,8 @@ async def test_provider_output_limit_omits_wire_cap_and_keeps_deadline(
             "choices": [{"finish_reason": "stop", "message": {"content": "{}"}}],
         }
 
-    monkeypatch.setattr(LiteLLMGateway, "_completion", staticmethod(lambda: completion))
-    gateway = LiteLLMGateway(api_key="fixture", reasoning_effort="xhigh")
+    monkeypatch.setattr(LiteLLMGateway, "_completion", staticmethod(select_transport(completion)))
+    gateway = LiteLLMGateway(access=SYNTHETIC_LUNA, api_key="fixture", reasoning_effort="xhigh")
     request = _request()
     _ = await gateway.generate(request=request)
     _ = await gateway.generate(request=replace(request, use_provider_output_limit=True))
@@ -116,8 +122,13 @@ async def test_litellm_explicit_endpoint_keeps_instructions_and_source_separate(
             }
         )
 
-    monkeypatch.setattr(LiteLLMGateway, "_completion", staticmethod(lambda: completion))
+    monkeypatch.setattr(LiteLLMGateway, "_completion", staticmethod(select_transport(completion)))
     gateway = LiteLLMGateway(
+        access=synthetic_access(
+            destination=InferenceDestination(
+                url="https://provider.example/v1/chat/completions", deployment="openai/example"
+            )
+        ),
         api_key="test-key",
         api_base="https://provider.example/v1",
         model="openai/example",
@@ -157,11 +168,11 @@ async def test_litellm_failure_sanitizes_credential_bearing_provider_errors(
         message = f"provider log includes {kwargs['api_key']}"
         raise OSError(message)
 
-    monkeypatch.setattr(LiteLLMGateway, "_completion", staticmethod(lambda: completion))
-    gateway = LiteLLMGateway(api_key="secret-in-error")
+    monkeypatch.setattr(LiteLLMGateway, "_completion", staticmethod(select_transport(completion)))
+    gateway = LiteLLMGateway(access=SYNTHETIC_LUNA, api_key="secret-in-error")
     with pytest.raises(InferenceError, match="configured LiteLLM") as error:
         _ = await gateway.generate(request=_request())
-    assert error.value.retryable
+    assert not error.value.retryable
     assert "secret-in-error" not in str(error.value)
 
 
@@ -180,15 +191,15 @@ async def test_litellm_timeout_reports_the_request_limit_without_provider_detail
                 sent.append(value)
         raise failure(str(kwargs["api_key"]))
 
-    monkeypatch.setattr(LiteLLMGateway, "_completion", staticmethod(lambda: completion))
-    gateway = LiteLLMGateway(api_key="secret-in-error")
+    monkeypatch.setattr(LiteLLMGateway, "_completion", staticmethod(select_transport(completion)))
+    gateway = LiteLLMGateway(access=SYNTHETIC_LUNA, api_key="secret-in-error")
     request = _request()
     attempts = 2
     with caplog.at_level("INFO"):
         for _ in range(attempts):
             with pytest.raises(InferenceError, match=r"timed out.*5 seconds") as error:
                 _ = await gateway.generate(request=request)
-            assert error.value.retryable
+            assert not error.value.retryable
             assert "secret-in-error" not in str(error.value)
     assert len(set(sent)) == attempts
     assert all(identifier in caplog.text for identifier in sent)
@@ -207,11 +218,13 @@ async def test_a_timeout_replays_without_dispatching_the_same_request(
         calls += 1
         raise TimeoutError
 
-    monkeypatch.setattr(LiteLLMGateway, "_completion", staticmethod(lambda: completion))
-    provider = LiteLLMGateway(api_key="fixture")
+    monkeypatch.setattr(LiteLLMGateway, "_completion", staticmethod(select_transport(completion)))
+    provider = LiteLLMGateway(access=SYNTHETIC_LUNA, api_key="fixture")
     path = tmp_path / "receipts.db"
     for gateway in (provider, None):
-        journal = LocalReplayGateway(gateway=gateway, path=path, profile="example-v1")
+        journal = LocalReplayGateway(
+            retain_responses=True, gateway=gateway, path=path, profile="example-v1"
+        )
         with pytest.raises(InferenceError, match=r"timed out.*5 seconds") as failure:
             _ = await journal.generate(request=_request())
         assert failure.value.issue is not None
@@ -230,20 +243,24 @@ async def test_approved_retries_redispatch_before_recording_final_receipt(
         nonlocal calls
         calls += 1
         if calls < attempts:
-            raise TimeoutError
+            raise DispatchDeniedError(message="No connection opened.", retryable=True)
         return {
             "model": "luna",
             "choices": [{"finish_reason": "stop", "message": {"content": "{}"}}],
         }
 
     path = tmp_path / "receipts.db"
-    monkeypatch.setattr(LiteLLMGateway, "_completion", staticmethod(lambda: completion))
-    provider = LiteLLMGateway(api_key="fixture")
+    monkeypatch.setattr(LiteLLMGateway, "_completion", staticmethod(select_transport(completion)))
+    provider = LiteLLMGateway(access=SYNTHETIC_LUNA, api_key="fixture")
     journal = LocalReplayGateway(
-        gateway=provider, path=path, profile="example-v1", max_attempts=attempts
+        retain_responses=True,
+        gateway=provider,
+        path=path,
+        profile="example-v1",
+        max_attempts=attempts,
     )
     actual = await journal.generate(request=_request())
-    offline = LocalReplayGateway(path=path, profile="example-v1")
+    offline = LocalReplayGateway(retain_responses=True, path=path, profile="example-v1")
     assert await offline.generate(request=_request()) == actual
     assert calls == attempts
 
@@ -262,11 +279,13 @@ async def test_a_truncated_completion_replays_the_same_diagnostic(
             "choices": [{"finish_reason": "length", "message": {"content": '{"concepts":'}}],
         }
 
-    monkeypatch.setattr(LiteLLMGateway, "_completion", staticmethod(lambda: completion))
-    provider = LiteLLMGateway(api_key="example")
+    monkeypatch.setattr(LiteLLMGateway, "_completion", staticmethod(select_transport(completion)))
+    provider = LiteLLMGateway(access=SYNTHETIC_LUNA, api_key="example")
     path = tmp_path / "receipts.db"
     for gateway in (provider, None):
-        journal = LocalReplayGateway(gateway=gateway, path=path, profile="example-v1")
+        journal = LocalReplayGateway(
+            retain_responses=True, gateway=gateway, path=path, profile="example-v1"
+        )
         with pytest.raises(InferenceError) as failure:
             _ = await journal.generate(request=_request())
         assert failure.value.issue is not None
@@ -276,7 +295,7 @@ async def test_a_truncated_completion_replays_the_same_diagnostic(
 
 
 def test_endpoint_decisions_require_a_single_compatible_credential() -> None:
-    gateway = LiteLLMGateway(api_key="fixture")
+    gateway = LiteLLMGateway(access=SYNTHETIC_LUNA, api_key="fixture")
     assert OpenAIDecisions.official_provider([gateway, gateway]) is gateway
     assert (
         OpenAIDecisions.official_provider([gateway, replace(gateway, api_key="different")]) is None
@@ -285,3 +304,31 @@ def test_endpoint_decisions_require_a_single_compatible_credential() -> None:
         OpenAIDecisions.official_provider([gateway, replace(gateway, model="other/test")]) is None
     )
     assert OpenAIDecisions.official_provider([gateway, None]) is None
+
+
+@pytest.mark.asyncio
+async def test_default_response_storage_contains_only_structural_records(tmp_path: Path) -> None:
+    class Receiver:
+        async def generate(self, *, request: ModelRequest) -> dk.ModelResponse:
+            del request
+            return dk.ModelResponse(
+                output_json='{"raw":"never-store-this-marker"}',
+                model_id="fixture",
+                provider_endpoint="controlled",
+            )
+
+    path = tmp_path / "private" / "journal.db"
+    journal = LocalReplayGateway(
+        path=path,
+        profile="independent",
+        gateway=dk.HostManagedGateway(integration_id="controlled", gateway=Receiver()),
+    )
+    result = await journal.generate(request=_request())
+    assert "never-store-this-marker" in result.output_json
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute(
+            "SELECT digest IS NOT NULL, payload IS NULL FROM responses"
+        ).fetchall() == [(1, 1)]
+    assert b"never-store-this-marker" not in path.read_bytes()
+    with pytest.raises(dk.ReplayUnavailableError):
+        _ = await journal.generate(request=_request())

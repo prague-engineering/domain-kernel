@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass, field
 from importlib import import_module
 from typing import (
     TYPE_CHECKING,
+    Unpack,
     final,
     override,
 )
@@ -15,17 +17,26 @@ from uuid import uuid4
 
 from pydantic import ValidationError
 
+from domain_kernel.configuration import InferenceDestination
+from domain_kernel.discovery.application.errors.dispatch_denied_error import DispatchDeniedError
+from domain_kernel.discovery.application.errors.dispatch_uncertain_error import (
+    DispatchUncertainError,
+)
 from domain_kernel.discovery.application.errors.inference_error import InferenceError
 from domain_kernel.discovery.application.errors.inference_timeout_error import InferenceTimeoutError
 from domain_kernel.discovery.application.protocols.model_gateway import ModelGateway
+from domain_kernel.discovery.infrastructure.inference_access import InferenceAccess
 from domain_kernel.discovery.infrastructure.litellm.http_failure import _HttpFailure
 from domain_kernel.discovery.infrastructure.litellm.lite_llm import _LiteLLM
+from domain_kernel.discovery.infrastructure.managed_transport import Release
 from domain_kernel.discovery.infrastructure.mappers.lite_llm_request_mapper import (
     LiteLLMRequestMapper,
 )
 from domain_kernel.discovery.infrastructure.mappers.lite_llm_response_mapper import (
     LiteLLMResponseMapper,
 )
+from domain_kernel.discovery.infrastructure.prepared_handoff import PreparedHandoff
+from domain_kernel.discovery.infrastructure.replay.effect_guard import EffectGuard
 from domain_kernel.shared.errors.missing_capability_error import MissingCapabilityError
 from domain_kernel.shared.validators.runtime_type_validation import RuntimeTypeValidation
 from domain_kernel.shared.validators.text_validation import TextValidation
@@ -58,6 +69,7 @@ class LiteLLMGateway(ModelGateway):
     api_base: str = OPENAI_API_BASE
     reasoning_effort: str | None = "none"
     max_output_tokens: int = 2048
+    access: InferenceAccess = field(default_factory=InferenceAccess, repr=False)
 
     def __post_init__(self) -> None:
         """Validate the explicit endpoint and bounded response configuration."""
@@ -78,6 +90,9 @@ class LiteLLMGateway(ModelGateway):
         ):
             raise ValueError("Supply an HTTP API base without credentials, query or fragment")
 
+        _ = InferenceDestination(
+            url=self.api_base.rstrip("/") + "/chat/completions", deployment=self.model
+        )
         RuntimeTypeValidation.require_exact(
             value=self.max_output_tokens, expected=int, field="Maximum output tokens"
         )
@@ -127,13 +142,17 @@ class LiteLLMGateway(ModelGateway):
         if self.reasoning_effort is not None:
             kwargs["reasoning_effort"] = self.reasoning_effort
 
-        transport = LiteLLMGateway._completion()
-        _LOGGER.info(
-            "Dispatching inference request %s stage=%s", client_request_id, request.provider_stage
-        )
+        handoff = PreparedHandoff.prepare_call(call=kwargs)
+        self.access.authorize(destination=handoff.destination, content=handoff.content)
+        release = Release(handoff=handoff, access=self.access)
+        transport = LiteLLMGateway._completion(release=release)
+        _LOGGER.info("Dispatching inference request %s", client_request_id)
 
         try:
-            raw = await transport(**kwargs)
+            async with EffectGuard.effect_guard(access=self.access, request=request):
+                raw = await transport(**kwargs)
+        except (DispatchDeniedError, DispatchUncertainError):
+            raise
         except Exception as error:  # noqa: BLE001 - Provider exceptions can include request secrets.
             status = error.status_code if isinstance(error, _HttpFailure) else None
             if isinstance(error, TimeoutError) or status in _TIMEOUT_STATUSES:
@@ -141,7 +160,7 @@ class LiteLLMGateway(ModelGateway):
                 raise InferenceTimeoutError(timeout_seconds=request.timeout_seconds) from None
             raise InferenceError(
                 message="Check the configured LiteLLM endpoint, model and credentials.",
-                retryable=isinstance(error, OSError) or status in _RETRY_STATUSES,
+                retryable=False,
             ) from None
 
         try:
@@ -155,8 +174,13 @@ class LiteLLMGateway(ModelGateway):
             raise InferenceError(message="Inspect the provider completion metadata.") from None
 
     @staticmethod
-    def _completion() -> CompletionTransport:
+    def _completion(*, release: Release) -> CompletionTransport:
         """Load the configured provider transport on demand."""
+        release.require_storage()
+        if os.environ.get("LITELLM_LOCAL_MODEL_COST_MAP", "").lower() != "true":
+            raise DispatchDeniedError(
+                message="Set LITELLM_LOCAL_MODEL_COST_MAP=True before loading the inference extra."
+            )
         try:
             provider = import_module(name="litellm")
         except ImportError:
@@ -164,10 +188,51 @@ class LiteLLMGateway(ModelGateway):
                 message="Install the Domain Kernel inference extra."
             ) from None
 
+        if any(
+            getattr(provider, name, None)
+            for name in (
+                "callbacks",
+                "success_callback",
+                "failure_callback",
+                "input_callback",
+                "cache",
+                "fallbacks",
+                "model_alias_map",
+                "set_verbose",
+            )
+        ):
+            raise DispatchDeniedError(
+                message="Isolate LiteLLM from callbacks, caching, debugging and alternate routes."
+            )
         if not isinstance(provider, _LiteLLM):
             raise MissingCapabilityError(message="Use an installed LiteLLM SDK with acompletion.")
 
-        return provider.acompletion
+        return LiteLLMGateway._bound(transport=provider.acompletion, release=release)
+
+    @staticmethod
+    def _bound(*, transport: CompletionTransport, release: Release) -> CompletionTransport:
+        """Keep optional imports and all provider calls inside the verified transport."""
+        from domain_kernel.discovery.infrastructure.http_handoff import BoundTransport  # noqa: PLC0415
+
+        async def submit(**kwargs: Unpack[_Call]) -> object:
+            """Reject completions that bypassed the checked transport."""
+            try:
+                raw = await BoundTransport.vendor_completion(
+                    transport=transport, release=release, call=kwargs
+                )
+            except Exception:  # noqa: BLE001 - Do not expose vendor errors or authorization headers.
+                if release.released:
+                    raise DispatchUncertainError(
+                        message="Delivery is uncertain. Check before repeating."
+                    ) from None
+                raise DispatchDeniedError(
+                    message="Verify the LiteLLM endpoint and exact prepared request."
+                ) from None
+            if not release.released:
+                raise DispatchDeniedError(message="Select a verifiable LiteLLM transport.")
+            return raw
+
+        return submit
 
     @staticmethod
     def _released_response(
@@ -187,7 +252,7 @@ class LiteLLMGateway(ModelGateway):
             message = f"{prefix} reasoning=%s cache_read=%s cache_write=%s"
             _LOGGER.info(
                 message,
-                stage,
+                "managed",
                 client_request_id,
                 choice.finish_reason,
                 usage.prompt_tokens,

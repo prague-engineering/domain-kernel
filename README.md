@@ -448,6 +448,7 @@ See the [benchmark documentation](benchmarks/README.md) for the existing evaluat
 |---|---|
 | [Architecture](ARCHITECTURE.md) | Understand the SDK's design, boundaries, contracts and implementation. |
 | [SDK reference](src/domain_kernel/__init__.py) | Explore the public Python API. |
+| [Data handling](docs/architecture/data-handling.md) | Inspect storage, authorize inference and remove a managed payload. |
 | [Documentation site](docs/documentation.md#set-up-and-run) | Run the documentation locally and access the generated API reference. |
 | [Interactive walkthrough](examples/notebooks/README.md) | Follow a live workflow from source ingestion to model publication. |
 | [Document discovery](docs/architecture/discovery-and-reconciliation.md) | Configure discovery, inspect evidence, focus discovery runs and resume unfinished work. |

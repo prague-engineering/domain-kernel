@@ -22,6 +22,7 @@ from domain_kernel.discovery.application.schemas.claims.claim import Claim
 from domain_kernel.discovery.application.schemas.claims.finding import Finding
 from domain_kernel.discovery.infrastructure.langgraph.execution import _Execution
 from tests.support.discovery.make_request import make_request
+from tests.support.inference import fixture_gateway
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -57,10 +58,11 @@ async def test_routed_repair_is_rechecked_by_default_gateway_and_replays_by_prof
     default = _Gateway(model="sol")
     repairer = _Gateway(model="luna")
     stage = DiscoveryStage.REPAIR
-    routes = {stage: DiscoveryStageRoute(gateway=repairer, profile="luna-xhigh")}
+    routes = {stage: DiscoveryStageRoute(gateway=fixture_gateway(repairer), profile="luna-xhigh")}
     config = LangGraphDiscoveryGateway(
+        retain_responses=True,
         evidence_bound=False,
-        gateway=default,
+        gateway=fixture_gateway(default),
         directory=tmp_path,
         profile="sol-low",
         stage_routes=routes,

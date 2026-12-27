@@ -18,6 +18,7 @@ are not available APIs.
 - [The Problem Domain Kernel Solves](scope.md)
 - [Architecture and Ownership](components-and-ownership.md)
 - [Configure and Create a Model Workspace](workspace-and-configuration.md)
+- [Inspect data handling and control inference](data-handling.md)
 - [Supply Business Knowledge](sources-and-evidence.md)
 - [Discover and Reconcile Meanings](discovery-and-reconciliation.md)
 - [Use Reference Knowledge and Richer Definitions](reference-knowledge-and-domain-types.md)

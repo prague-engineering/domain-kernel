@@ -1,0 +1,103 @@
+"""Optional HTTPX adapter. Imported only for explicitly authorized handoffs."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, final, override
+
+import httpx2 as httpx
+
+from domain_kernel.discovery.application.errors.dispatch_denied_error import DispatchDeniedError
+from domain_kernel.discovery.application.errors.dispatch_uncertain_error import (
+    DispatchUncertainError,
+)
+
+if TYPE_CHECKING:
+    from domain_kernel.discovery.infrastructure.litellm.call import _Call
+    from domain_kernel.discovery.infrastructure.litellm.completion_transport import (
+        CompletionTransport,
+    )
+    from domain_kernel.discovery.infrastructure.release_boundary import ReleaseBoundary
+
+
+@final
+class BoundTransport(httpx.AsyncBaseTransport):
+    """Discard vendor routing, mutable request state and automatic redirect behavior."""
+
+    def __init__(self, *, release: ReleaseBoundary, api_key: str, request_id: str) -> None:
+        """Create one isolated transport for one checked body."""
+        self.release = release
+        self._api_key = api_key
+        self._request_id = request_id
+        self._transport = httpx.AsyncHTTPTransport(retries=0, trust_env=False, http2=False)
+
+    @override
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        """Match vendor final fields then build a private HTTP request from the frozen pair."""
+        release = self.release
+        if request.method != "POST" or release.released:
+            raise DispatchDeniedError(message="Disable redirects, retries and alternative routes.")
+        release.handoff.verify(url=str(request.url), content=request.content)
+        outbound = httpx.Request(
+            "POST",
+            release.handoff.destination.url,
+            content=release.handoff.content,
+            headers={
+                "Authorization": f"Bearer {self._api_key}",
+                "Content-Type": "application/json",
+                "X-Client-Request-Id": self._request_id,
+            },
+            extensions={"trace": release.trace, "timeout": request.extensions.get("timeout", {})},
+        )
+        if outbound.content != release.handoff.content:
+            raise DispatchDeniedError(message="Restore the authorized payload.")
+        release.handoff.verify(url=str(outbound.url), content=outbound.content)
+        response = await self._transport.handle_async_request(outbound)
+        if response.status_code != int(httpx.codes.OK):
+            await response.aclose()
+            raise DispatchUncertainError(
+                message=(
+                    "The receiver returned a non-success status. Check delivery "
+                    "before any new request."
+                )
+            )
+        return response
+
+    @override
+    async def aclose(self) -> None:
+        """Close the one-use pool even on cancellation."""
+        await self._transport.aclose()
+
+    @staticmethod
+    async def vendor_completion(
+        *, transport: CompletionTransport, release: ReleaseBoundary, call: _Call
+    ) -> object:
+        """Pin the vendor to a single OpenAI client with no ambient routes."""
+        from openai import AsyncOpenAI  # noqa: PLC0415
+
+        boundary = BoundTransport(
+            release=release,
+            api_key=call["api_key"],
+            request_id=call["extra_headers"]["X-Client-Request-Id"],
+        )
+        async with httpx.AsyncClient(
+            transport=boundary, trust_env=False, follow_redirects=False
+        ) as http:
+            call["client"] = AsyncOpenAI(
+                api_key=call["api_key"], base_url=call["api_base"], max_retries=0, http_client=http
+            )
+            call["custom_llm_provider"] = "openai"
+            return await transport(**call)
+
+    @staticmethod
+    async def send(
+        *, release: ReleaseBoundary, api_key: str, timeout_seconds: float, request_id: str
+    ) -> tuple[object, str | None]:
+        """Use the same verified handoff for a company gateway and classifier."""
+        transport = BoundTransport(release=release, api_key=api_key, request_id=request_id)
+        async with httpx.AsyncClient(
+            transport=transport, timeout=timeout_seconds, trust_env=False, follow_redirects=False
+        ) as client:
+            response = await client.post(
+                release.handoff.destination.url, content=release.handoff.content
+            )
+            return response.json(), response.headers.get("x-request-id")

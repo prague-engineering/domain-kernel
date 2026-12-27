@@ -39,6 +39,7 @@ from domain_kernel.configuration import (
     Parsers,
     Retention,
 )
+from tests.support.inference import fixture_gateway
 from tests.support.xlsx import ExcelWriter
 
 if TYPE_CHECKING:
@@ -275,7 +276,7 @@ async def test_excel_discovery_reparses_once_and_reads_the_last_row(
             base_dir=tmp_path,
             readers=[FilesystemReader(name="inputs", root="inputs")],
             parsers=Parsers(documents=DoclingConfiguration()),
-            model_gateway=gateway,
+            model_gateway=fixture_gateway(gateway),
         ),
     )
     project = await client.create_project(name="example")

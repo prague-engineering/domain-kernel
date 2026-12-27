@@ -29,7 +29,7 @@ if TYPE_CHECKING:
 _HERE = Path(__file__).parent
 
 
-def _vocabulary(root: Path) -> Path:
+def provision_vocabulary(*, root: Path) -> Path:
     """Stage tiktoken's pinned data file before prohibiting consumer network access."""
     host = "openaipublic.blob.core.windows.net"
     path = "/encodings/o200k_base.tiktoken"
@@ -125,7 +125,7 @@ class Harness:
     def pristine(self, *, row: InstallationRow, output: Path, checks: dict[str, Verdict]) -> None:
         """Run public journeys with no pytest or project packages available."""
         if "documents" in row.extras:
-            self.installer.env["TIKTOKEN_CACHE_DIR"] = str(_vocabulary(self.root))
+            self.installer.env["TIKTOKEN_CACHE_DIR"] = str(provision_vocabulary(root=self.root))
         self.observe()
         modules = [
             case.module
@@ -174,6 +174,7 @@ class Harness:
             )
         directory = self.root / "journeys"
         for name in (
+            "tests/support/inference.py",
             "tests/support/discovery/delivery.py",
             "tests/support/discovery/make_request.py",
             "development/consumer_install/journeys.py",

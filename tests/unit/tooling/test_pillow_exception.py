@@ -1,18 +1,29 @@
-"""Exercise the temporary #75 exception separately from the raw audit."""
+"""Exercise the #76 locked audit and the independent installation decision."""
 
 from __future__ import annotations
 
 import json
+import os
+import shutil
+import subprocess
 from datetime import UTC, datetime
+from typing import TYPE_CHECKING
 
 import pytest
 
 from development.consumer_install import pillow
 from development.consumer_install.inventory import Selection
 from development.consumer_install.pillow import PillowException
+from tests.support.repository_root import REPOSITORY_ROOT
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 _ADVISORY = "GHSA-rr9w-vmjp-9cg9"
-_BASE = "e4527aca764e5ddef5abb3cfed083e9a5c8501f0"
+_BASE = "4f9f2a68e95e4ee3d5b49d67107bd8e3c6b84d6a"
+_REPO = "prague-engineering/domain-kernel"
+_BRANCH = "dk1-003-data-handling"
+_SHA = "c" * 40
 
 
 @pytest.mark.parametrize(
@@ -55,15 +66,15 @@ def test_pillow_disposition(monkeypatch: pytest.MonkeyPatch, case: str) -> None:
         ).encode()
 
     monkeypatch.setattr(pillow, "fetch_metadata", fetch)
-    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
-    monkeypatch.delenv("DK75_PILLOW", raising=False)
-    base = "a" * 40 if case == "other-base" else _BASE
-    revision = base + "+" + "b" * 64
-    if case in {"ci", "no-permission"}:
-        monkeypatch.setenv("GITHUB_ACTIONS", "true")
-        revision = "c" * 40
-        if case == "ci":
-            monkeypatch.setenv("DK75_PILLOW", _ADVISORY)
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setenv("GITHUB_SHA", _SHA)
+    monkeypatch.setenv("DK76_PILLOW", _ADVISORY)
+    revision = "a" * 40 if case == "other-base" else _SHA
+    if case == "local":
+        monkeypatch.delenv("GITHUB_ACTIONS")
+    if case == "no-permission":
+        monkeypatch.delenv("DK76_PILLOW")
+        monkeypatch.setenv("DK75_PILLOW", _ADVISORY)
 
     version = "12.0.0" if case == "other-version" else "13.0.0"
     item = Selection(
@@ -90,10 +101,113 @@ def test_pillow_disposition(monkeypatch: pytest.MonkeyPatch, case: str) -> None:
             _ = assess()
         return
     receipt = assess()
-    if case in {"ci", "local"}:
+    if case == "ci":
         assert receipt is not None
         assert receipt.advisory == _ADVISORY
         assert receipt.latest == "13.0.0"
         assert receipt.expires == datetime(2027, 1, 7, tzinfo=UTC)
     else:
         assert receipt is None
+
+
+_MERGE = {"GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/main"}
+_AUDIT_FIXTURES = r"""
+date() { echo "$TODAY"; }
+gh() {
+  echo "[{\"number\":$MERGED_PR,\"merged_at\":\"today\",\"merge_commit_sha\":\"$MERGED_SHA\",
+    \"base\":{\"ref\":\"main\"},\"head\":{\"ref\":\"$GITHUB_HEAD_REF\",
+    \"repo\":{\"full_name\":\"$HEAD_REPOSITORY\"}}}]"
+}
+curl() {
+  case "$*" in
+    *pypi.org*) printf '{"info":{"version":"%s"}}' "$LATEST" ;;
+    *api.osv.dev*) echo "$OSV" ;;
+    *) return 1 ;;
+  esac
+}
+uv() {
+  case "$*" in
+    "version --short --locked") echo 0.1.0a1 ;;
+    "tree --locked --universal --depth 0 --package pillow --color never") echo 'pillow v13.0.0' ;;
+    "audit --locked") echo strict; return 1 ;;
+    "audit --locked --ignore-until-fixed GHSA-rr9w-vmjp-9cg9") return "$AUDIT_STATUS" ;;
+    *) exit 2 ;;
+  esac
+}
+"""
+
+
+@pytest.mark.parametrize(
+    ("change", "accepted"),
+    [
+        pytest.param({}, True, id="pr"),
+        pytest.param({"GITHUB_REF": "refs/pull/157/merge"}, False, id="other-pr"),
+        pytest.param({"HEAD_REPOSITORY": "other/repo"}, False, id="fork"),
+        pytest.param({"GITHUB_HEAD_REF": "other"}, False, id="other-branch"),
+        pytest.param({"BASE_SHA": "a" * 40}, False, id="other-base"),
+        pytest.param({"GITHUB_EVENT_NAME": "schedule"}, False, id="schedule"),
+        pytest.param({"GITHUB_EVENT_NAME": "workflow_dispatch"}, False, id="manual"),
+        pytest.param({**_MERGE, "GITHUB_REF": "refs/tags/v0.1.0a1"}, False, id="tag"),
+        pytest.param(_MERGE, True, id="merge"),
+        pytest.param({**_MERGE, "MERGED_PR": "157"}, False, id="other-merge"),
+        pytest.param({**_MERGE, "MERGED_SHA": "d" * 40}, False, id="unconfirmed"),
+        pytest.param({**_MERGE, "GITHUB_RUN_ATTEMPT": "2"}, False, id="rerun"),
+        pytest.param({"TODAY": "2027-01-07"}, False, id="expired"),
+        pytest.param({"LATEST": "13.0.1"}, False, id="new-release"),
+        pytest.param({"OSV": ""}, False, id="no-evidence"),
+        pytest.param({"AUDIT_STATUS": "1"}, False, id="other-finding"),
+    ],
+)
+def test_locked_pillow_scope(tmp_path: Path, change: dict[str, str], *, accepted: bool) -> None:
+    """Run the actual audit script with fixed GitHub, registry and uv responses."""
+    bash = shutil.which("bash")
+    if not bash or not shutil.which("jq"):
+        pytest.skip("The GitHub runner uses bash and jq")
+    output = tmp_path / "output"
+    env = {
+        "PATH": os.environ["PATH"],
+        "GITHUB_ACTIONS": "true",
+        "GITHUB_REPOSITORY": _REPO,
+        "GITHUB_EVENT_NAME": "pull_request",
+        "GITHUB_REF": "refs/pull/156/merge",
+        "GITHUB_BASE_REF": "main",
+        "GITHUB_HEAD_REF": _BRANCH,
+        "GITHUB_RUN_ATTEMPT": "1",
+        "GITHUB_SHA": _SHA,
+        "GITHUB_OUTPUT": str(output),
+        "HEAD_REPOSITORY": _REPO,
+        "BASE_SHA": _BASE,
+        "MERGED_PR": "156",
+        "MERGED_SHA": _SHA,
+        "TODAY": "2027-01-06",
+        "LATEST": "13.0.0",
+        "OSV": json.dumps(
+            {
+                "id": _ADVISORY,
+                "modified": "2026-12-22T00:45:13.627279936Z",
+                "affected": [
+                    {"ranges": [{"events": [{"introduced": "0"}, {"last_affected": "13.0.0"}]}]}
+                ],
+            }
+        ),
+        "AUDIT_STATUS": "0",
+        **change,
+    }
+    script = REPOSITORY_ROOT / "development/audit_locked.sh"
+    result = subprocess.run(  # noqa: S603 - fixed audit script and offline command fixtures
+        [bash, "-c", _AUDIT_FIXTURES + 'source "$1"', "audit", str(script)],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=10,
+    )
+    if accepted:
+        assert result.returncode == 0, result.stderr
+        assert output.read_text() == f"pillow={_ADVISORY}\n"
+    else:
+        assert result.returncode == 1, result.stderr
+        assert not output.exists()
+        if "AUDIT_STATUS" not in change:
+            assert "strict" in result.stdout

@@ -7,7 +7,15 @@ from typing import TYPE_CHECKING
 
 from pydantic import TypeAdapter
 
+from domain_kernel.discovery.application.errors.dispatch_denied_error import DispatchDeniedError
+from domain_kernel.discovery.application.errors.dispatch_uncertain_error import (
+    DispatchUncertainError,
+)
 from domain_kernel.discovery.application.errors.inference_error import InferenceError
+from domain_kernel.discovery.application.errors.inference_timeout_error import InferenceTimeoutError
+from domain_kernel.discovery.application.errors.replay_unavailable_error import (
+    ReplayUnavailableError,
+)
 from domain_kernel.discovery.application.loaders.prompt_loader import PromptLoader
 from domain_kernel.discovery.application.mappers.repair_view_mapper import RepairViewMapper
 from domain_kernel.discovery.application.policies.evidence.compact_passages_policy import (
@@ -103,8 +111,12 @@ class CompactReview:
                 validate=lambda _: None,
                 attempt_limit=1,
             )
+        except (DispatchUncertainError, ReplayUnavailableError, InferenceTimeoutError):
+            raise
         except (InferenceError, ResourceLimitError) as error:
-            return {**record, "failure": str(error)[:512]}
+            if isinstance(error, DispatchDeniedError) and not error.retryable:
+                raise
+            return {**record, "failure": error.code}
 
         applied = state.apply_independently(
             batch=batch,

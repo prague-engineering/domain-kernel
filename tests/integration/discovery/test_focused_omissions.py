@@ -27,6 +27,7 @@ from domain_kernel.discovery.application.policies.coverage import (
 from domain_kernel.discovery.application.results.truncated_response import TruncatedResponse
 from domain_kernel.shared.json_value import JsonValue
 from tests.support.discovery.make_request import make_request
+from tests.support.inference import fixture_gateway
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -140,8 +141,9 @@ async def test_focused_pass_preserves_baseline_and_checks_added_roles(
     provider = _Fixture(scenario=scenario)
     req = make_request(name="edison", text=_EXCERPT, scope="Inventions.", arm="study")
     baseline_gateway = LangGraphDiscoveryGateway(
+        retain_responses=True,
         directory=tmp_path / "baseline",
-        gateway=provider,
+        gateway=fixture_gateway(provider),
         profile="focused/fixture",
         proposal_batching=True,
     )
@@ -156,7 +158,7 @@ async def test_focused_pass_preserves_baseline_and_checks_added_roles(
         focused_omission_recovery=True,
         stage_routes={
             DiscoveryStage.FOCUSED_OMISSIONS: DiscoveryStageRoute(
-                gateway=provider,
+                gateway=fixture_gateway(provider),
                 profile="focused/fixture",
             )
         },

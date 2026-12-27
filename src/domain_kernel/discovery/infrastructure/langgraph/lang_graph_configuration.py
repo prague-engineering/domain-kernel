@@ -30,6 +30,7 @@ from domain_kernel.discovery.application.protocols.schema_discovery_gateway impo
 )
 from domain_kernel.discovery.domain.policies.schema_discovery_policy import SchemaDiscoveryPolicy
 from domain_kernel.discovery.infrastructure import openai_decisions
+from domain_kernel.discovery.infrastructure.inference_access import InferenceAccess
 from domain_kernel.discovery.infrastructure.langgraph.discovery_stage import DiscoveryStage
 from domain_kernel.discovery.infrastructure.langgraph.discovery_stage_route import (
     DiscoveryStageRoute,
@@ -60,7 +61,8 @@ class LangGraphConfiguration:
     concurrency: int = 3
     max_request_bytes: int = 512_000
     mention_detector: NamedEntityHints | None = None
-    retain_responses: bool = True
+    retain_responses: bool = False
+    access: InferenceAccess = field(default_factory=InferenceAccess, repr=False)
     verification: Literal["aggregate", "fields"] = "aggregate"
     stage_timeout_seconds: float | None = None
     stage_max_attempts: int | None = None
@@ -96,6 +98,9 @@ class LangGraphConfiguration:
                 "Use proposal batching or targeted recovery with default aggregate discovery."
             )
 
+        RuntimeTypeValidation.require_exact(
+            value=self.retain_responses, expected=bool, field="Response retention"
+        )
         self._check_recovery_profile()
         if type(self.batch_bytes) is not int or self.batch_bytes < 1:
             raise ValueError("Set a positive batch byte limit.")

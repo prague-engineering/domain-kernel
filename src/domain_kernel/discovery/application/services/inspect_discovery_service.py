@@ -18,6 +18,7 @@ from domain_kernel.sources.domain.models import SourceRevision
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
 
+    from domain_kernel.discovery.application.guidance_access import GuidanceAccess
     from domain_kernel.discovery.application.protocols.discovery_transaction import (
         DiscoveryTransaction,
     )
@@ -43,10 +44,12 @@ class InspectDiscoveryService(InspectDiscovery):
         *,
         scope: ModelScope,
         resources: UnitOfWorkFactory[DiscoveryTransaction],
+        guidance: GuidanceAccess,
     ) -> None:
         """Capture only the scope and resources needed for inspection."""
         self._scope = scope
         self._resources = resources
+        self._guidance = guidance
 
     @asynccontextmanager
     async def _transaction(self) -> AsyncGenerator[DiscoveryTransaction]:
@@ -62,7 +65,11 @@ class InspectDiscoveryService(InspectDiscovery):
         )
 
         async with self._transaction() as transaction:
-            return (await transaction.discovery_runs.get(scope=self._scope, run_id=run_id)).snapshot
+            result = (
+                await transaction.discovery_runs.get(scope=self._scope, run_id=run_id)
+            ).snapshot
+        self._guidance.require_read(prompt=result.prompt, run_id=result.id)
+        return result
 
     @override
     async def bindings(
@@ -123,6 +130,9 @@ class InspectDiscoveryService(InspectDiscovery):
     async def list(self, *, limit: int, cursor: PageCursor | None) -> Page[DiscoveryResult]:
         """Page through this workspace's persisted runs."""
         async with self._transaction() as transaction:
-            return await transaction.discovery_runs.list(
+            page = await transaction.discovery_runs.list(
                 scope=self._scope, limit=limit, cursor=cursor
             )
+        for result in page.items:
+            self._guidance.require_read(prompt=result.prompt, run_id=result.id)
+        return page

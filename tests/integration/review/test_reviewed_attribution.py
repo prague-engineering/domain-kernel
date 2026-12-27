@@ -11,6 +11,7 @@ import pytest
 
 import domain_kernel as dk
 from domain_kernel.review.infrastructure.sqlite_review import SQLiteReviews
+from tests.support.inference import fixture_gateway
 from tests.support.modeling.attribution import AT, AUTHOR, MEANING
 
 if TYPE_CHECKING:
@@ -316,7 +317,9 @@ async def test_group_reads_each_resolved_confirmation_once_per_operation(
 async def test_group_maps_a_source_to_the_exact_confirmed_preview(
     database_backend: DatabaseBackend,
 ) -> None:
-    config = database_backend.config.model_copy(update={"model_gateway": _FreightGateway()})
+    config = database_backend.config.model_copy(
+        update={"model_gateway": fixture_gateway(_FreightGateway())}
+    )
     project, model = await _workspace(config)
     statement = await _statement(project, "speaker")
     draft = await model.extract_proposals(source_revisions=[statement.revision])

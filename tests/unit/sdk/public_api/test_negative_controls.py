@@ -100,7 +100,7 @@ def copy_root(tmp_path_factory: pytest.TempPathFactory) -> Path:
             "discovery/application/errors/inference_error.py",
             "self.issue:",
             "self.problem:",
-            "InferenceError.issue",
+            "DispatchDeniedError.issue",
         ),
         (
             "review/domain/errors/invalid_decision_error.py",
@@ -118,7 +118,7 @@ def copy_root(tmp_path_factory: pytest.TempPathFactory) -> Path:
             "discovery/application/errors/inference_error.py",
             "self.issue: Issue | None",
             "self.issue: tuple[CatalogTransaction, ...]",
-            "InferenceError.issue exposes internal type CatalogTransaction",
+            "DispatchDeniedError.issue exposes internal type CatalogTransaction",
         ),
         (
             "client.py",

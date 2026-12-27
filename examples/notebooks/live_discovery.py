@@ -18,13 +18,19 @@ from domain_kernel import (
     ClientConfiguration,
     ClientIntegrations,
     DoclingParser,
+    HostManagedGateway,
     InferenceError,
     LiteLLMGateway,
     MissingCapabilityError,
     ModelKind,
 )
 from domain_kernel.configuration import FilesystemReader, InferencePolicy, Retention
-from examples.notebooks.live_campaign import DEFAULT_LEDGER, CampaignBudget, CampaignGateway
+from examples.notebooks.live_campaign import (
+    CAMPAIGN_ACCESS,
+    DEFAULT_LEDGER,
+    CampaignBudget,
+    CampaignGateway,
+)
 from examples.notebooks.originals import load_originals
 
 if TYPE_CHECKING:
@@ -68,7 +74,9 @@ async def smoke(*, originals_root: Path, budget: CampaignBudget) -> dict[str, Js
     original = originals["ai-act-en"]
     gateway = CampaignGateway(
         gateway=LiteLLMGateway(
-            api_key=await asyncio.to_thread(official_api_key), max_output_tokens=512
+            access=CAMPAIGN_ACCESS,
+            api_key=await asyncio.to_thread(official_api_key),
+            max_output_tokens=512,
         ),
         budget=budget,
         stage="smoke",
@@ -79,7 +87,7 @@ async def smoke(*, originals_root: Path, budget: CampaignBudget) -> dict[str, Js
             readers=[FilesystemReader(name="inputs", root=originals_root)],
             retention=Retention(extracted_text=True),
             inference=InferencePolicy(max_attempts=1, timeout_seconds=45.0),
-            model_gateway=gateway,
+            model_gateway=HostManagedGateway(integration_id="campaign", gateway=gateway),
         )
         project = await Client(
             actor="demo:developer",

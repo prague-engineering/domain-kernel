@@ -28,6 +28,7 @@ from domain_kernel.shared.application.idempotency.operation_in_progress_error im
 )
 from domain_kernel.shared.application.idempotency.operation_outcome import OperationOutcome
 from domain_kernel.shared.application.protocols.lease_inspection import LeaseInspection
+from domain_kernel.shared.application.protocols.pending_dispatches import PendingDispatches
 from domain_kernel.shared.infrastructure.persistence.repositories import (
     sqlalchemy_idempotency_repository as idempotency,
 )
@@ -82,6 +83,45 @@ async def test_concurrent_matching_requests_replay_a_single_outcome(
             _ = await transaction.operations.claim(
                 invocation=_invoke(actor="reviewer"), owner="retry"
             )
+
+
+async def test_dispatch_claim_survives_lease_expiry_and_rejects_stale_cleanup(
+    database_backend: DatabaseBackend,
+) -> None:
+    now = datetime.now(tz=UTC)
+    factory = database_backend.factory(clock=lambda: now)
+
+    def attempt(worker: str, /) -> Invocation:
+        return Invocation.resolve(
+            project_id=ProjectId(value="recruitment"),
+            model_id=None,
+            operation="pending_model_dispatch",
+            key="same-request",
+            actor="editor",
+            intent=worker,
+        )
+
+    async def reserve(worker: str, /) -> bool:
+        async with factory() as tx, tx.begin():
+            assert isinstance(tx.operations, PendingDispatches)
+            return await tx.operations.reserve_dispatch(attempt=attempt(worker))
+
+    async def resolve(worker: str, /) -> None:
+        async with factory() as tx, tx.begin():
+            assert isinstance(tx.operations, PendingDispatches)
+            await tx.operations.resolve_dispatch(attempt=attempt(worker))
+
+    async with asyncio.TaskGroup() as group:
+        claims = {worker: group.create_task(reserve(worker)) for worker in ("one", "two")}
+    (owner,) = [worker for worker, result in claims.items() if result.result()]
+    now += timedelta(days=1)
+    assert not await reserve("later")
+    await resolve(owner)
+    assert await reserve("later")
+    with pytest.raises(StaleStateError):
+        await resolve(owner)
+    assert not await reserve("another")
+    await resolve("later")
 
 
 async def test_busy_contender_finishes_all_sibling_transactions(

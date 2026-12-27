@@ -7,8 +7,10 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, final, override
 
+from domain_kernel._inspection import inspect_handling
 from domain_kernel.configuration import (
     AwsStatic,
+    DocumentCopyPolicy,
     Env,
     FilesystemReader,
     FilesystemStore,
@@ -64,6 +66,7 @@ if TYPE_CHECKING:
 
     from domain_kernel._database import SQLiteSettings, SQLiteUnitOfWorkFactory
     from domain_kernel._settings import RuntimeSettings
+    from domain_kernel.data_handling import DataAuthority
     from domain_kernel.modeling.application.protocols.manage_models import ManageModels
     from domain_kernel.modeling.domain.interchange import ProjectionAuthority
     from domain_kernel.projects.application.protocols.manage_projects import ManageProjects
@@ -83,6 +86,7 @@ class ClientIntegrations:
     artifact_stores: Mapping[str, ArtifactStore] = field(default_factory=dict[str, ArtifactStore])
     similarity_scorer: SimilarityScorer | None = None
     projection_authority: ProjectionAuthority | None = None
+    data_authority: DataAuthority | None = None
 
     def __post_init__(self) -> None:
         """Validate and snapshot caller-owned extension bindings."""
@@ -206,7 +210,9 @@ def _reader(
     )
 
 
-def source_runtime(*, settings: RuntimeSettings, integrations: ClientIntegrations) -> SourceRuntime:
+def source_runtime(
+    *, settings: RuntimeSettings, integrations: ClientIntegrations, actor: str = "local"
+) -> SourceRuntime:
     """Bind configured and caller-owned source capabilities once per client."""
     config = settings.configuration
     readers: dict[str, SourceReader] = {
@@ -233,8 +239,16 @@ def source_runtime(*, settings: RuntimeSettings, integrations: ClientIntegration
             DoclingParser,
         )
 
+        local = config.local_processing
+        if local.model_fields_set and parsers.keys() & {"pdf", "word", "excel", "csv", "document"}:
+            raise ValueError("Remove parser overrides before enforcing a local document profile.")
         parser = DoclingParser.for_discovery(
-            chunking="hierarchical",
+            chunking="hybrid" if local.tokenizer_path else "hierarchical",
+            tokenizer_path=settings.base_dir / local.tokenizer_path
+            if local.tokenizer_path
+            else None,
+            asset_root=settings.base_dir / local.asset_root if local.asset_root else None,
+            approved_version=local.document_parser_version,
             artifacts_path=(
                 settings.base_dir / documents.artifacts_path if documents.artifacts_path else None
             ),
@@ -265,11 +279,14 @@ def source_runtime(*, settings: RuntimeSettings, integrations: ClientIntegration
         parsed_providers={
             provider.name: provider.resolver for provider in integrations.parsed_source_providers
         },
+        actor=actor,
+        data_authority=integrations.data_authority,
+        allow_original_copies=config.retention.document_copies is not DocumentCopyPolicy.PROHIBITED,
         retain_parsed=config.retention.extracted_text,
         retain_excerpts=config.retention.evidence_excerpts,
         selection=config.source_selection,
         default_original_store=config.storage.artifact_store.name
-        if config.retention.originals
+        if config.retention.document_copies is DocumentCopyPolicy.AUTOMATIC
         else None,
     )
 
@@ -369,7 +386,29 @@ def transaction_resources(*, settings: RuntimeSettings) -> _ConfiguredTransactio
     return _ConfiguredTransactions(settings=settings)
 
 
-def configuration_report(*, settings: RuntimeSettings) -> ConfigurationReport:
+def _parser_assets(*, runtime: SourceRuntime) -> tuple[str, ...]:
+    """Only inspect the trusted built-in parser. Do not query arbitrary host properties."""
+    if not runtime.parsers:
+        return ()
+    from domain_kernel.sources.infrastructure.docling_documents import DoclingParser  # noqa: PLC0415
+
+    names: dict[str, None] = {}
+    for parser in runtime.parsers.values():
+        if type(parser) is DoclingParser:
+            for name in parser.required_assets:
+                names[name] = None
+        else:
+            names["host parser (check prerequisites with the host)"] = None
+    return tuple(names)
+
+
+def configuration_report(
+    *,
+    settings: RuntimeSettings,
+    runtime: SourceRuntime,
+    gateway: object,
+    artifact_stores: tuple[str, ...],
+) -> ConfigurationReport:
     """Capture allowlisted settings without probing any configured capability."""
     config = settings.configuration
     mode = (
@@ -380,7 +419,18 @@ def configuration_report(*, settings: RuntimeSettings) -> ConfigurationReport:
     enabled: list[str] = []
     if config.model_gateway is not None:
         enabled.append("model_gateway")
+    retention, inference, local, limits = inspect_handling(
+        settings=settings,
+        gateway=gateway,
+        parser_assets=_parser_assets(runtime=runtime),
+        runtime=runtime,
+        artifact_stores=artifact_stores,
+    )
     return ConfigurationReport(
+        retention=retention,
+        inference=inference,
+        local_processing=local,
+        limits=limits,
         source=settings.configuration_source,
         source_path=settings.configuration_path,
         base_dir=settings.base_dir,

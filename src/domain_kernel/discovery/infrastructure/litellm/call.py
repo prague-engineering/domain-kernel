@@ -27,3 +27,5 @@ class _Call(TypedDict):
     max_retries: int
     extra_headers: dict[str, str]
     reasoning_effort: NotRequired[str]
+    client: NotRequired[object]
+    custom_llm_provider: NotRequired[str]

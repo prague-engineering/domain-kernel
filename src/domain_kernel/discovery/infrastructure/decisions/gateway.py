@@ -11,6 +11,8 @@ from uuid import uuid4
 
 from pydantic import TypeAdapter, ValidationError
 
+from domain_kernel.discovery.application.errors.inference_error import InferenceError
+from domain_kernel.discovery.application.errors.inference_timeout_error import InferenceTimeoutError
 from domain_kernel.discovery.application.protocols.model_gateway import ModelGateway
 from domain_kernel.discovery.application.schemas.decisions.reply import Reply
 from domain_kernel.discovery.infrastructure.decisions.mappers.decisions_response_mapper import (
@@ -18,9 +20,11 @@ from domain_kernel.discovery.infrastructure.decisions.mappers.decisions_response
 )
 from domain_kernel.discovery.infrastructure.decisions.provider_reply import _ProviderReply
 from domain_kernel.discovery.infrastructure.decisions.usage import _Usage
+from domain_kernel.discovery.infrastructure.inference_access import InferenceAccess
 from domain_kernel.discovery.infrastructure.openai_decisions import (
     OpenAIDecisions,
 )
+from domain_kernel.discovery.infrastructure.replay.effect_guard import EffectGuard
 from domain_kernel.shared.json_value import JsonValue
 
 if TYPE_CHECKING:
@@ -40,6 +44,7 @@ class Gateway(ModelGateway):
 
     api_key: str = field(repr=False)
     deadline: float | None = None
+    access: InferenceAccess = field(default_factory=InferenceAccess, repr=False)
 
     @override
     async def generate(self, *, request: ModelRequest) -> ModelResponse:
@@ -56,19 +61,23 @@ class Gateway(ModelGateway):
 
         try:
             async with asyncio.timeout(timeout):
-                raw, upstream = await OpenAIDecisions.post(
-                    body=payload,
-                    api_key=self.api_key,
-                    timeout_seconds=timeout,
-                    client_request_id=request_id,
-                )
+                async with EffectGuard.effect_guard(access=self.access, request=request):
+                    raw, upstream = await OpenAIDecisions.post(
+                        body=payload,
+                        access=self.access,
+                        api_key=self.api_key,
+                        timeout_seconds=timeout,
+                        client_request_id=request_id,
+                    )
 
             item = _OBJECT.validate_python(raw)
             usage = OpenAIDecisions.usage(item.get("usage"))
             answers = _ProviderReply.model_validate(item).answers
             reply = Reply(status="ok", seconds=monotonic() - started, answers=answers)
         except TimeoutError:
-            reply = Reply(status="timeout", seconds=monotonic() - started)
+            raise InferenceTimeoutError(timeout_seconds=timeout) from None
+        except InferenceError:
+            raise
         except (ValidationError, ValueError, TypeError):
             reply = Reply(status="malformed", seconds=monotonic() - started)
         except Exception:  # noqa: BLE001 - Preserve the sanitized unavailable receipt.

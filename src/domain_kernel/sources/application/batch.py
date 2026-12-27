@@ -24,6 +24,7 @@ from domain_kernel.shared.diagnostics.issue import Issue
 from domain_kernel.shared.domain.entities.audit_record import AuditRecord
 from domain_kernel.shared.domain.enums.audit_action import AuditAction
 from domain_kernel.shared.domain.enums.audit_outcome import AuditOutcome
+from domain_kernel.shared.domain.policies.limit_policy import scope_budget
 from domain_kernel.shared.domain.policies.lookup_naming_policy import LookupNamingPolicy
 from domain_kernel.shared.domain.value_objects.audit_resource import AuditResource
 from domain_kernel.shared.errors.missing_capability_error import MissingCapabilityError
@@ -32,7 +33,6 @@ from domain_kernel.shared.errors.source_read_error import SourceReadError
 from domain_kernel.shared.errors.stale_state_error import StaleStateError
 from domain_kernel.shared.hashing import Hashing
 from domain_kernel.shared.identifiers.audit_id import AuditId
-from domain_kernel.shared.validators.runtime_type_validation import RuntimeTypeValidation
 from domain_kernel.shared.validators.sequence_validation import SequenceValidation
 from domain_kernel.shared.validators.text_validation import TextValidation
 from domain_kernel.sources.application.contracts import (
@@ -353,12 +353,15 @@ class SourceBatch:
             type(item) not in (SourceFolder, SourceInput) for item in inputs
         ):
             raise TypeError("Supply a sequence of typed file and folder selections")
-        parallel = SourceBatch._scope_budget(
+        inputs = tuple(inputs)
+        if any(item.retain_original is not None for item in inputs):
+            self._runtime.require_copy()
+        parallel = scope_budget(
             override=max_concurrent_sources,
             configured=self._runtime.limits.max_concurrent_sources,
             field="Concurrent sources",
         )
-        limit = SourceBatch._scope_budget(
+        limit = scope_budget(
             override=max_files,
             configured=self._runtime.selection.max_files,
             field="Files",
@@ -554,16 +557,6 @@ class SourceBatch:
             issue=Issue(code=error.code, path=(), message=str(error)),
             retryable=error.retryable,
         )
-
-    @staticmethod
-    def _scope_budget(*, override: int | None, configured: int, field: str) -> int:
-        """Resolve a per-call source limit within the configured maximum."""
-        if override is None:
-            return configured
-        RuntimeTypeValidation.require_exact(value=override, expected=int, field=field)
-        if not 1 <= override <= configured:
-            raise ValueError("Use a positive override within the configured source limit")
-        return override
 
     @staticmethod
     def _selection_key(*, item: SourceInput) -> tuple[str, ...]:

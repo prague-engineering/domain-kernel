@@ -11,6 +11,7 @@ if TYPE_CHECKING:
     from domain_kernel.discovery.domain.identifiers.evidence_capture_id import EvidenceCaptureId
     from domain_kernel.discovery.domain.identifiers.evidence_cursor import EvidenceCursor
     from domain_kernel.discovery.domain.value_objects.evidence_page import EvidencePage
+    from domain_kernel.discovery.domain.value_objects.evidence_read_limits import EvidenceReadLimits
 
 
 @final
@@ -20,6 +21,11 @@ class EvidenceReader:
     def __init__(self, *, service: ReadEvidenceService) -> None:
         """Bind the SDK's invocation-owned read operation."""
         self._service = service
+
+    @property
+    def limits(self) -> EvidenceReadLimits:
+        """Return the signed invocation limits without performing a read."""
+        return self._service.manifest.limits
 
     async def page(
         self,

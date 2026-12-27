@@ -81,7 +81,7 @@ from domain_kernel.shared.json_value import JsonValue
 from domain_kernel.shared.validators.runtime_type_validation import RuntimeTypeValidation
 from domain_kernel.shared.validators.text_validation import TextValidation
 
-_MAX_BYTES = 64 * 1024 * 1024
+BUNDLE_MAX_BYTES = 64 * 1024 * 1024
 _MAX_DEPTH = 96
 
 
@@ -223,7 +223,7 @@ class DomainModelBundle(DetachedReads):
         *,
         payload: bytes | str,
         expected_payload_hash: ContentHash | None = None,
-        max_bytes: int = _MAX_BYTES,
+        max_bytes: int = BUNDLE_MAX_BYTES,
     ) -> "DomainModelBundle":
         """Check exact received bytes before interpreting a bounded, closed release."""
         if type(max_bytes) is not int or max_bytes < 1:
@@ -232,7 +232,7 @@ class DomainModelBundle(DetachedReads):
             raw = read_portable_object(
                 payload=payload,
                 expected_hash=expected_payload_hash,
-                max_bytes=min(max_bytes, _MAX_BYTES),
+                max_bytes=min(max_bytes, BUNDLE_MAX_BYTES),
                 resource="bundle",
                 max_depth=_MAX_DEPTH,
             )
@@ -400,7 +400,7 @@ def _validated_bytes(bundle: DomainModelBundle) -> bytes:
         ordered = _ordered(parse_wire_record(document=raw, record=DomainModelBundle))
         _verify(ordered)
         payload = CanonicalJson.encode(value=wire_shape(hint=DomainModelBundle).render(ordered))
-        if len(payload) > _MAX_BYTES:
+        if len(payload) > BUNDLE_MAX_BYTES:
             raise invalid("bundle_size", "publication", "Keep the archive within 64 MiB.")
     except InvalidBundleError:
         raise

@@ -12,9 +12,15 @@ from domain_kernel._composition import (
     source_runtime,
     transaction_resources,
 )
+from domain_kernel._gateway_binding import bind_gateway
 from domain_kernel._settings import load_settings
 from domain_kernel.configuration import FilesystemReader
+from domain_kernel.diagnostics import ConfigurationSource
 from domain_kernel.discovery.application.settings.extraction_settings import ExtractionSettings
+from domain_kernel.discovery.infrastructure.workspace_inference_access import (
+    WorkspaceInferenceAccess,
+)
+from domain_kernel.limits import LimitOrigin, source_limits
 from domain_kernel.modeling.application.validation import CompositeModelValidator
 from domain_kernel.modeling.domain.snapshots import PublicationRules
 from domain_kernel.project import Project
@@ -68,8 +74,15 @@ class Client:
             settings=self._settings, integrations=self._integrations
         )
         self._source_runtime = source_runtime(
+            actor=self._principal.actor,
             settings=self._settings,
             integrations=self._integrations,
+        )
+        self._source_limits = source_limits(
+            config=config_value,
+            source=LimitOrigin.TOML
+            if self._settings.configuration_source is ConfigurationSource.TOML
+            else LimitOrigin.PYTHON,
         )
         gateway = self._settings.configuration.model_gateway
         policy = self._settings.configuration.inference
@@ -77,14 +90,37 @@ class Client:
             None
             if gateway is None
             else ExtractionSettings(
-                gateway=gateway,
+                gateway=bind_gateway(
+                    gateway=gateway,
+                    access=WorkspaceInferenceAccess(
+                        resources=self._resources,
+                        policy=policy,
+                        actor=self._principal.actor,
+                        authority=self._integrations.data_authority,
+                        responses=config_value.retention.model_responses,
+                        requests=config_value.retention.model_requests,
+                        state_directory=self._settings.base_dir / ".domain-kernel" / "inference",
+                    ),
+                ),
                 timeout_seconds=policy.timeout_seconds,
                 max_attempts=policy.max_attempts,
                 max_input_bytes=policy.max_input_bytes,
                 max_output_bytes=policy.max_output_bytes,
                 max_proposals=policy.max_proposals,
+                retain_guidance=config_value.retention.discovery_guidance,
+                actor=self._principal.actor,
+                authority=self._integrations.data_authority,
                 explicit_limits=frozenset(policy.model_fields_set),
             )
+        )
+
+        self._configuration_report = configuration_report(
+            settings=self._settings,
+            runtime=self._source_runtime,
+            gateway=None
+            if self._extraction_settings is None
+            else self._extraction_settings.gateway,
+            artifact_stores=tuple(self._artifact_destinations),
         )
 
     @property
@@ -94,7 +130,7 @@ class Client:
 
     def inspect_configuration(self) -> ConfigurationReport:
         """Return the captured redacted configuration without I/O."""
-        return configuration_report(settings=self._settings)
+        return self._configuration_report
 
     async def inspect_database(self) -> DatabaseInspection:
         """Check the selected SQLite database without initializing or repairing it.
@@ -132,6 +168,7 @@ class Client:
             publication_rules=self._publication_rules,
             principal=self._principal,
             source_runtime=self._source_runtime,
+            source_limits=self._source_limits,
             extraction_settings=self._extraction_settings,
             similarity_scorer=self._integrations.similarity_scorer,
             artifact_destinations=self._artifact_destinations,
@@ -148,6 +185,7 @@ class Client:
             publication_rules=self._publication_rules,
             principal=self._principal,
             source_runtime=self._source_runtime,
+            source_limits=self._source_limits,
             extraction_settings=self._extraction_settings,
             similarity_scorer=self._integrations.similarity_scorer,
             artifact_destinations=self._artifact_destinations,

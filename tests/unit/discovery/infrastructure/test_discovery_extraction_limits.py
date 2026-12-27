@@ -23,6 +23,7 @@ from domain_kernel.discovery.application.schemas.claims.claim import Claim
 from domain_kernel.discovery.application.schemas.claims.claims import Claims
 from domain_kernel.discovery.infrastructure.langgraph.execution import _Execution
 from tests.support.discovery.make_request import make_request
+from tests.support.inference import fixture_gateway
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -76,7 +77,11 @@ async def test_truncated_extraction_bisects_then_replays_the_same_passages(
     seed = make_request(name="source", text="blue document", scope="Documents", arm="test")
     req = replace(seed, inputs=[*seed.inputs, replace(seed.inputs[0], text="red document")])
     cfg = LangGraphDiscoveryGateway(
-        evidence_bound=False, gateway=_Limited(), directory=tmp_path, profile="small"
+        retain_responses=True,
+        evidence_bound=False,
+        gateway=fixture_gateway(_Limited()),
+        directory=tmp_path,
+        profile="small",
     )
     for current in (cfg, replace(cfg, gateway=None)):
         engine = _Execution(config=current, request=req)
@@ -111,7 +116,11 @@ async def test_truncated_extraction_bisects_then_replays_the_same_passages(
 async def test_a_truncated_atomic_passage_stays_incomplete(tmp_path: Path) -> None:
     req = make_request(name="record", text="One passage.", scope="", arm="test")
     cfg = LangGraphDiscoveryGateway(
-        evidence_bound=False, gateway=_Limited(always=True), directory=tmp_path, profile="small"
+        retain_responses=True,
+        evidence_bound=False,
+        gateway=fixture_gateway(_Limited(always=True)),
+        directory=tmp_path,
+        profile="small",
     )
     engine = _Execution(config=cfg, request=req)
     source = BatchResult(passages=[1])
@@ -130,7 +139,11 @@ async def test_staged_request_applies_shared_timeout_cap(
     provider = _Limited()
     engine = _Execution(
         config=LangGraphDiscoveryGateway(
-            evidence_bound=False, gateway=provider, directory=tmp_path, profile="timeout"
+            retain_responses=True,
+            evidence_bound=False,
+            gateway=fixture_gateway(provider),
+            directory=tmp_path,
+            profile="timeout",
         ),
         request=replace(original, timeout_seconds=requested),
     )
@@ -147,8 +160,9 @@ async def test_coverage_can_use_a_longer_configured_timeout_within_the_request_b
     provider = _Limited()
     engine = _Execution(
         config=LangGraphDiscoveryGateway(
+            retain_responses=True,
             evidence_bound=False,
-            gateway=provider,
+            gateway=fixture_gateway(provider),
             directory=tmp_path,
             profile="timeout",
             stage_timeout_seconds=600,
@@ -163,6 +177,7 @@ async def test_coverage_can_use_a_longer_configured_timeout_within_the_request_b
 def test_staged_gateway_rejects_invalid_timeout(tmp_path: Path, *, timeout: float) -> None:
     with pytest.raises(ValueError, match="positive finite stage timeout"):
         _ = LangGraphDiscoveryGateway(
+            retain_responses=True,
             evidence_bound=False,
             gateway=None,
             directory=tmp_path,
@@ -177,7 +192,11 @@ async def test_standalone_mining_requests_use_distinct_stage_instructions(tmp_pa
     provider = _Limited()
     engine = _Execution(
         config=LangGraphDiscoveryGateway(
-            evidence_bound=False, gateway=provider, directory=tmp_path, profile="audit"
+            retain_responses=True,
+            evidence_bound=False,
+            gateway=fixture_gateway(provider),
+            directory=tmp_path,
+            profile="audit",
         ),
         request=request,
     )

@@ -9,11 +9,42 @@ from sqlite3 import connect
 from typing import TYPE_CHECKING, Literal, final, override
 from uuid import uuid4
 
-from domain_kernel import InferenceError, Issue, ModelGateway
+from domain_kernel import (
+    DataAccess,
+    DataAction,
+    InferenceAccess,
+    InferenceDestination,
+    InferenceError,
+    InferencePolicy,
+    Issue,
+    ModelGateway,
+)
 from domain_kernel.discovery.application.errors.truncated_response_error import (
     TruncatedResponseError,
 )
 from domain_kernel.discovery.infrastructure.litellm_gateway import DEFAULT_MODEL, OPENAI_API_BASE
+
+
+class CampaignAuthority:
+    """Grant only the selected demonstration endpoint for approved campaign material."""
+
+    def allows(self, *, access: DataAccess) -> bool:
+        """All example inputs are approved by the operator of this opt-in live campaign."""
+        return (
+            access.action in (DataAction.PROCESS, DataAction.TRANSMIT)
+            and access.destination == CAMPAIGN_TARGET
+        )
+
+
+CAMPAIGN_TARGET = InferenceDestination(
+    url=OPENAI_API_BASE + "/chat/completions", deployment=DEFAULT_MODEL
+)
+CAMPAIGN_ACCESS = InferenceAccess(
+    policy=InferencePolicy(authorized_remote_destinations=(CAMPAIGN_TARGET,)),
+    authority=CampaignAuthority(),
+    state_directory=Path(__file__).resolve().parents[2] / "local" / "discovery-dispatch",
+)
+
 
 if TYPE_CHECKING:
     from sqlite3 import Connection

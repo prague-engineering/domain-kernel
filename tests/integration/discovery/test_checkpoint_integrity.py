@@ -16,6 +16,7 @@ from domain_kernel.discovery.domain.snapshots.extraction_intent import Extractio
 from domain_kernel.shared.domain.codecs.record_codec import RecordCodec
 from tests.support.discovery.create_discovery_workspace import create_discovery_workspace
 from tests.support.discovery.v23_gateway import V23Gateway
+from tests.support.inference import fixture_gateway
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -57,7 +58,7 @@ async def test_each_checkpoint_requires_its_completed_source_extraction(
     first = await model.discover(sources=[source], idempotency_key="first")
     assert first.discovery_id is not None
     other = await model.discover(sources=[source], idempotency_key="next")
-    config = dk.ClientConfiguration(base_dir=tmp_path, model_gateway=gateway)
+    config = dk.ClientConfiguration(base_dir=tmp_path, model_gateway=fixture_gateway(gateway))
     writer = dk.Client(actor="editor", config=config)
     _ = await writer.create_project(name="warm")
     path = tmp_path / ".domain-kernel/state.sqlite3"
@@ -183,7 +184,7 @@ async def test_source_alignment_cannot_replace_the_consolidated_pair(tmp_path: P
     assert source_id != result.discovery_id
     other = await model.propose_alignment(discovery_id=source_id)
     assert other.id != result.reconciliation_id
-    config = dk.ClientConfiguration(base_dir=tmp_path, model_gateway=gateway)
+    config = dk.ClientConfiguration(base_dir=tmp_path, model_gateway=fixture_gateway(gateway))
     writer = dk.Client(actor="editor", config=config)
     _ = await writer.create_project(name="warm")
     assert await model.get_discovery_run(run_id=result.id) == result

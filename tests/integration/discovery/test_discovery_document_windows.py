@@ -32,6 +32,7 @@ from domain_kernel.discovery.application.errors.truncated_response_error import 
     TruncatedResponseError,
 )
 from domain_kernel.discovery.application.results.truncated_response import TruncatedResponse
+from tests.support.inference import fixture_gateway
 from tests.support.xlsx import ExcelWriter
 
 if TYPE_CHECKING:
@@ -235,7 +236,8 @@ async def test_docling_windows_reopen_gold_endpoints(tmp_path: Path, *, table: b
         source = PDF(path="manual.pdf")
     provider = _DocumentFixture(table=table)
     graph = LangGraphDiscoveryGateway(
-        gateway=provider,
+        retain_responses=True,
+        gateway=fixture_gateway(provider),
         directory=tmp_path / "audit",
         profile="fixture/document-windows",
         proposal_batching=True,
@@ -248,8 +250,8 @@ async def test_docling_windows_reopen_gold_endpoints(tmp_path: Path, *, table: b
         parsers=Parsers(
             documents=DoclingParser(artifacts_path=None if table else artifacts, ocr=not table)
         ),
-        retention=Retention(extracted_text=True),
-        model_gateway=graph,
+        retention=Retention(extracted_text=True).with_changes(model_responses=True),
+        model_gateway=fixture_gateway(graph),
     )
     project = await Client(actor="reviewer", config=config).create_project(name="test")
     captured = await project.ingest_source(name="input", source=source)

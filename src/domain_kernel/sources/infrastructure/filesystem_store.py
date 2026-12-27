@@ -257,6 +257,30 @@ class FilesystemOriginalStore(OriginalStore, ReadableOriginalStore):
         )
         return Artifact(project_id=project_id, store=self._name, key=key, content_hash=digest)
 
+    def remove_original(self, *, key: str, digest: ContentHash, byte_length: int) -> None:
+        """Verify and unlink a single managed object under the store's directory descriptor."""
+        parts = PathValidation.relative_parts(path=key)
+        try:
+            with _directory(root=self._root, parts=parts[:-1], create=False) as directory:
+                metadata = os.stat(parts[-1], dir_fd=directory, follow_symlinks=False)
+                if metadata.st_nlink != 1 or not stat.S_ISREG(metadata.st_mode):
+                    raise SourceRevisionMismatchError
+                _read_at(
+                    directory=directory, name=parts[-1], digest=digest, byte_length=byte_length
+                )
+                if not os.path.samestat(
+                    metadata, os.stat(parts[-1], dir_fd=directory, follow_symlinks=False)
+                ):
+                    raise SourceRevisionMismatchError
+                os.unlink(parts[-1], dir_fd=directory)
+                os.fsync(directory)
+        except FileNotFoundError:
+            return
+        except OSError:
+            raise SourceReadError(
+                message="Restore owner access to finish removing the original."
+            ) from None
+
     def _read_original(self, *, key: str, max_bytes: int) -> bytes | None:
         try:
             with _read_file(

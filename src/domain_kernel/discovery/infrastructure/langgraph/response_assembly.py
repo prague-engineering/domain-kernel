@@ -553,7 +553,11 @@ class ResponseAssembly:
             }
             report["receipts"] = [receipt.model_dump() for receipt in self._state.receipts]
 
-        if self._state.config.retain_responses:
+        if (
+            self._state.config.retain_responses
+            and not self._state.checkpoint_only
+            and self._state.config.access.may_capture(reference=self._state.checkpoint_key)
+        ):
             if not re.fullmatch(r"[a-zA-Z0-9_-]+", self._state.request.request_id):
                 raise InferenceError(message="Use a safe run identifier for the audit report.")
 

@@ -1168,7 +1168,9 @@ documents-specialty = [
     { name = "docling-slim", extra = ["format-iwork", "format-opendocument"] },
 ]
 inference = [
+    { name = "httpx2" },
     { name = "litellm" },
+    { name = "openai" },
     { name = "python-dotenv" },
 ]
 linkml = [
@@ -1233,8 +1235,10 @@ requires-dist = [
     { name = "docling", extras = ["xbrl"], marker = "extra == 'documents-specialty'", specifier = ">=2.149.0" },
     { name = "docling-slim", extras = ["format-iwork", "format-opendocument"], marker = "extra == 'documents-specialty'", specifier = ">=2.149.0" },
     { name = "httpx", marker = "extra == 'sharepoint'", specifier = ">=0.28.1" },
+    { name = "httpx2", marker = "extra == 'inference'", specifier = ">=2.16.0,<3" },
     { name = "linkml-runtime", marker = "extra == 'linkml'", specifier = ">=1.12.1" },
     { name = "litellm", marker = "extra == 'inference'", specifier = ">=1.108.4" },
+    { name = "openai", marker = "extra == 'inference'", specifier = ">=3.49.0,<4" },
     { name = "openai-whisper", marker = "extra == 'documents-media'", specifier = ">=20250625" },
     { name = "psycopg", extras = ["binary"], marker = "extra == 'postgres'", specifier = ">=3.3,<4" },
     { name = "pydantic", specifier = ">=2.14.2,<3" },

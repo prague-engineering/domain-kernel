@@ -26,6 +26,8 @@ _FORBIDDEN = frozenset(
         "boto3",
         "botocore",
         "httpx",
+        "httpx2",
+        "httpcore2",
         "yaml",
     }
 )

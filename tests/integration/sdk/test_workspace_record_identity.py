@@ -16,6 +16,7 @@ from domain_kernel.discovery.domain.snapshots.discovery_run import DiscoveryRun
 from domain_kernel.shared.domain.codecs.record_codec import RecordCodec
 from tests.support.discovery.create_discovery_workspace import create_discovery_workspace
 from tests.support.discovery.v23_gateway import V23Gateway
+from tests.support.inference import fixture_gateway
 from tests.support.modeling.attribution import AUTHOR
 
 if TYPE_CHECKING:
@@ -973,7 +974,7 @@ async def test_discovery_retry_cannot_return_a_different_run(tmp_path: Path, dam
     second = await discover(model, "second")
     assert first.id != second.id
     assert (await discover(model, "first")).id == first.id
-    config = dk.ClientConfiguration(base_dir=tmp_path, model_gateway=V23Gateway())
+    config = dk.ClientConfiguration(base_dir=tmp_path, model_gateway=fixture_gateway(V23Gateway()))
     writer = dk.Client(actor="writer", config=config)
     _ = await writer.create_project(name="warm")
     path = tmp_path / ".domain-kernel/state.sqlite3"

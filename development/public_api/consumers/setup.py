@@ -26,6 +26,33 @@ def actor() -> None:
         raise RuntimeError("Unexpected named actor")
 
 
+def inspect_handling() -> None:
+    """Check policy and typed limits before any workspace or provider access."""
+    policy = dk.DataRetentionPolicy.confidential().with_changes(evidence_excerpts=True)
+    config = dk.ClientConfiguration(
+        retention=policy,
+        inference=dk.InferencePolicy(offline=True, timeout_seconds=950.0),
+    )
+    client = dk.Client(actor="warehouse:owner", config=config)
+    snapshot = assert_type(client.inspect_configuration(), dk.ConfigurationReport)
+    standalone = assert_type(snapshot.limits.call_timeout, dk.LimitRecord)
+    compact = assert_type(snapshot.limits["discovery.call_timeout"], dk.LimitRecord)
+    if (standalone.effective, compact.effective) != (950.0, 600.0):
+        raise RuntimeError("The installed handoff and consolidation budgets disagree.")
+    size = 25
+    pages = assert_type(
+        dk.inspect_limits(operation=dk.Model.list_review_cases, limit=size), dk.LimitReport
+    )
+    if pages.page_size.effective != size or not pages.page_size.explanation:
+        raise RuntimeError("The installed consumer cannot inspect its page size.")
+    if any(
+        item.disposition == "permitted"
+        for item in snapshot.retention
+        if item.category in (dk.DataCategory.MODEL_REQUEST, dk.DataCategory.MODEL_RESPONSE)
+    ):
+        raise RuntimeError("A confidential client should not retain raw bodies.")
+
+
 async def storage() -> None:
     """Initialize an explicit location and reopen the same project in another client."""
     path = Path("managed") / "projects.sqlite3"
@@ -57,4 +84,5 @@ async def storage() -> None:
 
 if __name__ == "__main__":
     actor()
+    inspect_handling()
     asyncio.run(storage())
