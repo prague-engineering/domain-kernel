@@ -33,6 +33,7 @@ def snapshot(directory: Path) -> dict[str, bytes | None]:
 
 def copy_checkpoints(*, original: Path, directory: Path) -> Path:
     """Copy only completed state, excluding journals, audits and database sidecars."""
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     _ = shutil.copytree(original / "checkpoints", directory / "checkpoints")
     return directory
 
@@ -52,6 +53,8 @@ async def observe(
     """Inspect the installed receiver and compare the copy before and after each attempt."""
     before = snapshot(directory / "checkpoints")
     primary = gateway.gateway
+    if isinstance(primary, dk.HostManagedGateway):
+        primary = primary.gateway
     sent = len(primary.attempts) if isinstance(primary, Script) else 0
     diagnostic = ""
     seen: list[dk.LangGraphDiscoveryGateway] = []

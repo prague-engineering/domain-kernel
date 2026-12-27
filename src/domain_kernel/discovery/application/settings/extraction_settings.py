@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from domain_kernel.data_handling import DataAuthority
     from domain_kernel.discovery.application.protocols.model_gateway import ModelGateway
 
 
@@ -19,4 +20,7 @@ class ExtractionSettings:
     max_input_bytes: int
     max_output_bytes: int
     max_proposals: int
+    retain_guidance: bool = True
+    actor: str = "local"
+    authority: DataAuthority | None = field(default=None, repr=False)
     explicit_limits: frozenset[str] = frozenset()

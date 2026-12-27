@@ -605,7 +605,34 @@ if TYPE_CHECKING:
     from domain_kernel._composition import ClientIntegrations
     from domain_kernel.authority import PublicationAuthority
     from domain_kernel.client import Client
-    from domain_kernel.configuration import AuthorizationPolicy, ClientConfiguration, SQLite
+    from domain_kernel.configuration import (
+        AuthorizationPolicy,
+        ClientConfiguration,
+        DataRetentionPolicy,
+        DocumentCopyPolicy,
+        InferenceDestination,
+        InferencePolicy,
+        LocalProcessing,
+        SQLite,
+    )
+    from domain_kernel.data_handling import (
+        DataAccess,
+        DataAction,
+        DataAuthority,
+        DataCategory,
+        InferenceReport,
+        LocalProcessingReport,
+        RetentionRecord,
+    )
+    from domain_kernel.discovery.application.errors.dispatch_denied_error import DispatchDeniedError
+    from domain_kernel.discovery.application.errors.dispatch_uncertain_error import (
+        DispatchUncertainError,
+    )
+    from domain_kernel.discovery.application.errors.replay_unavailable_error import (
+        ReplayUnavailableError,
+    )
+    from domain_kernel.discovery.infrastructure.host_managed_gateway import HostManagedGateway
+    from domain_kernel.discovery.infrastructure.inference_access import InferenceAccess
     from domain_kernel.discovery.infrastructure.langgraph.discovery_stage import DiscoveryStage
     from domain_kernel.discovery.infrastructure.langgraph.discovery_stage_route import (
         DiscoveryStageRoute,
@@ -613,7 +640,15 @@ if TYPE_CHECKING:
     from domain_kernel.discovery.infrastructure.langgraph_gateway import LangGraphDiscoveryGateway
     from domain_kernel.discovery.infrastructure.litellm_gateway import LiteLLMGateway
     from domain_kernel.discovery.infrastructure.local_replay_gateway import LocalReplayGateway
+    from domain_kernel.discovery.infrastructure.managed_gateway import ManagedInferenceGateway
     from domain_kernel.discovery.infrastructure.named_entity_hints import NamedEntityHints
+    from domain_kernel.limits import (
+        LimitConstraint,
+        LimitOrigin,
+        LimitRecord,
+        LimitReport,
+        LimitState,
+    )
     from domain_kernel.modeling.infrastructure.shacl_validation import ShaclModelValidator
     from domain_kernel.notebook import (
         NotebookRenderer,
@@ -622,8 +657,18 @@ if TYPE_CHECKING:
         enable_notebook_display,
         render_notebook,
     )
+    from domain_kernel.operation_limits import inspect_limits
     from domain_kernel.project import Project
     from domain_kernel.reconciliation.infrastructure.similarity import RapidFuzzSimilarityScorer
+    from domain_kernel.retained_data import (
+        PayloadReference,
+        RemovalCapability,
+        RemovalPlan,
+        RemovalResult,
+        RetainedData,
+        RetainedItem,
+    )
+    from domain_kernel.shared.errors.retention_denied_error import RetentionDeniedError
     from domain_kernel.sources.application.contracts import (
         CSV,
         PDF,
@@ -740,6 +785,37 @@ _SOURCE_ADAPTERS = {
 
 
 _LAZY_ADAPTER_EXPORTS = {
+    "LocalProcessing": "domain_kernel.configuration",
+    "RetainedData": "domain_kernel.retained_data",
+    "RetainedItem": "domain_kernel.retained_data",
+    "RemovalCapability": "domain_kernel.retained_data",
+    "PayloadReference": "domain_kernel.retained_data",
+    "RemovalPlan": "domain_kernel.retained_data",
+    "RemovalResult": "domain_kernel.retained_data",
+    "InferenceAccess": "domain_kernel.discovery.infrastructure.inference_access",
+    "ManagedInferenceGateway": "domain_kernel.discovery.infrastructure.managed_gateway",
+    "HostManagedGateway": "domain_kernel.discovery.infrastructure.host_managed_gateway",
+    "DispatchDeniedError": "domain_kernel.discovery.application.errors.dispatch_denied_error",
+    "DispatchUncertainError": "domain_kernel.discovery.application.errors.dispatch_uncertain_error",
+    "ReplayUnavailableError": "domain_kernel.discovery.application.errors.replay_unavailable_error",
+    "DataAction": "domain_kernel.data_handling",
+    "DataCategory": "domain_kernel.data_handling",
+    "DataAuthority": "domain_kernel.data_handling",
+    "DataAccess": "domain_kernel.data_handling",
+    "RetentionRecord": "domain_kernel.data_handling",
+    "InferenceReport": "domain_kernel.data_handling",
+    "LocalProcessingReport": "domain_kernel.data_handling",
+    "LimitReport": "domain_kernel.limits",
+    "LimitState": "domain_kernel.limits",
+    "LimitOrigin": "domain_kernel.limits",
+    "LimitConstraint": "domain_kernel.limits",
+    "LimitRecord": "domain_kernel.limits",
+    "inspect_limits": "domain_kernel.operation_limits",
+    "InferenceDestination": "domain_kernel.configuration",
+    "RetentionDeniedError": "domain_kernel.shared.errors.retention_denied_error",
+    "DataRetentionPolicy": "domain_kernel.configuration",
+    "DocumentCopyPolicy": "domain_kernel.configuration",
+    "InferencePolicy": "domain_kernel.configuration",
     "AuthorizationPolicy": "domain_kernel.configuration",
     "PublicationAuthority": "domain_kernel.authority",
     "ShaclModelValidator": "domain_kernel.modeling.infrastructure.shacl_validation",
@@ -884,6 +960,11 @@ __all__ = [
     "CoverageStatus",
     "CoverageUnit",
     "CreateDefinition",
+    "DataAccess",
+    "DataAction",
+    "DataAuthority",
+    "DataCategory",
+    "DataRetentionPolicy",
     "DataType",
     "DatabaseCompatibilityError",
     "DatabaseInitialization",
@@ -935,9 +1016,12 @@ __all__ = [
     "DiscoveryStage",
     "DiscoveryStageRoute",
     "DiscoveryWindow",
+    "DispatchDeniedError",
+    "DispatchUncertainError",
     "DistinctDefinitionsCheck",
     "DoclingParser",
     "Document",
+    "DocumentCopyPolicy",
     "DocumentFormat",
     "DocumentSpan",
     "DomainKernelError",
@@ -987,12 +1071,17 @@ __all__ = [
     "GatewayKind",
     "HeldRelationship",
     "HitPolicy",
+    "HostManagedGateway",
     "IdempotencyConflictError",
     "IdentityBinding",
     "ImpactAssessment",
     "IncludeCase",
+    "InferenceAccess",
+    "InferenceDestination",
     "InferenceError",
     "InferenceInput",
+    "InferencePolicy",
+    "InferenceReport",
     "InferredColumnType",
     "IngestedSource",
     "IngestionFailure",
@@ -1022,14 +1111,22 @@ __all__ = [
     "LabelText",
     "LangGraphDiscoveryGateway",
     "LanguageTag",
+    "LimitConstraint",
+    "LimitOrigin",
+    "LimitRecord",
+    "LimitReport",
+    "LimitState",
     "LinkmlMapping",
     "LinkmlProjection",
     "LinkmlProjectionFormat",
     "LinkmlSyntax",
     "LiteLLMGateway",
+    "LocalProcessing",
+    "LocalProcessingReport",
     "LocalReplayGateway",
     "LocalizedDescription",
     "LocalizedLabel",
+    "ManagedInferenceGateway",
     "ManualCriterion",
     "MapToDefinition",
     "MapToPlannedDefinition",
@@ -1108,6 +1205,7 @@ __all__ = [
     "PatternAdoption",
     "PatternId",
     "PatternNotFoundError",
+    "PayloadReference",
     "Person",
     "PersonId",
     "PinnedDefinitionReference",
@@ -1205,11 +1303,19 @@ __all__ = [
     "RelationshipCardinality",
     "RelationshipDefinition",
     "RelationshipEnforcementObligation",
+    "RemovalCapability",
+    "RemovalPlan",
+    "RemovalResult",
+    "ReplayUnavailableError",
     "ReportedUsage",
     "RepresentationSupport",
     "RequirementKind",
     "ResourceLimitError",
     "RestoreDefinition",
+    "RetainedData",
+    "RetainedItem",
+    "RetentionDeniedError",
+    "RetentionRecord",
     "RetireDefinition",
     "ReviewAction",
     "ReviewActionKind",
@@ -1312,6 +1418,7 @@ __all__ = [
     "disable_notebook_display",
     "enable_notebook_display",
     "extract_ontology_module",
+    "inspect_limits",
     "load_linkml",
     "load_ontology",
     "project_linkml",

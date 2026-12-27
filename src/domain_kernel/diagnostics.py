@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum, unique
 from typing import TYPE_CHECKING, Literal
 
@@ -10,6 +10,9 @@ from domain_kernel.shared.errors.database_schema_error import DatabaseSchemaErro
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+    from domain_kernel.data_handling import InferenceReport, LocalProcessingReport, RetentionRecord
+    from domain_kernel.limits import LimitReport
 
 
 @unique
@@ -42,11 +45,15 @@ class ConfigurationReport:
     """Safe configuration snapshot for inspection."""
 
     source: ConfigurationSource
-    source_path: Path | None
-    base_dir: Path
+    source_path: Path | None = field(repr=False)
+    base_dir: Path = field(repr=False)
     database_initialization: DatabaseInitialization
     settings: tuple[ConfigurationSetting, ...]
     integrations: tuple[str, ...]
+    retention: tuple[RetentionRecord, ...]
+    inference: InferenceReport
+    local_processing: LocalProcessingReport
+    limits: LimitReport
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

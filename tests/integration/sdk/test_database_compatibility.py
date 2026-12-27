@@ -15,6 +15,7 @@ import domain_kernel as dk
 from domain_kernel._database import SQLiteSettings, SQLiteUnitOfWorkFactory
 from tests.support.discovery.create_discovery_workspace import create_discovery_workspace
 from tests.support.discovery.v23_gateway import V23Gateway
+from tests.support.inference import fixture_gateway
 from tests.support.modeling.attribution import AUTHOR
 
 if TYPE_CHECKING:
@@ -337,7 +338,8 @@ async def test_malformed_batched_extraction_blocks_inspection_reads_and_writes(
     tmp_path: Path, root: str, field: str
 ) -> None:
     gateway = dk.LangGraphDiscoveryGateway(
-        gateway=V23Gateway(),
+        retain_responses=True,
+        gateway=fixture_gateway(V23Gateway()),
         profile="fixture/workspace",
         directory=tmp_path / "receipts",
         proposal_batching=True,
@@ -668,7 +670,8 @@ def _require_unlocked(path: Path) -> None:
 
 async def test_missing_proposal_batch_blocks_replay_and_guarded_writes(tmp_path: Path) -> None:
     gateway = dk.LangGraphDiscoveryGateway(
-        gateway=V23Gateway(),
+        retain_responses=True,
+        gateway=fixture_gateway(V23Gateway()),
         profile="fixture/workspace",
         directory=tmp_path / "receipts",
         proposal_batching=True,

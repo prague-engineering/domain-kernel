@@ -72,6 +72,7 @@ if TYPE_CHECKING:
     from domain_kernel.discovery.application.commands.start_discovery_command import (
         StartDiscoveryCommand,
     )
+    from domain_kernel.discovery.application.guidance_access import GuidanceAccess
     from domain_kernel.discovery.application.protocols.alignment_operation import AlignmentOperation
     from domain_kernel.discovery.application.protocols.discovery_transaction import (
         DiscoveryTransaction,
@@ -100,12 +101,14 @@ class RunDiscoveryService(RunDiscovery):
         scope: ModelScope,
         resources: UnitOfWorkFactory[DiscoveryTransaction],
         extraction: ExtractProposals | None,
+        guidance: GuidanceAccess,
         align: AlignmentOperation,
     ) -> None:
         """Bind the original client's capabilities and workspace scope."""
         self._scope = scope
         self._resources = resources
         self._extraction = extraction
+        self._guidance = guidance
         self._align = align
 
     @asynccontextmanager
@@ -155,6 +158,7 @@ class RunDiscoveryService(RunDiscovery):
             schema_json=schema,
             schema_options=schema_options,
         )
+        self._extraction.require_guidance(prompt=prompt)
         intent = DiscoveryIntent.current(revisions=revisions, prompt=prompt)
         request = Invocation.resolve(
             project_id=self._scope.project_id,
@@ -308,6 +312,8 @@ class RunDiscoveryService(RunDiscovery):
 
         async with self._transaction() as transaction:
             parent = await transaction.discovery_runs.get(scope=self._scope, run_id=run_id)
+            self._guidance.require_read(prompt=parent.snapshot.prompt, run_id=run_id)
+            self._extraction.require_guidance(prompt=parent.snapshot.prompt)
             if parent.workflow_profile != self._extraction.workflow_profile:
                 raise StaleStateError(
                     message="Continue with the original discovery workflow and provider profile."
@@ -417,6 +423,9 @@ class RunDiscoveryService(RunDiscovery):
                 current = await self._restore_outcome(transaction=transaction, outcome=claim)
             else:
                 current = await transaction.discovery_runs.get(scope=self._scope, run_id=run_id)
+                self._guidance.require_read(prompt=current.snapshot.prompt, run_id=run_id)
+                if self._extraction is not None:
+                    self._extraction.require_guidance(prompt=current.snapshot.prompt)
                 if current.snapshot.status not in _RECOVERABLE | _IN_FLIGHT:
                     raise StaleStateError(message="Resume a run with unfinished discovery work.")
 
@@ -455,9 +464,11 @@ class RunDiscoveryService(RunDiscovery):
         if outcome.resource_kind != "discovery_run":
             raise StaleStateError(message="Inspect the stored discovery request.")
 
-        return await transaction.discovery_runs.get(
+        run = await transaction.discovery_runs.get(
             scope=self._scope, run_id=DiscoveryRunId(value=outcome.resource_id)
         )
+        self._guidance.require_read(prompt=run.snapshot.prompt, run_id=run.snapshot.id)
+        return run
 
     async def _audit(
         self,

@@ -45,7 +45,7 @@ Deterministic reconciliation, manual editing, model compilation and publication 
 
 An operation that requires inference raises `MissingCapabilityError` when no suitable gateway is configured.
 
-See the [configuration recipes](../../examples/config/README.md) for practical gateway setup.
+See [storage and dispatch policy](data-handling.md) for managed endpoint authorization, explicit host trust and private replay. See the [configuration recipes](../../examples/config/README.md) for practical gateway setup.
 
 ## 2. Run Discovery
 

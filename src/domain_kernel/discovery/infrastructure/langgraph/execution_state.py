@@ -114,6 +114,7 @@ class ExecutionState:
             path=config.directory / "stages.sqlite3",
             profile=f"{config.profile}/{contract}" if contract else config.profile,
             gateway=config.gateway,
+            access=config.access,
             retain_responses=config.retain_responses,
             max_attempts=config.stage_max_attempts or 1,
         )
@@ -126,6 +127,7 @@ class ExecutionState:
                     else (stage.value, route.profile)
                 ).value,
                 gateway=route.gateway,
+                access=config.access,
                 retain_responses=config.retain_responses,
                 max_attempts=config.stage_max_attempts or 1,
             )
@@ -144,7 +146,10 @@ class ExecutionState:
                 journal=LocalReplayGateway(
                     path=config.directory / "endpoint-decisions.sqlite3",
                     profile=openai_decisions.PROFILE,
-                    gateway=None if provider is None else Gateway(api_key=provider.api_key),
+                    gateway=None
+                    if provider is None
+                    else Gateway(api_key=provider.api_key, access=config.access),
+                    access=config.access,
                     retain_responses=config.retain_responses,
                 ),
                 slots=self.slots,

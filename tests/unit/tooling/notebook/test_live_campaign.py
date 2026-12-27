@@ -16,6 +16,7 @@ from examples.notebooks.live_campaign import (
     Usage,
 )
 from tests.support.discovery.make_request import make_request
+from tests.support.inference import SYNTHETIC_LUNA, select_transport
 
 
 def test_reported_usage_releases_only_its_own_reservation(tmp_path: Path) -> None:
@@ -77,9 +78,9 @@ async def test_uncapped_luna_request_reserves_provider_ceiling(
             "usage": {"prompt_tokens": 5, "completion_tokens": 8},
         }
 
-    monkeypatch.setattr(LiteLLMGateway, "_completion", staticmethod(lambda: completion))
+    monkeypatch.setattr(LiteLLMGateway, "_completion", staticmethod(select_transport(completion)))
     gateway = CampaignGateway(
-        gateway=LiteLLMGateway(api_key="fixture"),
+        gateway=LiteLLMGateway(access=SYNTHETIC_LUNA, api_key="fixture"),
         budget=budget,
         stage="coverage",
     )
@@ -106,9 +107,9 @@ async def test_truncated_provider_response_settles_its_returned_usage(
         }
 
     budget = CampaignBudget(path=tmp_path / "campaign.sqlite3")
-    monkeypatch.setattr(LiteLLMGateway, "_completion", staticmethod(lambda: completion))
+    monkeypatch.setattr(LiteLLMGateway, "_completion", staticmethod(select_transport(completion)))
     gateway = CampaignGateway(
-        gateway=LiteLLMGateway(api_key="fixture", max_output_tokens=8),
+        gateway=LiteLLMGateway(access=SYNTHETIC_LUNA, api_key="fixture", max_output_tokens=8),
         budget=budget,
         stage="extract",
     )

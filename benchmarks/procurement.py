@@ -59,6 +59,7 @@ from domain_kernel.discovery.application.protocols.model_gateway import ModelGat
 from domain_kernel.discovery.domain.policies.schema_discovery_policy import SchemaDiscoveryPolicy
 from domain_kernel.shared.domain.codecs.record_codec import RecordCodec
 from domain_kernel.shared.hashing import Hashing
+from examples.notebooks.live_campaign import CAMPAIGN_ACCESS
 from examples.notebooks.live_discovery import official_api_key
 
 if TYPE_CHECKING:
@@ -357,7 +358,10 @@ async def _run(*, options: Options, output: Path) -> None:
             CodexProcurementGateway()
             if options.backend == "codex"
             else LiteLLMGateway(
-                api_key=official_api_key(), reasoning_effort=CODEX_EFFORT, max_output_tokens=TOKENS
+                access=CAMPAIGN_ACCESS,
+                api_key=official_api_key(),
+                reasoning_effort=CODEX_EFFORT,
+                max_output_tokens=TOKENS,
             )
         )
     )

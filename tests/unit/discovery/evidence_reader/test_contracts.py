@@ -11,8 +11,13 @@ import domain_kernel as dk
 from tests.support.evidence_reader import LIMITS, text_entry
 
 
-def test_only_public_access_is_a_keyword_only_async_page() -> None:
-    assert {name for name in vars(dk.EvidenceReader) if not name.startswith("_")} == {"page"}
+def test_only_evidence_access_is_a_keyword_only_async_page() -> None:
+    assert {name for name in vars(dk.EvidenceReader) if not name.startswith("_")} == {
+        "page",
+        "limits",
+    }
+    assert isinstance(dk.EvidenceReader.limits, property)
+    assert dk.EvidenceReader.limits.fset is None
     assert inspect.iscoroutinefunction(dk.EvidenceReader.page)
     arguments = inspect.signature(dk.EvidenceReader.page).parameters
     assert tuple(arguments) == ("self", "cursor", "capture_id", "byte_limit")

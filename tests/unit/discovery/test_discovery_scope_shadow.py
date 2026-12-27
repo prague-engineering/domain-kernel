@@ -107,7 +107,11 @@ def test_scope_audit_preserves_the_verified_proposals(
         directory = tmp_path / str(enabled)
         engine = _Execution(
             config=LangGraphDiscoveryGateway(
-                gateway=None, directory=directory, profile="fixture", scope_shadow=enabled
+                retain_responses=True,
+                gateway=None,
+                directory=directory,
+                profile="fixture",
+                scope_shadow=enabled,
             ),
             request=request,
         )

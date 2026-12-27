@@ -323,6 +323,14 @@ staged request identity.
 
 ### Live discovery
 
+Read [the data-handling guide](../../docs/architecture/data-handling.md) before
+sending documents. The offline tour uses an explicitly trusted simulated gateway.
+The live starter grants access to the entire selected document and instructions
+for one deployment. Set `LITELLM_LOCAL_MODEL_COST_MAP=True` before importing
+LiteLLM and use a clean process without provider callbacks, caches or routing.
+Stage the pinned `o200k_base` vocabulary locally for hybrid chunking. Missing
+vocabulary stops processing. The SDK does not download it during a run.
+
 To try the notebook's own-document starter, add the `inference` extra
 to your environment. Set `DOMAIN_KERNEL_DISCOVERY_MODEL` to an
 OpenAI-compatible model that supports structured responses and supply

@@ -41,7 +41,9 @@ linkml = [
     "pyyaml>=6.0.3",
 ]
 inference = [
+    "httpx2>=2.16.0,<3",
     "litellm>=1.108.4",
+    "openai>=3.49.0,<4",
     "python-dotenv>=1.2.4",
 ]
 s3 = [

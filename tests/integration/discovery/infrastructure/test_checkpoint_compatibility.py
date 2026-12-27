@@ -31,6 +31,7 @@ async def test_pre_cut_checkpoint_is_never_reused(
     _ = (objects / fixture.checkpoint_digest).write_bytes(fixture.checkpoint_json.encode())
     _ = (objects.parent / fixture.checkpoint_key).write_bytes(fixture.checkpoint_digest.encode())
     gateway = LangGraphDiscoveryGateway(
+        retain_responses=True,
         evidence_bound=False,
         verification="aggregate",
         profile="discovery-standards-v1",

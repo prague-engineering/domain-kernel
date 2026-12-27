@@ -45,6 +45,7 @@ from benchmarks.procurement_score import (
     tally,
 )
 from domain_kernel import LangGraphDiscoveryGateway, LiteLLMGateway
+from tests.support.inference import fixture_gateway
 
 
 def test_visible_html_keeps_tables_and_drops_embedded_answers() -> None:
@@ -124,7 +125,10 @@ def test_offline_cli_has_no_network_requirement(tmp_path: Path) -> None:
 def test_metering_preserves_v23_capability_and_sdk_retry_budget(tmp_path: Path) -> None:
     metered = MeteredLuna(provider=LiteLLMGateway(api_key="unused-in-offline-test"))
     staged = LangGraphDiscoveryGateway(
-        gateway=metered, directory=tmp_path, profile=PROFILE, stage_max_attempts=ATTEMPTS
+        gateway=fixture_gateway(metered),
+        directory=tmp_path,
+        profile=PROFILE,
+        stage_max_attempts=ATTEMPTS,
     )
     assert staged.discovery_stage_attempts == ATTEMPTS
 

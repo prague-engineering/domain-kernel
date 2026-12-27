@@ -22,6 +22,7 @@ from domain_kernel import (
     DatabaseInspection,
     DiscoveryDraft,
     DiscoveryFailure,
+    DispatchDeniedError,
     InferenceError,
     Issue,
     LangGraphDiscoveryGateway,
@@ -54,6 +55,7 @@ from domain_kernel.discovery.infrastructure.persistence.repositories import (
 from domain_kernel.reconciliation.application.service import Reconciliation
 from domain_kernel.shared.domain.codecs.record_codec import RecordCodec
 from domain_kernel.shared.hashing import Hashing
+from tests.support.inference import CAPTURE_RESPONSES, fixture_gateway
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -85,8 +87,9 @@ async def _workspace(  # noqa: PLR0913 - Script the captured inference messages 
     client = Client(
         actor="expert",
         config=ClientConfiguration(
+            retention=CAPTURE_RESPONSES,
             base_dir=path,
-            model_gateway=gateway,
+            model_gateway=fixture_gateway(gateway),
             inference=inference
             or (
                 InferencePolicy(max_proposals=proposal_limit)
@@ -336,7 +339,7 @@ async def test_public_discovery_enforces_the_item_boundary(tmp_path: Path, *, co
 
 @pytest.mark.parametrize(
     ("total_seconds", "expected_timeouts"),
-    [(None, [600.0, 600.0, 600.0, 600.0]), (950.0, [600.0, 350.0])],
+    [(None, [600.0, 600.0]), (950.0, [600.0, 350.0])],
 )
 async def test_discovery_spends_one_inference_budget_across_attempts_and_review(
     tmp_path: Path,
@@ -358,11 +361,11 @@ async def test_discovery_spends_one_inference_budget_across_attempts_and_review(
         @override
         async def generate(self, *, request: ModelRequest) -> ModelResponse:
             nonlocal clock
-            assert request.provider_stage == "schema-compact-draft"
             self.timeouts.append(request.timeout_seconds)
-            clock += request.timeout_seconds
-            if len(self.timeouts) < len(expected_timeouts):
-                raise InferenceError(message="Draft timed out.", retryable=True)
+            if request.provider_stage == "schema-compact-draft":
+                clock += request.timeout_seconds
+            else:
+                assert request.provider_stage == "schema-compact-repair"
             return await super().generate(request=request)
 
     monkeypatch.setattr(extract_proposals_service, "monotonic", monotonic)
@@ -374,8 +377,8 @@ async def test_discovery_spends_one_inference_budget_across_attempts_and_review(
     )
     run = await model.discover(sources=sources)
     assert gateway.timeouts == expected_timeouts
-    assert clock == (total_seconds or 2400.0)
-    assert run.status is RunStatus.PARTIALLY_FAILED
+    assert clock == expected_timeouts[0]
+    assert run.status is RunStatus.NEEDS_REVIEW
     assert run.discovery_id is not None
     assert [case async for case in model.iter_review_cases(run_id=run.id)]
 
@@ -603,7 +606,9 @@ async def test_v23_restarts_partial_review_without_losing_its_run(
     mode: str,
 ) -> None:
     gateway = _WholeQuestionGateway(mode="unavailable-review")
-    model, sources = await _workspace(path=tmp_path, gateway=gateway)
+    model, sources = await _workspace(
+        path=tmp_path, gateway=gateway, inference=InferencePolicy(timeout_seconds=950.0)
+    )
     options = SchemaDiscoveryOptions(
         competency_questions=(
             CompetencyQuestion(id="work", text="What does the work order reference?"),
@@ -615,9 +620,21 @@ async def test_v23_restarts_partial_review_without_losing_its_run(
     assert partial.discovery_id is not None
     assert [case async for case in model.iter_review_cases(run_id=partial.id)]
 
-    restarted = _WholeQuestionGateway(mode=mode)
+    class SecondConsolidation(_WholeQuestionGateway):
+        @override
+        async def generate(self, *, request: ModelRequest) -> ModelResponse:
+            if not self.stages:
+                assert request.timeout_seconds == 10 * 60
+            return await super().generate(request=request)
+
+    restarted = SecondConsolidation(mode=mode)
     client = Client(
-        actor="expert", config=ClientConfiguration(base_dir=tmp_path, model_gateway=restarted)
+        actor="expert",
+        config=ClientConfiguration(
+            inference=InferencePolicy(timeout_seconds=950.0),
+            base_dir=tmp_path,
+            model_gateway=fixture_gateway(restarted),
+        ),
     )
     project = await client.get_project(name="maintenance")
     reopened = await project.get_model(name="work")
@@ -685,7 +702,9 @@ async def test_partial_run_requires_its_expanded_consolidation(
     assert first.discovery_id is not None
     assert any(failure.source == sources[1] for failure in first.failures)
 
-    config = ClientConfiguration(base_dir=tmp_path, model_gateway=gateway)
+    config = ClientConfiguration(
+        retention=CAPTURE_RESPONSES, base_dir=tmp_path, model_gateway=fixture_gateway(gateway)
+    )
     client = Client(actor="expert", config=config)
     current = await (await client.get_project(name="maintenance")).get_model(name="work")
     if damage == "after_alignment_failure":
@@ -792,8 +811,9 @@ async def test_partial_run_keeps_the_last_aligned_subset(
     def reader(limit: int, /) -> Client:
         return Client(
             config=ClientConfiguration(
+                retention=CAPTURE_RESPONSES,
                 base_dir=tmp_path,
-                model_gateway=gateway,
+                model_gateway=fixture_gateway(gateway),
                 inference=InferencePolicy(max_input_bytes=limit),
             )
         )
@@ -861,7 +881,10 @@ async def _reject_changed_profile(*, path: Path, previous: DiscoveryResult, key:
 
     gateway = AlternateGateway(mode="complete")
     client = Client(
-        actor="expert", config=ClientConfiguration(base_dir=path, model_gateway=gateway)
+        actor="expert",
+        config=ClientConfiguration(
+            retention=CAPTURE_RESPONSES, base_dir=path, model_gateway=fixture_gateway(gateway)
+        ),
     )
     model = await (await client.get_project(name="maintenance")).get_model(name="work")
     database = path / ".domain-kernel/state.sqlite3"
@@ -917,7 +940,10 @@ async def test_busy_repair_checkpoint_does_not_replace_the_discovery_outcome(
     assert error.value.code == "database_busy"
     assert error.value.retryable
     client = Client(
-        actor="expert", config=ClientConfiguration(base_dir=tmp_path, model_gateway=gateway)
+        actor="expert",
+        config=ClientConfiguration(
+            retention=CAPTURE_RESPONSES, base_dir=tmp_path, model_gateway=fixture_gateway(gateway)
+        ),
     )
     assert (await client.inspect_database()).status == "ready"
     reopened = await (await client.get_project(name="maintenance")).get_model(name="work")
@@ -1100,7 +1126,10 @@ async def test_upgrade_recovers_only_the_exact_busy_repair(
     path = tmp_path / ".domain-kernel/state.sqlite3"
     stages = tuple(gateway.stages)
     client = Client(
-        actor="expert", config=ClientConfiguration(base_dir=tmp_path, model_gateway=gateway)
+        actor="expert",
+        config=ClientConfiguration(
+            retention=CAPTURE_RESPONSES, base_dir=tmp_path, model_gateway=fixture_gateway(gateway)
+        ),
     )
     if damage != "none":
         await _refuse_repair(path=path, state=state, client=client)
@@ -1132,7 +1161,9 @@ async def test_upgrade_verifies_both_drafts_throughout_recovery(
     gateway, state, repair = await _legacy_busy_checkpoint(
         tmp_path=tmp_path, monkeypatch=monkeypatch
     )
-    config = ClientConfiguration(base_dir=tmp_path, model_gateway=gateway)
+    config = ClientConfiguration(
+        retention=CAPTURE_RESPONSES, base_dir=tmp_path, model_gateway=fixture_gateway(gateway)
+    )
     client = Client(actor="expert", config=config)
     current = await (await client.get_project(name="maintenance")).get_model(name="work")
     stages = tuple(gateway.stages)
@@ -1205,7 +1236,10 @@ async def test_cancelled_repair_resumes_the_exact_consolidation(
     )
     assert repair != initial.discovery_id
     client = Client(
-        actor="expert", config=ClientConfiguration(base_dir=tmp_path, model_gateway=gateway)
+        actor="expert",
+        config=ClientConfiguration(
+            retention=CAPTURE_RESPONSES, base_dir=tmp_path, model_gateway=fixture_gateway(gateway)
+        ),
     )
     reopened = await (await client.get_project(name="maintenance")).get_model(name="work")
     cancelled = await reopened.get_discovery_run(run_id=initial.id)
@@ -1238,7 +1272,12 @@ async def test_cancelled_repair_resumes_the_exact_consolidation(
             )
         assert caught.value is failure
         fresh = Client(
-            actor="expert", config=ClientConfiguration(base_dir=tmp_path, model_gateway=gateway)
+            actor="expert",
+            config=ClientConfiguration(
+                retention=CAPTURE_RESPONSES,
+                base_dir=tmp_path,
+                model_gateway=fixture_gateway(gateway),
+            ),
         )
         assert (await fresh.inspect_database()).status == "ready"
         reopened = await (await fresh.get_project(name="maintenance")).get_model(name="work")
@@ -1281,7 +1320,9 @@ async def test_v23_maps_after_local_review_and_preserves_draft_if_deferred(
             assert "pairs" in frame
             assert request.inputs[0].text == _SAMPLE
             if self.calls == 1 or not mapping_available:
-                raise InferenceError(message="Mapping provider unavailable.", retryable=True)
+                raise DispatchDeniedError(
+                    message="Mapping provider unavailable before sending.", retryable=True
+                )
             return ModelResponse(
                 model_id="test/mapping",
                 output_json=(
@@ -1363,12 +1404,13 @@ async def test_langgraph_uses_v23_retry_budget_but_does_not_retry_review(
                 len(self.calls) < expected_default_attempts
                 or request.provider_stage == "schema-compact-repair"
             ):
-                raise InferenceError(message="Try again.", retryable=True)
+                raise DispatchDeniedError(message="Proven pre-dispatch failure.", retryable=True)
             return await super().generate(request=request)
 
     provider = RetryableStages()
     gateway = LangGraphDiscoveryGateway(
-        gateway=provider,
+        retain_responses=True,
+        gateway=fixture_gateway(provider),
         profile="test-v23",
         directory=tmp_path / "journal",
         stage_timeout_seconds=30.0,

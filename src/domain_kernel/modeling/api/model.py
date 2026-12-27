@@ -21,6 +21,7 @@ from domain_kernel.discovery.application.commands.start_discovery_command import
     StartDiscoveryCommand,
 )
 from domain_kernel.discovery.application.factories.discovery_resources import DiscoveryResources
+from domain_kernel.discovery.application.guidance_access import GuidanceAccess
 from domain_kernel.discovery.application.services.inspect_discovery_service import (
     InspectDiscoveryService,
 )
@@ -104,6 +105,7 @@ from domain_kernel.sources.domain.models import Evidence
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Mapping, Sequence
 
+    from domain_kernel.data_handling import DataAuthority
     from domain_kernel.discovery.application.protocols.extract_proposals import (
         ExtractProposals as Extraction,
     )
@@ -173,12 +175,14 @@ class Model:
         artifact_destinations: Mapping[str, ExportDestination] | None = None,
         validator: CompositeModelValidator | None = None,
         extraction: Extraction | None = None,
+        data_authority: DataAuthority | None = None,
         similarity_scorer: SimilarityScorer | None = None,
     ) -> None:
         """Bind a detached metadata snapshot to the client's resource factory."""
         self._info = info
         self._principal = principal
         self._extraction = extraction
+        self._guidance = GuidanceAccess(actor=principal.actor, authority=data_authority)
         self._matcher = EvidenceBasedConceptMatcher(similarity=similarity_scorer)
         self._resources = resources
         self._publication_rules = publication_rules
@@ -732,6 +736,7 @@ class Model:
             scope=self.scope,
             resources=DiscoveryResources(resources=self._resources).discovery,
             extraction=None if self._extraction is None else self._extraction.for_discovery(),
+            guidance=self._guidance,
             align=self._align,
         )
 
@@ -739,6 +744,7 @@ class Model:
         """Bind run inspection independently of any configured gateway."""
         return InspectDiscoveryService(
             scope=self.scope,
+            guidance=self._guidance,
             resources=DiscoveryResources(resources=self._resources).discovery,
         )
 

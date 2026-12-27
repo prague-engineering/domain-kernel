@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, override
 
 import domain_kernel as dk
+from tests.support.inference import fixture_gateway
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -129,7 +130,8 @@ async def charge_review(
     """Discover the controlled charges in a new disposable workspace."""
     workspace = dk.ClientConfiguration(base_dir=path) if config is None else config
     client = dk.Client(
-        actor="owner", config=workspace.model_copy(update={"model_gateway": ChargeGateway()})
+        actor="owner",
+        config=workspace.model_copy(update={"model_gateway": fixture_gateway(ChargeGateway())}),
     )
     project = await client.create_project(name="delivery")
     model = await project.create_model(

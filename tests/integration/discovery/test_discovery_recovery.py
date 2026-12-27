@@ -37,6 +37,7 @@ from tests.support.discovery.create_discovery_workspace import (
     create_discovery_workspace,
 )
 from tests.support.discovery.v23_gateway import V23Gateway
+from tests.support.inference import fixture_gateway
 from tests.support.persistence.client import client_with_transactions
 
 if TYPE_CHECKING:
@@ -56,7 +57,9 @@ async def test_discovery_reopens_and_resumes_the_captured_request(
     gateway = V23Gateway(malformed=True)
     project = await Client(
         actor="editor",
-        config=database_backend.config.model_copy(update={"model_gateway": gateway}),
+        config=database_backend.config.model_copy(
+            update={"model_gateway": fixture_gateway(gateway)}
+        ),
     ).create_project(name="recruitment")
     received = await project.ingest_source(
         name="application-reference",
@@ -101,7 +104,9 @@ async def test_discovery_reopens_and_resumes_the_captured_request(
     fresh_gateway = V23Gateway()
     restored = await Client(
         actor="editor",
-        config=database_backend.config.model_copy(update={"model_gateway": fresh_gateway}),
+        config=database_backend.config.model_copy(
+            update={"model_gateway": fixture_gateway(fresh_gateway)}
+        ),
     ).get_project(name="recruitment")
     current = await restored.get_model(name="review")
     assert await current.get_discovery_run(run_id=failed.id) == failed
@@ -157,7 +162,9 @@ async def test_cancelled_discovery_recovers_the_same_run_and_queue(
     gateway = _InterruptedGateway()
     project = await Client(
         actor="editor",
-        config=database_backend.config.model_copy(update={"model_gateway": gateway}),
+        config=database_backend.config.model_copy(
+            update={"model_gateway": fixture_gateway(gateway)}
+        ),
     ).create_project(name="cancelled")
     capture = await project.ingest_source(
         name="captured",
@@ -196,17 +203,27 @@ async def test_cancelled_discovery_recovers_the_same_run_and_queue(
     cancelled = await detached.get_discovery_run(run_id=run_id)
     assert cancelled.status is RunStatus.CANCELLED
     assert not (await detached.list_review_cases(run_id=run_id)).items
+    successor = V23Gateway()
     fresh = await Client(
         actor="editor",
-        config=database_backend.config.model_copy(update={"model_gateway": V23Gateway()}),
+        config=database_backend.config.model_copy(
+            update={"model_gateway": fixture_gateway(successor)}
+        ),
     ).get_project(name=project.name)
     recovered = await (await fresh.get_model(name=model.info.name)).resume_discovery(
         run_id=run_id,
     )
     assert recovered.id == run_id
     assert recovered.prompt == cancelled.prompt
-    assert recovered.status is RunStatus.NEEDS_REVIEW
-    (pending,) = (await detached.list_review_cases(run_id=run_id)).items
+    assert recovered.status is RunStatus.FAILED
+    assert not successor.requests
+    assert not (await detached.list_review_cases(run_id=run_id)).items
+    # A separately requested discovery can still process the source.
+    new_run = await (await fresh.get_model(name=model.info.name)).discover(
+        sources=(capture.revision,)
+    )
+    assert new_run.id != run_id
+    (pending,) = (await detached.list_review_cases(run_id=new_run.id)).items
     before = await detached.compile()
     assert before.content.definitions == ()
     decision = AcceptChanges(reason="Keep the evidenced application code.")
@@ -240,7 +257,9 @@ async def _crash_in_discovery(*, root: str, source: str, revision: str, checkpoi
 
     client = Client(
         actor="editor",
-        config=ClientConfiguration(base_dir=Path(root), model_gateway=CrashingGateway()),
+        config=ClientConfiguration(
+            base_dir=Path(root), model_gateway=fixture_gateway(CrashingGateway())
+        ),
     )
     project = await client.get_project(name="recruitment")
     model = await project.get_model(name="locators")
@@ -299,11 +318,16 @@ asyncio.run({entrypoint}(
         clock=lambda: future,
     )
     client = client_with_transactions(
-        config=ClientConfiguration(base_dir=tmp_path, model_gateway=fresh_gateway),
+        config=ClientConfiguration(base_dir=tmp_path, model_gateway=fixture_gateway(fresh_gateway)),
         transactions=transactions,
     )
     reopened = await (await client.get_project(name="recruitment")).get_model(name="locators")
     recovered = await reopened.resume_discovery(run_id=interrupted.id)
+    if checkpoint == "inference":
+        assert recovered.status is RunStatus.FAILED
+        assert not fresh_gateway.requests
+        assert not (await reopened.list_review_cases(run_id=recovered.id)).items
+        return
     assert recovered.status is RunStatus.NEEDS_REVIEW
     assert recovered.prompt == interrupted.prompt
     (case,) = (await reopened.list_review_cases(run_id=recovered.id)).items

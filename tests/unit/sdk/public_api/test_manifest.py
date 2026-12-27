@@ -128,7 +128,40 @@ def test_retired_greeting_and_only_approved_inventory_change() -> None:
         "RdfProjection",
         "RdfProjectionFormat",
     }
-    added = storage | support | evidence | strategy | review | publication | exchange
+    handling = {
+        "DataAccess",
+        "DataAction",
+        "DataAuthority",
+        "DataCategory",
+        "DataRetentionPolicy",
+        "DispatchDeniedError",
+        "DispatchUncertainError",
+        "DocumentCopyPolicy",
+        "HostManagedGateway",
+        "InferenceAccess",
+        "InferenceDestination",
+        "InferencePolicy",
+        "InferenceReport",
+        "LimitConstraint",
+        "LimitOrigin",
+        "LimitRecord",
+        "LimitReport",
+        "LimitState",
+        "LocalProcessing",
+        "LocalProcessingReport",
+        "ManagedInferenceGateway",
+        "PayloadReference",
+        "RemovalCapability",
+        "RemovalPlan",
+        "RemovalResult",
+        "ReplayUnavailableError",
+        "RetainedData",
+        "RetainedItem",
+        "RetentionDeniedError",
+        "RetentionRecord",
+        "inspect_limits",
+    }
+    added = handling | storage | support | evidence | strategy | review | publication | exchange
     assert added <= set(dk.__all__)
     original = "\n".join(sorted((set(dk.__all__) - added) | contract.removed.keys()))
     # Independent fingerprint of the 465 names at eed629ef, including the retired greeting.

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, final, override
 
@@ -36,6 +37,7 @@ from domain_kernel.sources.application.ports import (
     DocumentRepository,
     ExcerptRepository,
     ParsedSourceRepository,
+    RetainedPayloads,
     SourceRepository,
     StatementRepository,
 )
@@ -43,6 +45,7 @@ from domain_kernel.sources.domain.errors.source_already_exists_error import Sour
 from domain_kernel.sources.domain.errors.source_not_found_error import SourceNotFoundError
 from domain_kernel.sources.domain.models import (
     Evidence,
+    FileOrigin,
     IngestedSource,
     OriginalWriteIntent,
     ProcessingRecord,
@@ -52,7 +55,7 @@ from domain_kernel.sources.domain.models import (
     SourceProfile,
     SourceRevision,
 )
-from domain_kernel.sources.domain.statements import StatementPayload
+from domain_kernel.sources.domain.statements import StatementOrigin, StatementPayload
 from domain_kernel.sources.infrastructure.capture_queries import (
     read_capture,
     restore_capture,
@@ -92,6 +95,47 @@ if TYPE_CHECKING:
     from domain_kernel.sources.infrastructure.rows.owned_payload import _OwnedPayload
 
 from domain_kernel.sources.domain.parsed import ParsedPayload
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _PayloadRows:
+    """Keep the exact selected rows for the version check and the guarded write."""
+
+    documents: tuple[_RetainedDocumentRow, ...]
+    normalized: _ParsedPayloadRow | None
+    excerpts: tuple[_ExcerptRow, ...]
+    copies: tuple[tuple[_CopyIntentRow, OriginalWriteIntent], ...]
+
+    def versions(self, *, shared: bool, statement: bool) -> RetainedPayloads:
+        text = [Hashing.hash_bytes(content=row.data).value for row in self.documents]
+        excerpts = [Hashing.hash_bytes(content=row.data).value for row in self.excerpts]
+        authored = None
+        if self.normalized is not None:
+            digest = Hashing.hash_bytes(content=self.normalized.data).value
+            if statement:
+                authored = digest
+            else:
+                text.append(digest)
+        # Bind each copy independently so removing excerpts does not stale the text plan.
+        for row, intent in self.copies:
+            if intent.document is not None:
+                text.append(
+                    Hashing.hash_bytes(
+                        content=RecordCodec.encode(value=(row.identity, intent.document))
+                    ).value
+                )
+            if intent.excerpts:
+                excerpts.append(
+                    Hashing.hash_bytes(
+                        content=RecordCodec.encode(value=(row.identity, intent.excerpts))
+                    ).value
+                )
+        return RetainedPayloads(
+            shared_original=shared,
+            text=Hashing.hash_json(value=tuple(sorted(text))).value if text else None,
+            excerpts=Hashing.hash_json(value=tuple(sorted(excerpts))).value if excerpts else None,
+            statement=authored,
+        )
 
 
 def _offset(*, cursor: PageCursor | None, binding: str, limit: int) -> str:
@@ -524,6 +568,122 @@ class SQLiteSources(
             if data is not None
             else None
         )
+
+    async def _excerpt_rows(self, *, revision: SourceRevision) -> tuple[_ExcerptRow, ...]:
+        """Include every processing receipt, including historical selections and aliases."""
+        receipts = await self._session.execute(
+            select(_IngestionRow.data, _IngestionRow.profile_data).where(
+                _IngestionRow.project_id == revision.project_id.value,
+                _IngestionRow.source_id == revision.source_id.value,
+                _IngestionRow.revision_id == revision.revision_id.value,
+            )
+        )
+        identities: set[str] = set()
+        for data, profile in receipts:
+            capture, _ = restore_capture(
+                receipt=data, metadata=profile, key=RecordKey.source(revision=revision)
+            )
+            identities.update(item.id.value for item in capture.evidence)
+        result: list[_ExcerptRow] = []
+        for identity in sorted(identities):
+            item = await self._session.get(_ExcerptRow, (revision.project_id.value, identity))
+            if item is not None:
+                result.append(item)
+        return tuple(result)
+
+    async def _copy_rows(
+        self, *, revision: SourceRevision
+    ) -> tuple[tuple[_CopyIntentRow, OriginalWriteIntent], ...]:
+        if not isinstance(revision.origin, FileOrigin):
+            return ()
+        rows = await self._session.stream_scalars(
+            select(_CopyIntentRow).where(_CopyIntentRow.project_id == revision.project_id.value)
+        )
+        matches: list[tuple[_CopyIntentRow, OriginalWriteIntent]] = []
+        async for row in rows.yield_per(16):
+            intent = StoredRecords.decode(
+                content=row.data,
+                expected=OriginalWriteIntent,
+                key=RecordKey(project_id=row.project_id, identifier=row.identity),
+            )
+            # A later acquisition keeps its own origin, including its acquisition time.
+            captured = intent.ingestion.revision
+            if (
+                captured.project_id == revision.project_id
+                and captured.source_id == revision.source_id
+                and captured.revision_id == revision.revision_id
+                and (intent.document is not None or intent.excerpts)
+            ):
+                matches.append((row, intent))
+        return tuple(matches)
+
+    async def _payload_rows(self, *, revision: SourceRevision) -> _PayloadRows:
+        documents = await self._session.scalars(
+            select(_RetainedDocumentRow).where(
+                _RetainedDocumentRow.project_id == revision.project_id.value,
+                _RetainedDocumentRow.source_id == revision.source_id.value,
+                _RetainedDocumentRow.revision_id == revision.revision_id.value,
+            )
+        )
+        return _PayloadRows(
+            documents=tuple(documents),
+            normalized=await self._session.get(
+                _ParsedPayloadRow,
+                (revision.project_id.value, revision.source_id.value, revision.revision_id.value),
+            ),
+            excerpts=await self._excerpt_rows(revision=revision),
+            copies=await self._copy_rows(revision=revision),
+        )
+
+    @override
+    async def retained_payloads(self, *, revision: SourceRevision) -> RetainedPayloads:
+        other = await self._session.scalar(
+            select(_RevisionRow.source_id)
+            .where(
+                _RevisionRow.project_id == revision.project_id.value,
+                _RevisionRow.revision_id == revision.revision_id.value,
+                _RevisionRow.source_id != revision.source_id.value,
+            )
+            .limit(1)
+        )
+        rows = await self._payload_rows(revision=revision)
+        return rows.versions(
+            shared=other is not None, statement=isinstance(revision.origin, StatementOrigin)
+        )
+
+    @override
+    async def remove_payloads(
+        self, *, revision: SourceRevision, text: bool, expected_version: str
+    ) -> None:
+        rows = await self._payload_rows(revision=revision)
+        statement = isinstance(revision.origin, StatementOrigin)
+        versions = rows.versions(shared=False, statement=statement)
+        if (versions.text if text else versions.excerpts) != expected_version:
+            raise StaleStateError(message="Reinspect the changed workspace payload.")
+        if text:
+            for doc in rows.documents:
+                await self._session.delete(doc)
+            if rows.normalized is not None and not statement:
+                await self._session.delete(rows.normalized)
+        else:
+            for item in rows.excerpts:
+                await self._session.delete(item)
+        for row, intent in rows.copies:
+            # Both categories share one row. Never overwrite another removal's update.
+            edited = replace(intent, document=None) if text else replace(intent, excerpts=())
+            changed = await self._session.scalar(
+                update(_CopyIntentRow)
+                .where(
+                    _CopyIntentRow.project_id == row.project_id,
+                    _CopyIntentRow.identity == row.identity,
+                    _CopyIntentRow.data == row.data,
+                )
+                .values(data=RecordCodec.encode(value=edited))
+                .returning(_CopyIntentRow.identity)
+            )
+            if changed is None:
+                raise StaleStateError(message="Reinspect the changed original copy.")
+        await self._session.flush()
 
     @override
     async def retain_excerpt(self, *, excerpt: RetainedExcerpt) -> None:

@@ -30,6 +30,7 @@ from domain_kernel import (
     SourceRevisionId,
 )
 from domain_kernel.shared.hashing import Hashing
+from tests.support.inference import fixture_gateway
 
 
 def _request() -> ModelRequest:
@@ -143,7 +144,7 @@ print('{"type":"turn.completed","usage":{"input_tokens":200,"output_tokens":9}}'
 
 
 @pytest.mark.asyncio
-async def test_sdk_owns_three_retries_for_codex_dispatch(tmp_path: Path) -> None:
+async def test_sdk_does_not_repeat_an_uncertain_codex_dispatch(tmp_path: Path) -> None:
     count = tmp_path / "attempts"
     provider = _fake(
         path=tmp_path / "fake-codex",
@@ -162,15 +163,18 @@ print('{{"type":"turn.completed"}}')
     )
     metered = MeteredLuna(provider=provider)
     journal = LocalReplayGateway(
-        gateway=metered, path=tmp_path / "receipts.db", profile="codex-test", max_attempts=ATTEMPTS
+        gateway=fixture_gateway(metered),
+        path=tmp_path / "receipts.db",
+        profile="codex-test",
+        max_attempts=ATTEMPTS,
     )
     request = _request()
-    output = await journal.generate(request=request)
-    assert output.output_json == "{}"
-    assert int(count.read_text()) == ATTEMPTS
-    assert await journal.generate(request=request) == output
-    assert int(count.read_text()) == ATTEMPTS
-    assert _reported_retries(gateway=metered) == ATTEMPTS - 1
+    with pytest.raises(InferenceError):
+        _ = await journal.generate(request=request)
+    with pytest.raises(InferenceError, match="unresolved"):
+        _ = await replace(journal).generate(request=request)
+    assert int(count.read_text()) == 1
+    assert _reported_retries(gateway=metered) == 0
 
 
 @pytest.mark.asyncio

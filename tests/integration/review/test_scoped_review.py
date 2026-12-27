@@ -18,6 +18,7 @@ from tests.support.discovery.charge_review import (
 )
 from tests.support.discovery.create_discovery_workspace import create_discovery_workspace
 from tests.support.discovery.v23_gateway import V23Gateway
+from tests.support.inference import fixture_gateway
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -336,7 +337,9 @@ async def test_other_runs_cannot_change_a_recorded_subset(tmp_path: Path) -> Non
     )
     unavailable = dk.Client(
         actor="owner",
-        config=dk.ClientConfiguration(base_dir=tmp_path, model_gateway=V23Gateway(malformed=True)),
+        config=dk.ClientConfiguration(
+            base_dir=tmp_path, model_gateway=fixture_gateway(V23Gateway(malformed=True))
+        ),
     )
     other = await (await unavailable.get_project(name="delivery")).get_model(name="charges")
     failed = await other.discover(sources=sources, idempotency_key="failed")
@@ -350,7 +353,7 @@ async def test_other_runs_cannot_change_a_recorded_subset(tmp_path: Path) -> Non
     complete = dk.Client(
         actor="owner",
         config=dk.ClientConfiguration(
-            base_dir=tmp_path, model_gateway=ChargeGateway(complete=True)
+            base_dir=tmp_path, model_gateway=fixture_gateway(ChargeGateway(complete=True))
         ),
     )
     model = await (await complete.get_project(name="delivery")).get_model(name="charges")
@@ -433,7 +436,7 @@ async def test_resumed_occurrence_keeps_its_decision_and_original_correction_sco
     client = dk.Client(
         actor="reviewer",
         config=database_backend.config.model_copy(
-            update={"model_gateway": ChargeGateway(complete=True)}
+            update={"model_gateway": fixture_gateway(ChargeGateway(complete=True))}
         ),
     )
     other = await (await client.get_project(name="delivery")).get_model(name="charges")
@@ -530,3 +533,35 @@ async def test_correction_reopens_confirmation_with_a_new_inspection(
     assert fresh.inspection is not None
     assert fresh.inspection != confirmation.inspection
     assert await model.get_review_case(case_id=fresh.id, version=1) == fresh
+
+
+async def test_bound_review_limits_match_page_and_iterator_without_access(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model = (await charge_review(tmp_path)).model
+    page = model.list_review_cases
+    iterate = model.iter_review_cases
+
+    def unexpected(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("Inspection invoked an operation")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(dk.Model, "_open_review", unexpected)
+        defaults = dk.inspect_limits(operation=page).page_size
+        assert defaults == dk.inspect_limits(operation=dk.Model.list_review_cases).page_size
+        assert defaults.origin is dk.LimitOrigin.DEFAULT
+        assert defaults.effective == dk.inspect_limits(operation=iterate).page_size.effective
+        assert dk.inspect_limits(operation=page, limit=1).page_size.effective == 1
+        override = dk.inspect_limits(operation=iterate, page_size=1).page_size
+        assert override.origin is dk.LimitOrigin.OVERRIDE
+        assert override.effective == 1
+        with pytest.raises(TypeError):
+            _ = dk.inspect_limits(operation=iterate, limit=1)
+        with pytest.raises(TypeError):
+            _ = dk.inspect_limits(operation=page, page_size=1)
+    first = await page(limit=1)
+    assert len(first.items) == 1
+    assert first.next_cursor is not None
+    all_cases = (await page()).items
+    assert [case async for case in iterate(page_size=1)] == list(all_cases)
+    assert [case async for case in iterate()] == list(all_cases)

@@ -15,6 +15,7 @@ from domain_kernel import (
     ClientIntegrations,
     DoclingParser,
     DocumentSpan,
+    HostManagedGateway,
     LangGraphDiscoveryGateway,
     LiteLLMGateway,
     Model,
@@ -24,7 +25,7 @@ from domain_kernel import (
     ProjectNotFoundError,
 )
 from domain_kernel.configuration import FilesystemReader, InferencePolicy, Retention
-from examples.notebooks.live_campaign import CampaignBudget, CampaignGateway
+from examples.notebooks.live_campaign import CAMPAIGN_ACCESS, CampaignBudget, CampaignGateway
 from examples.notebooks.live_discovery import official_api_key
 from examples.notebooks.originals import load_originals
 
@@ -48,6 +49,7 @@ def configured_client(
     gateway = None
     if not offline:
         luna = LiteLLMGateway(
+            access=CAMPAIGN_ACCESS,
             model="openai/gpt-6-luna",
             api_key=official_api_key(),
             reasoning_effort=effort,
@@ -57,7 +59,10 @@ def configured_client(
             gateway=luna, budget=budget, stage="document-discovery", reasoning_effort=effort
         )
     graph = LangGraphDiscoveryGateway(
-        gateway=gateway,
+        retain_responses=True,
+        gateway=HostManagedGateway(integration_id="document-campaign", gateway=gateway)
+        if gateway is not None
+        else None,
         directory=workspace / "workflow",
         profile=f"https://api.openai.com/v1/openai/gpt-6-luna/{effort}/6144",
     )
@@ -66,7 +71,7 @@ def configured_client(
         config=ClientConfiguration(
             base_dir=workspace,
             readers=[FilesystemReader(name="inputs", root=originals.resolve())],
-            retention=Retention(extracted_text=True),
+            retention=Retention(extracted_text=True).with_changes(model_responses=True),
             inference=InferencePolicy(
                 timeout_seconds=1200.0,
                 max_input_bytes=8_000_000,

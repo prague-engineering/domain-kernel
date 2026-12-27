@@ -9,6 +9,7 @@ from zipfile import ZipFile, ZipInfo
 
 import domain_kernel as dk
 from domain_kernel.configuration import DoclingParser, FilesystemReader, Parsers, Retention
+from tests.support.inference import fixture_gateway
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -129,7 +130,7 @@ async def delivery(
     write_policy(path=path, text=POLICY)
     config = dk.ClientConfiguration(
         base_dir=workspace,
-        model_gateway=capture,
+        model_gateway=fixture_gateway(capture),
         readers=[FilesystemReader(name="inputs", root="inputs")],
         parsers=Parsers(documents=DoclingParser()),
         retention=Retention(extracted_text=True),
@@ -162,8 +163,9 @@ if __name__ == "__main__":
         delivery(
             workspace=Path.cwd(),
             gateway=dk.LangGraphDiscoveryGateway(
+                retain_responses=True,
                 directory=Path.cwd() / "private",
-                gateway=provider,
+                gateway=fixture_gateway(provider),
                 profile="script",
                 evidence_bound=False,
             ),

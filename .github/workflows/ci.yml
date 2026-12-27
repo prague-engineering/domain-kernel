@@ -253,6 +253,17 @@ jobs:
         env:
           SKIP: docs-format,docs-lint
         run: uv run --locked pre-commit run --all-files
+      - name: Stage the pinned offline tokenizer for document tests
+        shell: bash
+        run: |
+          uv run --locked --no-sync python - <<'PY' >> "$GITHUB_ENV"
+          import os
+          from pathlib import Path
+          from development.consumer_install.harness import provision_vocabulary
+
+          directory = provision_vocabulary(root=Path(os.environ["RUNNER_TEMP"]))
+          print(f"TIKTOKEN_CACHE_DIR={directory}")
+          PY
       - name: SDK suite with coverage (notebook tooling has its own job)
         env:
           DK_TEST_POSTGRES_DSN: postgresql://dk_tour:disposable-ci@127.0.0.1:55432/domain_kernel
@@ -262,7 +273,7 @@ jobs:
           if [ '${{ matrix.python }}' = '3.13' ]; then
             pytest_args+=("--cov-report=json:$report/coverage.json" "--cov-report=html:$report/html")
           fi
-          uv run --locked --extra ontology --extra linkml --extra documents --extra discovery-workflow \
+          uv run --locked --extra ontology --extra linkml --extra documents --extra discovery-workflow --extra inference \
             --extra matching --extra s3 --extra sharepoint --extra postgres \
             pytest -m "not notebook" --cov --cov-report=term-missing "${pytest_args[@]}"
           uv run --locked --no-sync python -m development.consumer_install.controls \

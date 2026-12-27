@@ -44,6 +44,7 @@ from domain_kernel.discovery.application.schemas.claims.batch_result import Batc
 from domain_kernel.discovery.application.schemas.claims.bound_claim import BoundClaim
 from domain_kernel.discovery.application.schemas.endpoints.binding_envelope import BindingEnvelope
 from tests.support.discovery.make_request import make_request
+from tests.support.inference import CAPTURE_RESPONSES, fixture_gateway
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -198,14 +199,18 @@ def _recruitment() -> dict[str, object]:
 
 async def test_relationship_reopens_with_the_intended_homonym(tmp_path: Path) -> None:
     gateway = LangGraphDiscoveryGateway(
-        gateway=_RecordedGateway(extraction=_recruitment()),
+        retain_responses=True,
+        gateway=fixture_gateway(_RecordedGateway(extraction=_recruitment())),
         directory=tmp_path / "audit",
         profile="test",
         evidence_bound=True,
         binding_version="v1",
     )
     client = Client(
-        actor="reviewer", config=ClientConfiguration(base_dir=tmp_path, model_gateway=gateway)
+        actor="reviewer",
+        config=ClientConfiguration(
+            retention=CAPTURE_RESPONSES, base_dir=tmp_path, model_gateway=fixture_gateway(gateway)
+        ),
     )
     project = await client.create_project(name="test")
     source = await project.ingest_source(
@@ -283,13 +288,17 @@ async def test_stable_binding_reopens_directed_roles_and_holds_stale_verdicts(
     tmp_path: Path, *, stale: bool
 ) -> None:
     gateway = LangGraphDiscoveryGateway(
-        gateway=_BindingGateway(stale=stale),
+        retain_responses=True,
+        gateway=fixture_gateway(_BindingGateway(stale=stale)),
         directory=tmp_path / "audit",
         profile="test/stable",
         binding_version="v2",
     )
     client = Client(
-        actor="reader", config=ClientConfiguration(base_dir=tmp_path, model_gateway=gateway)
+        actor="reader",
+        config=ClientConfiguration(
+            retention=CAPTURE_RESPONSES, base_dir=tmp_path, model_gateway=fixture_gateway(gateway)
+        ),
     )
     project = await client.create_project(name="test")
     source = await project.ingest_source(
@@ -343,7 +352,8 @@ async def test_bound_checkpoint_reopens_without_a_provider(
 ) -> None:
     request = make_request(name="act", text=_TEXT, scope="Recruitment and selection", arm="test")
     live = LangGraphDiscoveryGateway(
-        gateway=_BindingGateway(),
+        retain_responses=True,
+        gateway=fixture_gateway(_BindingGateway()),
         directory=tmp_path,
         profile="fixture",
         evidence_bound=True,
@@ -351,6 +361,7 @@ async def test_bound_checkpoint_reopens_without_a_provider(
     )
     original = await live.generate(request=request)
     replay = LangGraphDiscoveryGateway(
+        retain_responses=True,
         gateway=None,
         directory=tmp_path,
         profile="fixture",
@@ -359,7 +370,11 @@ async def test_bound_checkpoint_reopens_without_a_provider(
     )
     assert await replay.generate(request=request) == original
     wrong_contract = LangGraphDiscoveryGateway(
-        gateway=None, directory=tmp_path, profile="fixture", evidence_bound=False
+        retain_responses=True,
+        gateway=None,
+        directory=tmp_path,
+        profile="fixture",
+        evidence_bound=False,
     )
     with pytest.raises(InferenceError, match="No exact response"):
         _ = await wrong_contract.generate(request=request)
@@ -473,7 +488,8 @@ async def test_same_system_requires_an_explicit_source_witness(
         name="manual", text=f"{_SCREENING} {_SCHEDULING} {witness}", scope="Hiring", arm="test"
     )
     graph = LangGraphDiscoveryGateway(
-        gateway=_AliasBindingGateway(witness=witness),
+        retain_responses=True,
+        gateway=fixture_gateway(_AliasBindingGateway(witness=witness)),
         directory=tmp_path,
         profile="test/alias",
         binding_version="v2",
@@ -496,7 +512,8 @@ async def test_reused_label_must_be_the_mention_that_supports_the_edge(tmp_path:
         name="manual", text=f"{_SCREENING} {_SCHEDULING} {witness}", scope="Hiring", arm="test"
     )
     graph = LangGraphDiscoveryGateway(
-        gateway=_AliasBindingGateway(witness=witness, reuse=True),
+        retain_responses=True,
+        gateway=fixture_gateway(_AliasBindingGateway(witness=witness, reuse=True)),
         directory=tmp_path,
         profile="test/reused-mention",
         binding_version="v2",
@@ -513,36 +530,45 @@ async def _discover_applicant(
     action = "The applicant submits a form."
     identity = "The applicant is also known as Candidate." if explicit else "Candidates apply."
     gateway = LangGraphDiscoveryGateway(
-        gateway=_BindingGateway(
-            extraction={
-                "mentions": [
-                    {**_mention("applicant", "applicant", action), "approved_name": "candidate"},
-                    _mention("form", "form"),
-                ],
-                "claims": [
-                    _claim(
-                        name="form",
-                        title="Form",
-                        meaning="An application form.",
-                        quote=action,
-                        binding="form",
-                    ),
-                    _claim(
-                        name="submits",
-                        title="Submits",
-                        meaning=action,
-                        quote=action,
-                        binding=("applicant", "form"),
-                    ),
-                ],
-            }
+        retain_responses=True,
+        gateway=fixture_gateway(
+            _BindingGateway(
+                extraction={
+                    "mentions": [
+                        {
+                            **_mention("applicant", "applicant", action),
+                            "approved_name": "candidate",
+                        },
+                        _mention("form", "form"),
+                    ],
+                    "claims": [
+                        _claim(
+                            name="form",
+                            title="Form",
+                            meaning="An application form.",
+                            quote=action,
+                            binding="form",
+                        ),
+                        _claim(
+                            name="submits",
+                            title="Submits",
+                            meaning=action,
+                            quote=action,
+                            binding=("applicant", "form"),
+                        ),
+                    ],
+                }
+            )
         ),
         directory=tmp_path / "audit",
         profile="test/approved",
         binding_version="v2",
     )
     client = Client(
-        actor="reader", config=ClientConfiguration(base_dir=tmp_path, model_gateway=gateway)
+        actor="reader",
+        config=ClientConfiguration(
+            retention=CAPTURE_RESPONSES, base_dir=tmp_path, model_gateway=fixture_gateway(gateway)
+        ),
     )
     project = await client.create_project(name="test")
     model = await project.create_model(
@@ -759,7 +785,8 @@ async def test_both_recipients_and_nested_exception_reopen(tmp_path: Path) -> No
             yield ParsedPayload(origin=origin, parts=parts)
 
     gateway = LangGraphDiscoveryGateway(
-        gateway=_RecordedGateway(extraction=_legislation()),
+        retain_responses=True,
+        gateway=fixture_gateway(_RecordedGateway(extraction=_legislation())),
         directory=tmp_path / "audit",
         profile="fixture",
         evidence_bound=True,
@@ -767,7 +794,9 @@ async def test_both_recipients_and_nested_exception_reopen(tmp_path: Path) -> No
     )
     client = Client(
         actor="reviewer",
-        config=ClientConfiguration(base_dir=tmp_path, model_gateway=gateway),
+        config=ClientConfiguration(
+            retention=CAPTURE_RESPONSES, base_dir=tmp_path, model_gateway=fixture_gateway(gateway)
+        ),
         integrations=ClientIntegrations(
             parsed_source_providers=[ParsedSourceProvider(name="fixture", resolver=Resolver())]
         ),
@@ -865,7 +894,8 @@ async def test_repair_rebinds_the_endpoint_on_the_same_claim(
 
     request = make_request(name="act", text=_TEXT, scope="Recruitment and selection", arm="repair")
     gateway = LangGraphDiscoveryGateway(
-        gateway=RepairGateway(extraction=fixture),
+        retain_responses=True,
+        gateway=fixture_gateway(RepairGateway(extraction=fixture)),
         directory=tmp_path,
         profile="fixture",
         evidence_bound=True,

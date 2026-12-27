@@ -13,11 +13,12 @@ class InferenceTimeoutError(InferenceError):
         """Retain the configured deadline for replay and diagnostics."""
         message = (
             "The inference request timed out. "
-            f"The configured request limit is {timeout_seconds:g} seconds."
+            f"The configured request limit is {timeout_seconds:g} seconds. "
+            "Delivery may be unresolved. Check before repeating."
         )
         super().__init__(
             message=message,
-            retryable=True,
+            retryable=False,
             issue=Issue(code="provider_timeout", path=("response",), message=message),
         )
         self.timeout_seconds: float = timeout_seconds

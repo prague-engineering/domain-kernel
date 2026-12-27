@@ -3,24 +3,24 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from importlib import import_module
 from itertools import batched
 from typing import TYPE_CHECKING
 
 from pydantic import ValidationError
 
-from domain_kernel.discovery.application.errors.inference_error import InferenceError
+from domain_kernel.configuration import InferenceDestination
+from domain_kernel.discovery.application.errors.dispatch_denied_error import DispatchDeniedError
 from domain_kernel.discovery.application.policies.claims import scope_shadow_policy as scope_shadow
 from domain_kernel.discovery.application.settings import endpoint_decision_settings
-from domain_kernel.discovery.infrastructure.decisions.http import _HTTP
 from domain_kernel.discovery.infrastructure.decisions.usage import _Usage
+from domain_kernel.discovery.infrastructure.inference_access import InferenceAccess
 from domain_kernel.discovery.infrastructure.litellm_gateway import (
-    CLIENT_REQUEST_ID_HEADER,
     OPENAI_API_BASE,
     LiteLLMGateway,
 )
+from domain_kernel.discovery.infrastructure.managed_transport import Release
+from domain_kernel.discovery.infrastructure.prepared_handoff import PreparedHandoff
 from domain_kernel.shared.canonical_json import CanonicalJson
-from domain_kernel.shared.errors.missing_capability_error import MissingCapabilityError
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
@@ -74,40 +74,24 @@ class OpenAIDecisions:
 
     @staticmethod
     async def post(
-        *, body: JsonValue, api_key: str, timeout_seconds: float, client_request_id: str
+        *,
+        body: JsonValue,
+        api_key: str,
+        timeout_seconds: float,
+        client_request_id: str,
+        access: InferenceAccess | None = None,
     ) -> tuple[object, str | None]:
         """Send exactly the tested request to the official API, without retries or redirects."""
-        try:
-            api = import_module("httpx")
-        except ImportError:
-            raise MissingCapabilityError(
-                message="Install the Domain Kernel inference extra."
-            ) from None
-
-        if not isinstance(api, _HTTP):
-            raise MissingCapabilityError(message="Use an asynchronous HTTP transport.")
-
-        try:
-            async with api.AsyncClient(
-                timeout=timeout_seconds, follow_redirects=False, trust_env=False
-            ) as client:
-                response = await client.post(
-                    URL,
-                    content=CanonicalJson.encode(value=body),
-                    headers={
-                        "Authorization": f"Bearer {api_key}",
-                        "Content-Type": "application/json",
-                        CLIENT_REQUEST_ID_HEADER: client_request_id,
-                    },
-                )
-                if response.status_code != _SUCCESS:
-                    raise InferenceError(
-                        message="The OpenAI Decisions service did not return a success."
-                    )
-
-                return response.json(), response.headers.get("x-request-id")
-        except api.TimeoutException:
-            raise TimeoutError from None
+        target = InferenceDestination(url=URL, deployment=endpoint_decision_settings.MODEL)
+        if not isinstance(body, dict) or body.get("model") != target.deployment:
+            raise DispatchDeniedError(message="Restore the configured classifier deployment.")
+        handoff = PreparedHandoff(
+            destination=target,
+            content=PreparedHandoff.canonical_body(content=CanonicalJson.encode(value=body)),
+        )
+        return await Release(handoff=handoff, access=access or InferenceAccess()).post(
+            api_key=api_key, timeout_seconds=timeout_seconds, request_id=client_request_id
+        )
 
     @staticmethod
     def usage(raw: object, /) -> _Usage:

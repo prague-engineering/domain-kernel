@@ -17,6 +17,7 @@ from tests.support.discovery.delivery import POLICY, Script
 from tests.support.discovery.handlers import traced_handlers
 from tests.support.discovery.make_request import make_request
 from tests.support.discovery.offline import copy_checkpoints, observe
+from tests.support.inference import fixture_gateway
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -73,9 +74,10 @@ async def test_handlers(
     if mode == "continuation":
         request = replace(request, discovery_continuation=((1, 0, len(POLICY)),))
     config = dk.LangGraphDiscoveryGateway(
+        retain_responses=True,
         directory=tmp_path,
         profile=mode,
-        gateway=ordinary,
+        gateway=fixture_gateway(ordinary),
         evidence_bound=False if mode == "ordinary" else None,
         targeted_recovery=mode == "targeted",
         proposal_batching=mode in {"both", "held", "focused", "continuation"},
@@ -103,7 +105,11 @@ async def test_coverage_resume(
     request = make_request(name="delivery", text=POLICY, scope="Delivery operations", arm="resume")
     provider = Script()
     gateway = dk.LangGraphDiscoveryGateway(
-        directory=tmp_path / "active", profile="policy", gateway=provider, evidence_bound=False
+        retain_responses=True,
+        directory=tmp_path / "active",
+        profile="policy",
+        gateway=fixture_gateway(provider),
+        evidence_bound=False,
     )
     save = StageCheckpoints.save
 
@@ -154,9 +160,10 @@ async def test_late_offline_miss_cannot_publish_partial_work(
 ) -> None:
     request = make_request(name="delivery", text=POLICY, scope="Delivery operations", arm="late")
     gateway = dk.LangGraphDiscoveryGateway(
+        retain_responses=True,
         directory=tmp_path / "active",
         profile="policy",
-        gateway=_Empty(),
+        gateway=fixture_gateway(_Empty()),
         proposal_batching=True,
         focused_omission_recovery=True,
     )

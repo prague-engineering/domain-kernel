@@ -29,12 +29,13 @@ def test_recovery_copy_preserves_profiles_and_label_order(
     primary: bool,
 ) -> None:
     provider = dk.LangGraphDiscoveryGateway(
-        gateway=None, profile="provider", directory=Path("provider")
+        retain_responses=True, gateway=None, profile="provider", directory=Path("provider")
     )
     detector = dk.NamedEntityHints(
         predict=lambda _text, _labels: [], labels=labels, profile="hints"
     )
     source = dk.LangGraphDiscoveryGateway(
+        retain_responses=True,
         gateway=provider if primary else None,
         profile="model",
         directory=Path("original"),
@@ -74,7 +75,9 @@ def test_recovery_copy_preserves_profiles_and_label_order(
 async def test_refuse_unsafe_recovery_directory(tmp_path: Path, hazard: str) -> None:
     original = tmp_path / "source"
     original.mkdir()
-    client = dk.LangGraphDiscoveryGateway(directory=original, profile="primary", gateway=None)
+    client = dk.LangGraphDiscoveryGateway(
+        retain_responses=True, directory=original, profile="primary", gateway=None
+    )
     copy = original if hazard == "original" else tmp_path / "copy"
     if hazard == "link":
         copy.symlink_to(original, target_is_directory=True)
@@ -90,7 +93,9 @@ async def test_refuse_unsafe_recovery_directory(tmp_path: Path, hazard: str) -> 
 
 def test_checkpoint_binds_effective_execution_settings() -> None:
     request = make_request(name="delivery", text="A delivery", scope="delivery", arm="copy")
-    source = dk.LangGraphDiscoveryGateway(profile="source", gateway=None, directory=Path("data"))
+    source = dk.LangGraphDiscoveryGateway(
+        retain_responses=True, profile="source", gateway=None, directory=Path("data")
+    )
     expected = ExecutionState(config=source, request=request).checkpoint_key
     for changed in (
         replace(source, stage_timeout_seconds=10.0),
@@ -123,6 +128,7 @@ def test_generated_semantic_changes_separate_checkpoint_keys(
         inputs=(replace(base.inputs[0], is_table=table),),
     )
     original = dk.LangGraphDiscoveryGateway(
+        retain_responses=True,
         profile="source",
         gateway=None,
         directory=Path("original"),

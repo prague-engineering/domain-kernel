@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
+from enum import StrEnum
+from ipaddress import ip_address
 from pathlib import Path
 from typing import Annotated, ClassVar, Literal, Self
+from urllib.parse import urlsplit
 
 from pydantic import (
     BaseModel,
@@ -23,6 +27,7 @@ from pydantic import (
 from pydantic.json_schema import SkipJsonSchema
 
 from domain_kernel._configuration_file import configuration_failure, distinct_names, load_toml
+from domain_kernel.authoring import UNSET, Unset
 from domain_kernel.discovery.application.protocols.model_gateway import ModelGateway
 
 type PositiveInt = Annotated[int, Field(strict=True, gt=0)]
@@ -196,6 +201,14 @@ class RdfLibParser(ConfigurationModel):
     type: Literal["rdflib"] = Field(default="rdflib", init=False)
 
 
+class LocalProcessing(ConfigurationModel):
+    """Approved local asset root and exact Docling parser and model fingerprint."""
+
+    asset_root: str | Path | None = None
+    document_parser_version: NonEmpty | None = None
+    tokenizer_path: str | Path | None = None
+
+
 class Parsers(ConfigurationModel):
     """Configure parsers."""
 
@@ -235,12 +248,115 @@ class InMemoryProcessing(ConfigurationModel):
     max_tables: PositiveInt = 128
 
 
-class Retention(ConfigurationModel):
-    """Configure retention."""
+class DocumentCopyPolicy(StrEnum):
+    """When Domain Kernel may copy an original into a managed store."""
 
-    originals: StrictBool = False
+    ON_REQUEST = "on_request"
+    AUTOMATIC = "automatic"
+    PROHIBITED = "prohibited"
+
+
+class DataRetentionPolicy(ConfigurationModel):
+    """Independent permissions for new managed copies and workflow inputs."""
+
+    document_copies: DocumentCopyPolicy = DocumentCopyPolicy.ON_REQUEST
     extracted_text: StrictBool = False
     evidence_excerpts: StrictBool = False
+    discovery_guidance: StrictBool = True
+    model_requests: StrictBool = False
+    model_responses: StrictBool = False
+
+    @model_validator(mode="before")
+    @classmethod
+    def _legacy_copies(cls, data: object) -> object:
+        supplied: object = data
+        if not isinstance(data, dict) or "originals" not in data:
+            return supplied
+        values = TypeAdapter(dict[str, object]).validate_python(supplied)
+        legacy = values.pop("originals")
+        if type(legacy) is not bool or "document_copies" in values:
+            raise ValueError("Choose document_copies or the legacy originals boolean once")
+        values["document_copies"] = (
+            DocumentCopyPolicy.AUTOMATIC if legacy else DocumentCopyPolicy.ON_REQUEST
+        )
+        return values
+
+    @field_validator("document_copies", mode="before")
+    @classmethod
+    def _copy_policy(cls, value: object) -> object:
+        return DocumentCopyPolicy(value) if type(value) is str else value
+
+    @classmethod
+    def confidential(cls) -> Self:
+        """Forbid managed originals and custom discovery guidance."""
+        return cls(document_copies=DocumentCopyPolicy.PROHIBITED, discovery_guidance=False)
+
+    @classmethod
+    def archive(cls) -> Self:
+        """Keep originals, parsed content and evidence excerpts independently of model traffic."""
+        return cls(
+            document_copies=DocumentCopyPolicy.AUTOMATIC,
+            extracted_text=True,
+            evidence_excerpts=True,
+        )
+
+    def with_changes(  # noqa: PLR0913 - Each category has independent permission.
+        self,
+        *,
+        document_copies: DocumentCopyPolicy | Unset = UNSET,
+        extracted_text: bool | Unset = UNSET,
+        evidence_excerpts: bool | Unset = UNSET,
+        discovery_guidance: bool | Unset = UNSET,
+        model_requests: bool | Unset = UNSET,
+        model_responses: bool | Unset = UNSET,
+    ) -> DataRetentionPolicy:
+        """Build a validated policy without modifying this one."""
+        return DataRetentionPolicy(
+            document_copies=self.document_copies
+            if isinstance(document_copies, Unset)
+            else document_copies,
+            extracted_text=self.extracted_text
+            if isinstance(extracted_text, Unset)
+            else extracted_text,
+            evidence_excerpts=self.evidence_excerpts
+            if isinstance(evidence_excerpts, Unset)
+            else evidence_excerpts,
+            discovery_guidance=self.discovery_guidance
+            if isinstance(discovery_guidance, Unset)
+            else discovery_guidance,
+            model_requests=self.model_requests
+            if isinstance(model_requests, Unset)
+            else model_requests,
+            model_responses=self.model_responses
+            if isinstance(model_responses, Unset)
+            else model_responses,
+        )
+
+
+class Retention(DataRetentionPolicy):
+    """Compatibility constructor for configuration schema 1."""
+
+    def __init__(
+        self,
+        *,
+        originals: bool = False,
+        extracted_text: bool = False,
+        evidence_excerpts: bool = False,
+    ) -> None:
+        """Translate a legacy copy preference without enabling raw model storage."""
+        originals = TypeAdapter(StrictBool).validate_python(originals)
+        super().__init__(
+            document_copies=DocumentCopyPolicy.AUTOMATIC
+            if originals
+            else DocumentCopyPolicy.ON_REQUEST,
+            extracted_text=extracted_text,
+            evidence_excerpts=evidence_excerpts,
+        )
+
+    @property
+    def originals(self) -> bool:
+        """Whether to request an automatic copy."""
+        return self.document_copies is DocumentCopyPolicy.AUTOMATIC
 
 
 class SourceSelectionLimits(ConfigurationModel):
@@ -252,10 +368,103 @@ class SourceSelectionLimits(ConfigurationModel):
     listing_timeout_seconds: PositiveInt = 60
 
 
+class InferenceDestination(ConfigurationModel):
+    """One exact HTTP endpoint including its deployment and non-secret routing query."""
+
+    url: NonEmpty
+    deployment: NonEmpty
+
+    @field_validator("deployment")
+    @classmethod
+    def _deployment(cls, value: str) -> str:
+        if not re.fullmatch(r"[a-zA-Z0-9._:/-]+", value):
+            raise ValueError("Select exactly one provider deployment")
+        return value
+
+    @field_validator("url")
+    @classmethod
+    def _url(cls, value: str) -> str:
+        if not re.fullmatch(r"[!-~]+", value) or any(c in value for c in "@*#%\\"):
+            raise ValueError("Use a complete, unambiguous endpoint without credentials")
+        parsed = urlsplit(value)
+        host = parsed.hostname
+        if (
+            not host
+            or parsed.scheme not in {"https", "http"}
+            or parsed.netloc.endswith(":")
+            or parsed.port == 0
+        ):
+            raise ValueError("Supply the endpoint scheme, host and effective port")
+        if not re.fullmatch(r"/[A-Za-z0-9_./~-]+", parsed.path) or any(
+            s in {"", ".", ".."} for s in parsed.path[1:].split("/")
+        ):
+            raise ValueError("Supply the exact endpoint path")
+        if "?" in value and not re.fullmatch(
+            r"(?:api-version|deployment|model|version|region)=[A-Za-z0-9._-]+(?:&(?:api-version|deployment|model|version|region)=[A-Za-z0-9._-]+)*",
+            parsed.query,
+        ):
+            raise ValueError("Use only explicit non-secret routing parameters")
+        keys = [part.partition("=")[0] for part in parsed.query.split("&")]
+        if len(set(keys)) != len(keys):
+            raise ValueError("Do not duplicate routing parameters")
+        cls._require_secure_host(scheme=parsed.scheme, host=host)
+        authority = f"[{host}]" if ":" in host else host
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        suffix = f"?{parsed.query}" if parsed.query else ""
+        return f"{parsed.scheme}://{authority}:{port}{parsed.path}{suffix}"
+
+    @staticmethod
+    def _require_secure_host(*, scheme: str, host: str) -> None:
+        try:
+            address = ip_address(host)
+        except ValueError:
+            if (
+                not all(
+                    re.fullmatch(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?", part)
+                    for part in host.split(".")
+                )
+                or host.rsplit(".", 1)[-1].isdigit()
+            ):
+                raise ValueError("Select an exact DNS name or numeric address") from None
+            if scheme != "https":
+                raise ValueError("Use HTTPS or a numeric loopback address") from None
+        else:
+            if not address.is_loopback and scheme != "https":
+                raise ValueError("Remote inference requires HTTPS")
+
+    @property
+    def loopback(self) -> bool:
+        """Whether the configured address is a literal loopback IP."""
+        try:
+            return ip_address(urlsplit(self.url).hostname or "").is_loopback
+        except ValueError:
+            return False
+
+
 class InferencePolicy(ConfigurationModel):
     """Configure inference policy."""
 
-    timeout_seconds: Annotated[float, Field(gt=0)] = 60.0
+    authorized_remote_destinations: Sequence[InferenceDestination] = ()
+    authorized_local_destinations: Sequence[InferenceDestination] = ()
+    allow_loopback_http: StrictBool = False
+    offline: StrictBool = False
+
+    @field_validator("authorized_remote_destinations", "authorized_local_destinations")
+    @classmethod
+    def _freeze(cls, value: Sequence[InferenceDestination]) -> tuple[InferenceDestination, ...]:
+        return tuple(value)
+
+    @model_validator(mode="after")
+    def _routes(self) -> Self:
+        if any(route.loopback for route in self.authorized_remote_destinations):
+            raise ValueError("Select a loopback address as a local destination")
+        if any(not route.loopback for route in self.authorized_local_destinations):
+            raise ValueError("Use a numeric loopback IP for local inference")
+        if self.offline and self.authorized_remote_destinations:
+            raise ValueError("Remove remote destinations for offline processing")
+        return self
+
+    timeout_seconds: Annotated[float, Field(gt=0, allow_inf_nan=False)] = 60.0
     max_attempts: PositiveInt = 3
     max_input_bytes: PositiveInt = 2 * 1024 * 1024
     max_output_bytes: PositiveInt = 128 * 1024
@@ -305,9 +514,10 @@ class ClientConfiguration(ConfigurationModel):
     reference_packs: ReferencePackCatalog | None = None
     parsers: Parsers = Field(default_factory=Parsers)
     storage: Storage = Field(default_factory=Storage)
+    local_processing: LocalProcessing = Field(default_factory=LocalProcessing)
     processing: InMemoryProcessing = Field(default_factory=InMemoryProcessing)
     source_selection: SourceSelectionLimits = Field(default_factory=SourceSelectionLimits)
-    retention: Retention = Field(default_factory=Retention)
+    retention: DataRetentionPolicy = Field(default_factory=DataRetentionPolicy)
     inference: InferencePolicy = Field(default_factory=InferencePolicy)
     model_gateway: SkipJsonSchema[InstanceOf[ModelGateway] | None] = Field(
         default=None,
@@ -356,6 +566,8 @@ class ClientConfiguration(ConfigurationModel):
 
     @model_validator(mode="after")
     def _check_bindings(self) -> Self:
+        if self.local_processing != LocalProcessing() and self.parsers.documents is None:
+            raise ValueError("Select the document parser to enforce its local asset settings")
         self._database_explicit = "database" in self.model_fields_set
         distinct_names(names=(reader.name for reader in self.readers), category="reader")
         if self.reference_packs is not None and self.reference_packs.reader not in self.readers:

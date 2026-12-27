@@ -16,6 +16,7 @@ from zipfile import BadZipFile, ZipFile
 
 from pydantic import TypeAdapter
 
+from domain_kernel.data_handling import DataAccess, DataAction, DataCategory, granted
 from domain_kernel.shared.application.commands.deliver_artifact_command import (
     DeliverArtifactCommand,
 )
@@ -38,6 +39,7 @@ from domain_kernel.shared.domain.policies.lookup_naming_policy import LookupNami
 from domain_kernel.shared.domain.value_objects.audit_resource import AuditResource
 from domain_kernel.shared.errors.missing_capability_error import MissingCapabilityError
 from domain_kernel.shared.errors.resource_limit_error import ResourceLimitError
+from domain_kernel.shared.errors.retention_denied_error import RetentionDeniedError
 from domain_kernel.shared.errors.scope_mismatch_error import ScopeMismatchError
 from domain_kernel.shared.errors.source_read_error import SourceReadError
 from domain_kernel.shared.errors.stale_state_error import StaleStateError
@@ -141,6 +143,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Mapping, Sequence
 
     from domain_kernel.configuration import SourceSelectionLimits
+    from domain_kernel.data_handling import DataAuthority
     from domain_kernel.projects.domain.identifiers.project_id import ProjectId
     from domain_kernel.shared.application.idempotency.lease import Lease
     from domain_kernel.shared.application.protocols.deliver_artifact import DeliverArtifact
@@ -208,6 +211,9 @@ class SourceRuntime:
         parsed_providers: Mapping[str, ParsedSourceResolver],
         retain_parsed: bool,
         retain_excerpts: bool = False,
+        allow_original_copies: bool = True,
+        data_authority: DataAuthority | None = None,
+        actor: str = "local",
     ) -> None:
         """Capture named capabilities for this client's project handles."""
         self.readers = MappingProxyType(dict(readers))
@@ -215,11 +221,69 @@ class SourceRuntime:
         self.stores = MappingProxyType(dict(stores))
         self.limits = limits
         self.selection = selection
+        self.actor = actor
+        self.data_authority = data_authority
+        self.allow_original_copies = allow_original_copies
         self.default_original_store = default_original_store
         self.parsed_providers = MappingProxyType(dict(parsed_providers))
         self.retain_parsed = retain_parsed
         self.retain_excerpts = retain_excerpts
         self.gate = asyncio.Semaphore(value=limits.max_concurrent_sources)
+
+    def require(
+        self, *, action: DataAction, category: DataCategory, reference: str | None = None
+    ) -> None:
+        """A grant to store a payload never grants access to a historical copy."""
+        if not granted(
+            authority=self.data_authority,
+            access=DataAccess(
+                actor=self.actor, action=action, category=category, reference=reference
+            ),
+        ):
+            raise RetentionDeniedError(
+                message="Obtain current permission for the selected source data and operation."
+            )
+
+    def require_capture(
+        self, *, request: CaptureRequest, aliases: Sequence[CaptureRequest]
+    ) -> None:
+        """Decide the requested copy classes before any reader or parser is called."""
+        if isinstance(request.source, Statement):
+            self.require(action=DataAction.PROCESS, category=DataCategory.STATEMENT)
+            self.require(action=DataAction.RETAIN, category=DataCategory.STATEMENT)
+            return
+        self.require(action=DataAction.PROCESS, category=DataCategory.ORIGINAL)
+        if self.default_original_store is not None or any(
+            item.retain_original is not None for item in (request, *aliases)
+        ):
+            self.require_copy()
+        if self.retain_parsed:
+            self.require(action=DataAction.RETAIN, category=DataCategory.EXTRACTED_TEXT)
+        if self.retain_excerpts:
+            self.require(action=DataAction.RETAIN, category=DataCategory.EVIDENCE_EXCERPT)
+
+    def require_read(self, *, cached: object, revision: SourceRevision) -> None:
+        """Check the selected representation before releasing content from storage."""
+        if isinstance(cached, (RetainedExcerpt, tuple)):
+            category = DataCategory.EVIDENCE_EXCERPT
+        elif isinstance(cached, StatementPayload):
+            category = DataCategory.STATEMENT
+        else:
+            category = DataCategory.EXTRACTED_TEXT
+        self.require(
+            action=DataAction.READ, category=category, reference=revision.revision_id.value
+        )
+
+    def require_copy(self) -> None:
+        """Guard automatic copies, explicit destinations and interrupted work alike."""
+        if not self.allow_original_copies:
+            raise RetentionDeniedError(
+                message=(
+                    "Remove the copy request or choose a policy permitting managed document copies."
+                )
+            )
+
+        self.require(action=DataAction.RETAIN, category=DataCategory.ORIGINAL)
 
     def parsed_resolver(self, *, provider: str) -> ParsedSourceResolver:
         """Locate the original caller-owned binding without opening the payload."""
@@ -268,7 +332,8 @@ def _source_intent(*, request: CaptureRequest) -> tuple[str | None, str | None]:
     return LookupNamingPolicy.resolve_names(name=request.name, display_name=request.display_name)
 
 
-def _original_key(*, project_id: ProjectId, digest: ContentHash) -> str:
+def original_key(*, project_id: ProjectId, digest: ContentHash) -> str:
+    """Derive the shared immutable key for a project's original."""
     return f"sources/{project_id.value}/{digest.value.removeprefix('sha256:')}"
 
 
@@ -590,6 +655,15 @@ class Sources:
             return replace(request, expected_entry=item.file)
         raise StaleStateError(message="Reload the frozen selection containing this file key.")
 
+    def _require_recovery(self, *, intent: OriginalWriteIntent) -> None:
+        self._runtime.require_copy()
+        if (intent.document and not self._runtime.retain_parsed) or (
+            intent.excerpts and not self._runtime.retain_excerpts
+        ):
+            raise RetentionDeniedError(
+                message="Restore the authorized capture policy to recover this write."
+            )
+
     async def ingest(
         self,
         *,
@@ -598,6 +672,7 @@ class Sources:
         aliases: Sequence[CaptureRequest] = (),
     ) -> IngestedSource:
         """Replay before opening a file and commit the outcome under every equivalent key."""
+        self._runtime.require_capture(request=request, aliases=aliases)
         if isinstance(request.source, (ParsedSource, Statement)):
             return await self._ingest_payload(actor=actor, request=request, aliases=aliases)
         reader = self._runtime.reader(name=request.file().resolved_location().reader)
@@ -646,6 +721,7 @@ class Sources:
                     return result
                 intent = await self._copy_intent(claims=claims, transaction=transaction)
                 if intent is not None:
+                    self._require_recovery(intent=intent)
                     self._check_copy_request(
                         request=request, intent=intent, store_name=store_name, reader=reader
                     )
@@ -890,6 +966,7 @@ class Sources:
         if not records.result.evidence:
             return ()
         if records.cached is not None:
+            self._runtime.require_read(cached=records.cached, revision=pin.revision)
             return await run_parser(parse=lambda: retained_excerpts(records=records, limits=limits))
         origin = pin.revision.origin
         if isinstance(origin, FileOrigin):
@@ -1012,6 +1089,16 @@ class Sources:
             yield await self.get_evidence(evidence=citation)
 
     async def _read_citation(
+        self, *, evidence: Evidence
+    ) -> tuple[
+        Evidence, ParsedPayload | StatementPayload | RetainedDocument | RetainedExcerpt | None
+    ]:
+        recorded, cached = await self._lookup_citation(evidence=evidence)
+        if cached is not None:
+            self._runtime.require_read(cached=cached, revision=recorded.source)
+        return recorded, cached
+
+    async def _lookup_citation(
         self,
         *,
         evidence: Evidence,
@@ -1054,6 +1141,11 @@ class Sources:
             raise EvidenceUnavailableError from None
 
     async def _read_file_capture(self, *, evidence: Evidence) -> FileParsing:
+        self._runtime.require(
+            action=DataAction.PROCESS,
+            category=DataCategory.ORIGINAL,
+            reference=evidence.source.revision_id.value,
+        )
         processing = evidence.processing
         origin = evidence.source.origin
         if processing.parser_options is None or not isinstance(origin, FileOrigin):
@@ -1112,7 +1204,12 @@ class Sources:
         origin: FileOrigin,
         digest: ContentHash,
     ) -> AsyncGenerator[AcquiredSource | None]:
-        key = _original_key(project_id=revision.project_id, digest=digest)
+        self._runtime.require(
+            action=DataAction.READ,
+            category=DataCategory.ORIGINAL,
+            reference=revision.revision_id.value,
+        )
+        key = original_key(project_id=revision.project_id, digest=digest)
         async with self._runtime.gate:
             for store in self._runtime.stores.values():
                 if not isinstance(store, ReadableOriginalStore):
@@ -1190,7 +1287,7 @@ class Sources:
         )
         source = intent.source
         artifact = intent.artifact
-        if artifact.store != store_name or artifact.key != _original_key(
+        if artifact.store != store_name or artifact.key != original_key(
             project_id=source.project_id, digest=artifact.content_hash
         ):
             raise IdempotencyConflictError
@@ -1209,7 +1306,7 @@ class Sources:
         claims: Sequence[tuple[Invocation, Lease]],
     ) -> OriginalWriteIntent:
         digest = ContentHash(value=acquired.ingestion.revision_id.value)
-        key = _original_key(project_id=source.project_id, digest=digest)
+        key = original_key(project_id=source.project_id, digest=digest)
         artifact = Artifact(
             project_id=source.project_id, store=store_name, key=key, content_hash=digest
         )
@@ -1681,6 +1778,7 @@ class Sources:
         idempotency_key: str | None,
     ) -> OriginalCopy:
         """Verify the registered original and journal a separate immutable copy."""
+        self._runtime.require_copy()
         RuntimeTypeValidation.require_exact(
             value=revision, expected=SourceRevision, field="Source revision"
         )
@@ -1726,7 +1824,7 @@ class Sources:
         if store is None:
             raise MissingCapabilityError(message="Configure the selected original store")
         digest = ContentHash(value=revision.revision_id.value)
-        key = _original_key(project_id=self._project_id, digest=digest)
+        key = original_key(project_id=self._project_id, digest=digest)
         expected = Artifact(
             project_id=self._project_id, store=destination.store, key=key, content_hash=digest
         )

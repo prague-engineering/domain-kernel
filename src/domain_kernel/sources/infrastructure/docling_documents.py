@@ -34,6 +34,7 @@ from domain_kernel.sources.infrastructure.docling_tables import (
     empty_table_unit,
     excel_options,
 )
+from domain_kernel.sources.infrastructure.local_tokenizer import local_encoding, vocabulary
 from domain_kernel.sources.infrastructure.mappers.docling_document_mapper import (
     DoclingDocumentMapper,
 )
@@ -354,6 +355,9 @@ class DoclingParser(FormatParser):
         self._chunking: Literal["hybrid", "hierarchical"] | BaseChunker | None = None
         self._chunker_fingerprint: str | None = None
         self._chunk_tokens = 2048
+        self._tokenizer_path: Path | None = None
+        self._approved_version: str | None = None
+        self._asset_root: Path | None = None
 
     @classmethod
     def for_discovery(  # noqa: PLR0913 - Exposes the explicit chunker and local model settings.
@@ -362,6 +366,9 @@ class DoclingParser(FormatParser):
         chunking: Literal["hybrid", "hierarchical"] | BaseChunker = "hybrid",
         chunker_fingerprint: str | None = None,
         chunk_tokens: int = 2048,
+        tokenizer_path: Path | None = None,
+        approved_version: str | None = None,
+        asset_root: Path | None = None,
         artifacts_path: Path | None = None,
         ocr: bool = False,
         asr_model_path: Path | None = None,
@@ -381,6 +388,9 @@ class DoclingParser(FormatParser):
             asr_model_path=asr_model_path,
             xbrl_taxonomy_path=xbrl_taxonomy_path,
         )
+        parser._tokenizer_path = tokenizer_path
+        parser._approved_version = approved_version
+        parser._asset_root = asset_root
         parser._chunking = chunking
         parser._chunker_fingerprint = chunker_fingerprint
         parser._chunk_tokens = chunk_tokens
@@ -399,9 +409,52 @@ class DoclingParser(FormatParser):
         )
 
     @property
+    def required_assets(self) -> tuple[str, ...]:
+        """Describe provisioning requirements without opening a local file or parser."""
+        names = ["Docling"]
+        if self._chunking == "hybrid":
+            names.append("o200k_base tokenizer")
+        if self._artifacts_path is not None:
+            names.append("document model artifacts")
+        if self._asr_model_path is not None:
+            names.append("speech model")
+        if self._xbrl_taxonomy_path is not None:
+            names.append("XBRL taxonomy")
+        return tuple(names)
+
+    def _check_locations(self) -> None:
+        """Refuse substituted paths or files outside the selected asset root."""
+        if self._asset_root is not None:
+            if self._asset_root.is_symlink() or not self._asset_root.is_dir():
+                raise MissingCapabilityError(message="Restore the approved asset directory.")
+            if self._chunking == "hybrid" and self._tokenizer_path is None:
+                raise MissingCapabilityError(message="Select a tokenizer inside the asset root.")
+        for path in (
+            self._artifacts_path,
+            self._asr_model_path,
+            self._xbrl_taxonomy_path,
+            self._tokenizer_path,
+        ):
+            if path is None:
+                continue
+            try:
+                if path.is_symlink() or (
+                    self._asset_root is not None
+                    and not path.resolve().is_relative_to(self._asset_root.resolve())
+                ):
+                    raise MissingCapabilityError(
+                        message="Restore the approved local asset inside its configured root."
+                    )
+            except OSError:
+                raise MissingCapabilityError(message="Restore the approved local asset.") from None
+
+    @property
     @override
     def parser_version(self) -> str:
         """Identify the installed parser implementations and explicitly supplied model assets."""
+        self._check_locations()
+        if self._chunking == "hybrid":
+            _ = vocabulary(path=self._tokenizer_path)
         try:
             versions = "/".join(
                 version(distribution_name=name)
@@ -424,7 +477,12 @@ class DoclingParser(FormatParser):
                 directory=taxonomy, folders=(taxonomy,), missing=_MISSING_TAXONOMY
             )
             versions += f"/xbrl/{fingerprint}"
-        return versions + self._chunk_version
+        actual = versions + self._chunk_version
+        if self._approved_version is not None and actual != self._approved_version:
+            raise MissingCapabilityError(
+                message="Restore the approved parser version and local model assets."
+            )
+        return actual
 
     @property
     def _chunk_version(self) -> str:
@@ -450,11 +508,10 @@ class DoclingParser(FormatParser):
         if self._chunking == "hybrid":
             from docling_core.transforms.chunker.hybrid_chunker import HybridChunker  # noqa: PLC0415 -- lazy optional chunking adapter
             from docling_core.transforms.chunker.tokenizer.openai import OpenAITokenizer  # noqa: PLC0415 -- lazy optional chunking adapter
-            from tiktoken import get_encoding  # noqa: PLC0415 -- lazy optional chunking adapter
 
             chunker = HybridChunker(
                 tokenizer=OpenAITokenizer(
-                    tokenizer=get_encoding("o200k_base"),
+                    tokenizer=local_encoding(path=self._tokenizer_path),
                     max_tokens=self._chunk_tokens,
                 )
             )
@@ -510,6 +567,7 @@ class DoclingParser(FormatParser):
         self, *, content: AcquiredSource, descriptor: FileDescriptor, limits: ProcessingLimits
     ) -> Iterator[ParsedText | ParsedTable | CoverageUnit]:
         """Convert verified bytes using the corresponding local Docling backend."""
+        _ = self.parser_version
         kind = document_kind(descriptor=descriptor)
         if kind is None:
             raise TypeError("Select a Docling document descriptor.")

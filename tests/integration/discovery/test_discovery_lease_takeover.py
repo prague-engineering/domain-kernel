@@ -21,6 +21,7 @@ from tests.support.discovery.create_discovery_workspace import (
     create_discovery_workspace,
 )
 from tests.support.discovery.v23_gateway import V23Gateway
+from tests.support.inference import fixture_gateway
 from tests.support.persistence.client import client_with_transactions
 
 if TYPE_CHECKING:
@@ -54,7 +55,7 @@ async def test_expired_discovery_worker_cannot_commit_after_takeover(tmp_path: P
 
     settings = SQLiteSettings(path=tmp_path / ".domain-kernel/state.sqlite3")
     client = client_with_transactions(
-        config=ClientConfiguration(base_dir=tmp_path, model_gateway=SlowGateway()),
+        config=ClientConfiguration(base_dir=tmp_path, model_gateway=fixture_gateway(SlowGateway())),
         transactions=SQLiteUnitOfWorkFactory(settings=settings, clock=clock),
     )
     worker_model = await (await client.get_project(name="recruitment")).get_model(name="locators")
@@ -64,7 +65,9 @@ async def test_expired_discovery_worker_cannot_commit_after_takeover(tmp_path: P
         (interrupted,) = (await worker_model.list_discovery_runs()).items
         now += timedelta(minutes=2)
         successor = client_with_transactions(
-            config=ClientConfiguration(base_dir=tmp_path, model_gateway=V23Gateway()),
+            config=ClientConfiguration(
+                base_dir=tmp_path, model_gateway=fixture_gateway(V23Gateway())
+            ),
             transactions=SQLiteUnitOfWorkFactory(settings=settings, clock=clock),
         )
         reopened = await (await successor.get_project(name="recruitment")).get_model(
@@ -74,9 +77,10 @@ async def test_expired_discovery_worker_cannot_commit_after_takeover(tmp_path: P
         finish.set()
         with pytest.raises(StaleStateError):
             _ = await asyncio.wait_for(stale, timeout=5)
-        assert recovered.status is RunStatus.NEEDS_REVIEW
+        assert recovered.status is RunStatus.FAILED
+        assert "unresolved" in recovered.failures[0].issue.message
         assert await reopened.get_discovery_run(run_id=recovered.id) == recovered
-        assert len((await reopened.list_review_cases(run_id=recovered.id)).items) == 1
+        assert not (await reopened.list_review_cases(run_id=recovered.id)).items
     finally:
         if not stale.done():
             _ = stale.cancel()
@@ -156,7 +160,9 @@ async def test_discovery_takeover_fences_original_checkpoint_at_same_version(
 
     async def open_model() -> Model:
         client = client_with_transactions(
-            config=database_backend.config.model_copy(update={"model_gateway": V23Gateway()}),
+            config=database_backend.config.model_copy(
+                update={"model_gateway": fixture_gateway(V23Gateway())}
+            ),
             transactions=database_backend.factory(clock=lambda: now),
         )
         project = await client.get_project(name="recruitment")

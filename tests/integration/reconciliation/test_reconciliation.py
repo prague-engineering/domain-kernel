@@ -40,6 +40,7 @@ from domain_kernel import (
     StatementForm,
     StatementIntent,
 )
+from tests.support.inference import fixture_gateway
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -148,7 +149,8 @@ async def _paged_cases(
 async def test_ontology_shortlist_keeps_source_suggestions_and_pins_policy(tmp_path: Path) -> None:
     gateway = _Gateway()
     project = await Client(
-        actor="editor", config=ClientConfiguration(base_dir=tmp_path, model_gateway=gateway)
+        actor="editor",
+        config=ClientConfiguration(base_dir=tmp_path, model_gateway=fixture_gateway(gateway)),
     ).create_project(name="manufacturing")
     model = await project.create_model(
         name="inventory",
@@ -197,7 +199,7 @@ async def test_persist_both_layers_for_separate_review(
 ) -> None:
     project = await Client(
         actor="editor",
-        config=ClientConfiguration(base_dir=tmp_path, model_gateway=_Gateway()),
+        config=ClientConfiguration(base_dir=tmp_path, model_gateway=fixture_gateway(_Gateway())),
     ).create_project(name="manufacturing")
     pack = _pack()
     model = await project.create_model(
@@ -296,7 +298,7 @@ async def test_persist_both_layers_for_separate_review(
 async def test_no_pack_skips_the_reference_layer(tmp_path: Path) -> None:
     project = await Client(
         actor="editor",
-        config=ClientConfiguration(base_dir=tmp_path, model_gateway=_Gateway()),
+        config=ClientConfiguration(base_dir=tmp_path, model_gateway=fixture_gateway(_Gateway())),
     ).create_project(name="manufacturing")
     capture = await _capture(project=project)
     no_pack_model = await project.create_model(
@@ -326,7 +328,7 @@ async def test_rapidfuzz_scorer_uses_normalized_lexical_similarity() -> None:
 async def test_reopen_one_occurrence_preserves_prior_and_unaffected_choices(tmp_path: Path) -> None:
     project = await Client(
         actor="editor",
-        config=ClientConfiguration(base_dir=tmp_path, model_gateway=_Gateway()),
+        config=ClientConfiguration(base_dir=tmp_path, model_gateway=fixture_gateway(_Gateway())),
     ).create_project(name="manufacturing")
     model = await project.create_model(
         name="corrections",
@@ -418,7 +420,7 @@ async def test_reopen_one_occurrence_preserves_prior_and_unaffected_choices(tmp_
 async def test_plan_uses_the_reviewed_prospective_mapping_target(tmp_path: Path) -> None:
     project = await Client(
         actor="editor",
-        config=ClientConfiguration(base_dir=tmp_path, model_gateway=_Gateway()),
+        config=ClientConfiguration(base_dir=tmp_path, model_gateway=fixture_gateway(_Gateway())),
     ).create_project(name="manufacturing")
     model = await project.create_model(
         name="planned-repair",
@@ -492,7 +494,7 @@ async def test_plan_uses_the_reviewed_prospective_mapping_target(tmp_path: Path)
 
 
 async def test_two_clients_reinspect_a_mapping_after_the_target_changes(tmp_path: Path) -> None:
-    config = ClientConfiguration(base_dir=tmp_path, model_gateway=_Gateway())
+    config = ClientConfiguration(base_dir=tmp_path, model_gateway=fixture_gateway(_Gateway()))
     project = await Client(actor="editor", config=config).create_project(name="manufacturing")
     model = await project.create_model(
         name="inventory", kind=ModelKind.OBSERVED, description="Local inventory."

@@ -123,6 +123,7 @@ class LangGraphDiscoveryGateway(LangGraphConfiguration, ModelGateway):
             # This is a journal namespace, not the workflow policy version.
             profile=f"{profile}/schema-discovery-v1/{stage.value}",
             gateway=self.gateway if route is None else route.gateway,
+            access=self.access,
             retain_responses=self.retain_responses,
             max_attempts=1,
         ).generate(

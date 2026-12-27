@@ -4,7 +4,7 @@ from datetime import timedelta
 from typing import TYPE_CHECKING, final, override
 from uuid import uuid4
 
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 
 from domain_kernel.shared.application.idempotency.idempotency_conflict_error import (
     IdempotencyConflictError,
@@ -15,6 +15,7 @@ from domain_kernel.shared.application.idempotency.operation_in_progress_error im
 )
 from domain_kernel.shared.application.protocols.idempotency_repository import IdempotencyRepository
 from domain_kernel.shared.application.protocols.lease_inspection import LeaseInspection
+from domain_kernel.shared.application.protocols.pending_dispatches import PendingDispatches
 from domain_kernel.shared.errors.stale_state_error import StaleStateError
 from domain_kernel.shared.infrastructure.persistence.mappers.operation_mapper import OperationMapper
 from domain_kernel.shared.infrastructure.persistence.sql_insert import SqlInsert
@@ -33,13 +34,42 @@ _LEASE_DURATION = timedelta(minutes=1)
 
 
 @final
-class SqlAlchemyIdempotencyRepository(IdempotencyRepository, LeaseInspection):
+class SqlAlchemyIdempotencyRepository(IdempotencyRepository, LeaseInspection, PendingDispatches):
     """Read and write durable claims using the caller's existing transaction."""
 
     def __init__(self, *, session: AsyncSession, clock: Clock) -> None:
         """Bind the session and time provider for one operation."""
         self._session = session
         self._clock = clock
+
+    @override
+    async def reserve_dispatch(self, *, attempt: Invocation) -> bool:
+        # A pending effect must never become reclaimable just because time has passed.
+        inserted = await self._session.scalar(
+            SqlInsert.for_session(session=self._session, row=OperationRow)
+            .values(
+                **OperationMapper.identity_values(invocation=attempt),
+                request_hash=attempt.request_hash.value,
+            )
+            .on_conflict_do_nothing()
+            .returning(OperationRow.request_key)
+        )
+        return inserted is not None
+
+    @override
+    async def resolve_dispatch(self, *, attempt: Invocation) -> None:
+        removed = await self._session.scalar(
+            delete(OperationRow)
+            .where(
+                *self._scope(invocation=attempt),
+                OperationRow.request_hash == attempt.request_hash.value,
+                OperationRow.lease_token.is_(None),
+                OperationRow.result_kind.is_(None),
+            )
+            .returning(OperationRow.request_key)
+        )
+        if removed is None:
+            raise StaleStateError(message="Reconcile the changed dispatch reservation.")
 
     @override
     async def claim(self, *, invocation: Invocation, owner: str) -> Lease | OperationOutcome:

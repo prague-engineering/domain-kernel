@@ -18,8 +18,17 @@ from domain_kernel.discovery.application.commands.extract_captured_proposals_com
     ExtractCapturedProposalsCommand,
 )
 from domain_kernel.discovery.application.discovery_intent import DiscoveryIntent
+from domain_kernel.discovery.application.errors.dispatch_denied_error import DispatchDeniedError
+from domain_kernel.discovery.application.errors.dispatch_uncertain_error import (
+    DispatchUncertainError,
+)
 from domain_kernel.discovery.application.errors.inference_error import InferenceError
+from domain_kernel.discovery.application.errors.inference_timeout_error import InferenceTimeoutError
+from domain_kernel.discovery.application.errors.replay_unavailable_error import (
+    ReplayUnavailableError,
+)
 from domain_kernel.discovery.application.factories.prompts import Prompts
+from domain_kernel.discovery.application.guidance_access import GuidanceAccess
 from domain_kernel.discovery.application.policies.coverage import (
     continuation_policy as continuation,
 )
@@ -92,6 +101,7 @@ if TYPE_CHECKING:
     )
     from domain_kernel.discovery.application.settings.extraction_settings import ExtractionSettings
     from domain_kernel.discovery.domain.value_objects.discovery_coverage import DiscoveryCoverage
+    from domain_kernel.discovery.domain.value_objects.discovery_prompt import DiscoveryPrompt
     from domain_kernel.discovery.domain.value_objects.interpretation_context import (
         InterpretationContext,
     )
@@ -118,6 +128,7 @@ class ExtractProposalsService(ExtractProposals):
     ) -> None:
         """Bind the original client's gateway and repositories."""
         self._settings = settings
+        self._guidance = GuidanceAccess(actor=settings.actor, authority=settings.authority)
         self._evidence = evidence
         self._resources = resources
 
@@ -126,23 +137,28 @@ class ExtractProposalsService(ExtractProposals):
         """Apply v23 limits only to the coordinated workflow, not standalone extraction."""
         limits = self._settings
         explicit = limits.explicit_limits
+        timeout, output, proposals = SchemaDiscoveryPolicy.consolidation_limits(
+            explicit=explicit,
+            timeout=limits.timeout_seconds,
+            output=limits.max_output_bytes,
+            proposals=limits.max_proposals,
+        )
         return ExtractProposalsService(
             settings=replace(
                 limits,
-                timeout_seconds=limits.timeout_seconds
-                if "timeout_seconds" in explicit
-                else SchemaDiscoveryPolicy.DISCOVERY_TIMEOUT_SECONDS,
+                timeout_seconds=timeout,
                 max_attempts=limits.max_attempts if "max_attempts" in explicit else 1,
-                max_proposals=limits.max_proposals
-                if "max_proposals" in explicit
-                else SchemaDiscoveryPolicy.DISCOVERY_MAX_PROPOSALS,
-                max_output_bytes=limits.max_output_bytes
-                if "max_output_bytes" in explicit
-                else SchemaDiscoveryPolicy.DISCOVERY_MAX_OUTPUT_BYTES,
+                max_proposals=proposals,
+                max_output_bytes=output,
             ),
             evidence=self._evidence,
             resources=self._resources,
         )
+
+    @override
+    def require_guidance(self, *, prompt: DiscoveryPrompt) -> None:
+        """Custom instructions and questions require durable workflow storage."""
+        self._guidance.require_retention(prompt=prompt, enabled=self._settings.retain_guidance)
 
     @override
     def require_discovery(self) -> None:
@@ -226,6 +242,7 @@ class ExtractProposalsService(ExtractProposals):
         idempotency_key = command.idempotency_key
         request = command.request
 
+        self.require_guidance(prompt=request.prompt)
         context = request.context
         invocation = Invocation.resolve(
             project_id=context.scope.project_id,
@@ -253,6 +270,7 @@ class ExtractProposalsService(ExtractProposals):
                     identifier=DiscoveryDraftId(value=lease.resource_id),
                     scope=context.scope,
                 )
+                self._guidance.require_read(prompt=restored.prompt, run_id=restored.run_id)
                 if (
                     tuple(restored.source_revisions) != request.revisions
                     or restored.prompt.additional_instructions
@@ -332,7 +350,9 @@ class ExtractProposalsService(ExtractProposals):
             leased.lease = updated
 
         return await LeaseRenewal.run(
-            work=self._execute(request=request), renew=renew, interval=_LEASE_RENEW_INTERVAL
+            work=self._execute(request=request, invocation=leased.invocation),
+            renew=renew,
+            interval=_LEASE_RENEW_INTERVAL,
         )
 
     async def _inputs(
@@ -375,7 +395,9 @@ class ExtractProposalsService(ExtractProposals):
 
         return tuple(inputs)
 
-    async def _execute(self, *, request: ExtractionRequest) -> DiscoveryDraft:
+    async def _execute(
+        self, *, request: ExtractionRequest, invocation: Invocation
+    ) -> DiscoveryDraft:
         """Reserve and extract the captured source frame into a validated draft."""
         context = request.context
         inputs = await self._inputs(
@@ -383,9 +405,23 @@ class ExtractProposalsService(ExtractProposals):
         )
         corpus = tuple(citation for item in inputs for citation in item.evidence)
         fingerprint = DiscoveryIntent.fingerprint(request=request, corpus=corpus)
+        # Reclaiming a failed standalone lease must keep the same logical send identity.
+        # An omitted operation key already receives a fresh identity in Invocation.resolve.
+        run_id = request.run_id or DiscoveryRunId(
+            value=Hashing.hash_json(
+                value=RecordCodec.to_value(
+                    value=(
+                        context.scope,
+                        invocation.operation,
+                        invocation.actor,
+                        invocation.idempotency_key,
+                    )
+                )
+            ).value.removeprefix("sha256:")
+        )
         intent = ExtractionIntent(
             id=DiscoveryDraftId(value=uuid4().hex),
-            run_id=request.run_id or DiscoveryRunId(value=uuid4().hex),
+            run_id=run_id,
             context=context,
             source_revisions=request.revisions,
             prompt=request.prompt,
@@ -466,7 +502,11 @@ class ExtractProposalsService(ExtractProposals):
                 call=call,
                 retry_cycle=cycle if isinstance(cycle, int) else None,
             )
-        except (InferenceError, ResourceLimitError):
+        except (DispatchUncertainError, ReplayUnavailableError, InferenceTimeoutError):
+            raise
+        except (InferenceError, ResourceLimitError) as error:
+            if isinstance(error, DispatchDeniedError) and not error.retryable:
+                raise
             return replace(
                 modeled, schema_review_receipt=json.dumps({**receipt, "mapping_pending": True})
             )
@@ -760,12 +800,10 @@ class ExtractProposalsService(ExtractProposals):
                 value=response, expected=ModelResponse, field="Provider response"
             )
         except TimeoutError:
-            raise InferenceError(
-                message="The inference provider timed out.", retryable=True
-            ) from None
+            raise InferenceTimeoutError(timeout_seconds=request.timeout_seconds) from None
         except OSError:
-            raise InferenceError(
-                message="Check access to the inference provider.", retryable=True
+            raise DispatchUncertainError(
+                message="Check delivery with the inference provider before retrying."
             ) from None
         except (TypeError, ValueError, RuntimeError):
             raise InferenceError(

@@ -35,6 +35,7 @@ from domain_kernel import (
     EditDefinition,
     EvidenceBasis,
     EvidenceWitness,
+    HostManagedGateway,
     Iri,
     JsonSchemaProjectionFormat,
     KeyDefinition,
@@ -408,7 +409,9 @@ async def run_manufacturing(*, originals: Path, workspace: Path) -> Manufacturin
         base_dir=workspace,
         readers=[FilesystemReader(name="manuals", root=originals)],
         retention=Retention(extracted_text=True),
-        model_gateway=ManufacturingReplay(),
+        model_gateway=HostManagedGateway(
+            integration_id="manufacturing-replay", gateway=ManufacturingReplay()
+        ),
     )
     project = await Client(
         actor="demo:maintenance-author",

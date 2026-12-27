@@ -44,6 +44,7 @@ from domain_kernel.discovery.application.schemas.claims.finding import Finding
 from domain_kernel.discovery.application.schemas.claims.identified_claim import IdentifiedClaim
 from domain_kernel.discovery.application.schemas.claims.qualification import Qualification
 from tests.support.discovery.make_request import make_request
+from tests.support.inference import CAPTURE_RESPONSES, fixture_gateway
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -127,13 +128,17 @@ async def test_repeated_predicate_survives_into_distinct_evidence_backed_review_
     qualified = links[0].model_copy(deep=True)
     qualified.conditions = [Qualification(text="when active", evidence=[anchor])]
     graph = LangGraphDiscoveryGateway(
+        retain_responses=True,
         evidence_bound=False,
-        gateway=_RecordedStages(claims=[*concepts, *links, qualified]),
+        gateway=fixture_gateway(_RecordedStages(claims=[*concepts, *links, qualified])),
         directory=tmp_path / "audit",
         profile="test",
     )
     project = await Client(
-        actor="auditor", config=ClientConfiguration(base_dir=tmp_path, model_gateway=graph)
+        actor="auditor",
+        config=ClientConfiguration(
+            retention=CAPTURE_RESPONSES, base_dir=tmp_path, model_gateway=fixture_gateway(graph)
+        ),
     ).create_project(name="example")
     document = await project.ingest_source(
         name="source",
@@ -211,7 +216,11 @@ async def test_endpoint_check_reads_the_sentence_governing_a_fragment(tmp_path: 
             return await super().generate(request=request)
 
     graph = LangGraphDiscoveryGateway(
-        evidence_bound=False, gateway=Capture(claims=rows), directory=tmp_path, profile="test"
+        retain_responses=True,
+        evidence_bound=False,
+        gateway=fixture_gateway(Capture(claims=rows)),
+        directory=tmp_path,
+        profile="test",
     )
     _ = await graph.generate(
         request=make_request(name="reef", text=text, scope="Reefs", arm="test")
@@ -286,7 +295,11 @@ async def test_aggregate_repair_only_receives_the_disputed_occurrence(tmp_path: 
             return await super().generate(request=request)
 
     graph = LangGraphDiscoveryGateway(
-        evidence_bound=False, gateway=Dispute(claims=rows), directory=tmp_path, profile="test"
+        retain_responses=True,
+        evidence_bound=False,
+        gateway=fixture_gateway(Dispute(claims=rows)),
+        directory=tmp_path,
+        profile="test",
     )
     _ = await graph.generate(request=req)
     assert disputed == ["reviewer"]
@@ -335,8 +348,9 @@ async def test_omission_pass_identifies_only_missing_endpoint_definitions(tmp_pa
             return await super().generate(request=request)
 
     graph = LangGraphDiscoveryGateway(
+        retain_responses=True,
         evidence_bound=False,
-        gateway=Coverage(claims=[concept, link]),
+        gateway=fixture_gateway(Coverage(claims=[concept, link])),
         directory=tmp_path,
         profile="test",
     )
@@ -410,13 +424,17 @@ async def test_homonyms_are_separate_pending_proposals_and_do_not_redirect_alias
             return await super().generate(request=request)
 
     graph = LangGraphDiscoveryGateway(
+        retain_responses=True,
         evidence_bound=False,
-        gateway=Terms(claims=rows),
+        gateway=fixture_gateway(Terms(claims=rows)),
         directory=tmp_path / "audit",
         profile="test",
     )
     project = await Client(
-        actor="editor", config=ClientConfiguration(base_dir=tmp_path, model_gateway=graph)
+        actor="editor",
+        config=ClientConfiguration(
+            retention=CAPTURE_RESPONSES, base_dir=tmp_path, model_gateway=fixture_gateway(graph)
+        ),
     ).create_project(name="terminology")
     model = await project.create_model(
         name="transport",
@@ -524,15 +542,18 @@ async def test_pending_proposal_includes_cross_referenced_field_evidence(tmp_pat
             yield ParsedPayload(origin=origin, parts=parts)
 
     graph = LangGraphDiscoveryGateway(
+        retain_responses=True,
         evidence_bound=False,
         directory=tmp_path / "a",
         profile="fixture",
-        gateway=Cited(claims=[claim]),
+        gateway=fixture_gateway(Cited(claims=[claim])),
         verification="fields",
     )
     host = Client(
         actor="editor",
-        config=ClientConfiguration(base_dir=tmp_path, model_gateway=graph),
+        config=ClientConfiguration(
+            retention=CAPTURE_RESPONSES, base_dir=tmp_path, model_gateway=fixture_gateway(graph)
+        ),
         integrations=ClientIntegrations(
             parsed_source_providers=[ParsedSourceProvider(name="capture", resolver=Resolver())]
         ),
@@ -647,13 +668,17 @@ async def test_newly_reflexive_edges_require_evidence_of_the_action(tmp_path: Pa
         for name, quote in (("naming", _IDENTITY), ("represents", _SELF_ACTION))
     ]
     graph = LangGraphDiscoveryGateway(
+        retain_responses=True,
         evidence_bound=False,
-        gateway=_AppellantStages(claims=[*concepts, *edges]),
+        gateway=fixture_gateway(_AppellantStages(claims=[*concepts, *edges])),
         directory=tmp_path / "evidence",
         profile="test",
     )
     client = Client(
-        actor="editor", config=ClientConfiguration(base_dir=tmp_path, model_gateway=graph)
+        actor="editor",
+        config=ClientConfiguration(
+            retention=CAPTURE_RESPONSES, base_dir=tmp_path, model_gateway=fixture_gateway(graph)
+        ),
     )
     project = await client.create_project(name="hearing")
     document = await project.ingest_source(
@@ -756,8 +781,9 @@ async def test_alias_binding_rechecks_shared_source_excerpt(
             return await super().generate(request=request)
 
     graph = LangGraphDiscoveryGateway(
+        retain_responses=True,
         evidence_bound=False,
-        gateway=ProposedAlias(claims=[*concepts, edge]),
+        gateway=fixture_gateway(ProposedAlias(claims=[*concepts, edge])),
         directory=tmp_path,
         profile="test",
     )
@@ -777,6 +803,10 @@ async def test_alias_binding_rechecks_shared_source_excerpt(
     assert found.source == ("lighthouse" if distinct else "route-center-a-b")
     assert found.target == "dispatch-note"
     replay = LangGraphDiscoveryGateway(
-        evidence_bound=False, gateway=None, directory=tmp_path, profile="test"
+        retain_responses=True,
+        evidence_bound=False,
+        gateway=None,
+        directory=tmp_path,
+        profile="test",
     )
     assert (await replay.generate(request=request)).output_json == response.output_json

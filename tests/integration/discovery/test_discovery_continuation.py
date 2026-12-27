@@ -14,6 +14,7 @@ from pydantic import TypeAdapter
 from domain_kernel import (
     Client,
     ClientConfiguration,
+    DispatchUncertainError,
     LangGraphDiscoveryGateway,
     LocalReplayGateway,
     ModelGateway,
@@ -26,6 +27,7 @@ from domain_kernel import (
     StatementForm,
     StatementIntent,
 )
+from tests.support.inference import CAPTURE_RESPONSES, fixture_gateway
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -108,14 +110,18 @@ async def test_parallel_endpoint_verdicts_preserve_serial_order(tmp_path: Path) 
         base = tmp_path / str(concurrency)
         provider = _EndpointGroups(parallel=concurrency > 1)
         graph = LangGraphDiscoveryGateway(
-            gateway=provider,
+            retain_responses=True,
+            gateway=fixture_gateway(provider),
             directory=base / "audit",
             profile="fixture/endpoint-groups",
             proposal_batching=True,
             endpoint_concurrency=concurrency,
         )
         project = await Client(
-            actor="editor", config=ClientConfiguration(base_dir=base, model_gateway=graph)
+            actor="editor",
+            config=ClientConfiguration(
+                retention=CAPTURE_RESPONSES, base_dir=base, model_gateway=fixture_gateway(graph)
+            ),
         ).create_project(name="test")
         capture = await project.ingest_source(
             name="input",
@@ -158,13 +164,16 @@ def endpoint_request() -> ModelRequest:
     )
 
 
-async def test_endpoint_replay_reuses_completed_receipts_and_retries_cancelled_group(
+async def test_endpoint_replay_reuses_completed_receipts_and_blocks_uncertain_cancelled_group(
     tmp_path: Path,
     endpoint_request: ModelRequest,
 ) -> None:
     provider = _CancelledResponse()
     gateway = LocalReplayGateway(
-        path=tmp_path / "journal.sqlite3", profile="fixture/cancellation", gateway=provider
+        retain_responses=True,
+        path=tmp_path / "journal.sqlite3",
+        profile="fixture/cancellation",
+        gateway=fixture_gateway(provider),
     )
     first = endpoint_request
     pending = replace(first, instructions="Check the other endpoint group.")
@@ -172,8 +181,9 @@ async def test_endpoint_replay_reuses_completed_receipts_and_retries_cancelled_g
     with pytest.raises(asyncio.CancelledError):
         _ = await gateway.generate(request=pending)
     assert await gateway.generate(request=first) == good
-    assert await gateway.generate(request=pending) == good
-    assert provider.calls == 3  # noqa: PLR2004 - One successful, one cancelled, and one reopened call.
+    with pytest.raises(DispatchUncertainError):
+        _ = await replace(gateway).generate(request=pending)
+    assert provider.calls == _CANCELLED_PROVIDER_CALL
 
 
 async def test_cancellation_during_endpoint_journal_reservation_releases_it(
@@ -185,14 +195,17 @@ async def test_cancellation_during_endpoint_journal_reservation_releases_it(
 
     class PausedJournal(LocalReplayGateway):
         @override
-        def _reserve(self, *, key: str, retry_cancelled: bool) -> ModelResponse | None:
+        def _reserve(self, *, key: str, request: ModelRequest) -> ModelResponse | None:
             _ = loop.call_soon_threadsafe(entered.set)
             assert release.wait(timeout=5)
-            return super()._reserve(key=key, retry_cancelled=retry_cancelled)
+            return super()._reserve(key=key, request=request)
 
     provider = _CancelledResponse()
     journal = PausedJournal(
-        path=tmp_path / "journal.sqlite3", profile="fixture/cancellation", gateway=provider
+        retain_responses=True,
+        path=tmp_path / "journal.sqlite3",
+        profile="fixture/cancellation",
+        gateway=fixture_gateway(provider),
     )
     pending = asyncio.create_task(journal.generate(request=endpoint_request))
     try:

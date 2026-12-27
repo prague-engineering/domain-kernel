@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from typing import TYPE_CHECKING, final
 
+from domain_kernel.data_handling import DataAction, DataCategory
 from domain_kernel.discovery.infrastructure.checkpoint.checkpoint import Checkpoint
 
 if TYPE_CHECKING:
@@ -30,7 +31,14 @@ class StageCheckpoint:
         if not self._state.config.retain_responses:
             return None
 
-        saved, self._state.checkpoint_only = await asyncio.to_thread(self._load)
+        allow_read = self._state.config.access.allows(
+            action=DataAction.READ,
+            category=DataCategory.MODEL_RESPONSE,
+            reference=self._state.checkpoint_key,
+        )
+        saved, self._state.checkpoint_only = await asyncio.to_thread(
+            self._load, allow_read=allow_read
+        )
         if saved is not None:
             self._state.receipts = saved.receipts
             self._state.aliases = saved.aliases
@@ -43,7 +51,7 @@ class StageCheckpoint:
 
         return saved
 
-    def _load(self) -> tuple[Checkpoint | None, bool]:
+    def _load(self, *, allow_read: bool) -> tuple[Checkpoint | None, bool]:
         """Determine capabilities once, before a miss could create a new journal."""
         config = self._state.config
         disconnected = (
@@ -54,7 +62,7 @@ class StageCheckpoint:
         journals = [self._state.recording, *self._state.stage_recordings.values()]
         if self._state.decisions_gate is not None:
             journals.append(self._state.decisions_gate.journal)
-        return self._state.checkpoints.load(), disconnected and not any(
+        return self._state.checkpoints.load(allow_read=allow_read), disconnected and not any(
             journal.path.exists() for journal in journals
         )
 
@@ -66,7 +74,11 @@ class StageCheckpoint:
         async def checkpoint(state: _State) -> _State:
             """Run the stage before advancing its private checkpoint."""
             result = await node(state)
-            if self._state.config.retain_responses and not self._state.checkpoint_only:
+            if (
+                self._state.config.retain_responses
+                and not self._state.checkpoint_only
+                and self._state.config.access.may_capture(reference=self._state.checkpoint_key)
+            ):
                 snapshot = Checkpoint(
                     request_key=self._state.checkpoint_key,
                     stage=name,

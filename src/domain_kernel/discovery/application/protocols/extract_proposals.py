@@ -13,6 +13,7 @@ if TYPE_CHECKING:
         ExtractProposalsCommand,
     )
     from domain_kernel.discovery.domain.snapshots.discovery_draft import DiscoveryDraft
+    from domain_kernel.discovery.domain.value_objects.discovery_prompt import DiscoveryPrompt
 
 
 class ExtractProposals(Protocol, metaclass=ABCMeta):
@@ -21,6 +22,11 @@ class ExtractProposals(Protocol, metaclass=ABCMeta):
     @abstractmethod
     def for_discovery(self) -> ExtractProposals:
         """Apply v23 limits only to the coordinated workflow, not standalone extraction."""
+        ...
+
+    @abstractmethod
+    def require_guidance(self, *, prompt: DiscoveryPrompt) -> None:
+        """Check storage permission before registering or resuming workflow input."""
         ...
 
     @abstractmethod

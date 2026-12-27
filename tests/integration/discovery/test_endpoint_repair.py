@@ -33,6 +33,7 @@ from domain_kernel.discovery.infrastructure.persistence.repositories.sqlalchemy_
     SqlAlchemyExtraction,
 )
 from domain_kernel.shared.errors.stale_state_error import StaleStateError
+from tests.support.inference import CAPTURE_RESPONSES, fixture_gateway
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -212,15 +213,17 @@ async def test_held_endpoint_repair_is_additive_and_persists_unresolved_claims(
         quote = "1998 marked the launch of the Turin project if travel was permitted."
     provider = _HeldRepair(quote=quote, scenario=scenario)
     gateway = LangGraphDiscoveryGateway(
+        retain_responses=True,
         directory=tmp_path / "audit",
         profile="fixture/held",
-        gateway=provider,
+        gateway=fixture_gateway(provider),
         proposal_batching=True,
         held_endpoint_repair=True,
     )
     config = database_backend.config.model_copy(
         update={
-            "model_gateway": gateway,
+            "retention": CAPTURE_RESPONSES,
+            "model_gateway": fixture_gateway(gateway),
             "inference": InferencePolicy(max_proposals=1),
         }
     )
@@ -258,7 +261,9 @@ async def test_held_endpoint_repair_is_additive_and_persists_unresolved_claims(
                     idempotency_key="recover",
                 )
         assert not (await model.list_review_cases()).items
-        offline = config.model_copy(update={"model_gateway": replace(gateway, gateway=None)})
+        offline = config.model_copy(
+            update={"model_gateway": fixture_gateway(replace(gateway, gateway=None))}
+        )
         resumed_project = await Client(actor="reviewer", config=offline).get_project(name="test")
         resumed_model = await resumed_project.get_model(name="sports")
         draft = await resumed_model.extract_proposals(
@@ -316,14 +321,18 @@ async def test_targeted_recovery_persists_linked_proposals_across_batches(
     if batching_only:
         provider.claims.append(_claim(name="winter-games", title="Winter Games", quote=quote))
     graph = LangGraphDiscoveryGateway(
+        retain_responses=True,
         directory=tmp_path / "audit",
         profile="fixture/recovery",
-        gateway=provider,
+        gateway=fixture_gateway(provider),
         targeted_recovery=not batching_only,
         proposal_batching=batching_only,
     )
     config = ClientConfiguration(
-        base_dir=tmp_path, model_gateway=graph, inference=InferencePolicy(max_proposals=1)
+        retention=CAPTURE_RESPONSES,
+        base_dir=tmp_path,
+        model_gateway=fixture_gateway(graph),
+        inference=InferencePolicy(max_proposals=1),
     )
     project = await Client(actor="reader", config=config).create_project(name="test")
     text = f"{quote} The city hosted several events."
@@ -363,7 +372,8 @@ async def test_targeted_recovery_persists_linked_proposals_across_batches(
         assert not (await model.list_review_cases()).items
         offline = replace(graph, gateway=None)
         reopened = await Client(
-            actor="reader", config=config.model_copy(update={"model_gateway": offline})
+            actor="reader",
+            config=config.model_copy(update={"model_gateway": fixture_gateway(offline)}),
         ).get_project(name="test")
         current = await reopened.get_model(name="games")
         resumed = await current.extract_proposals(
@@ -430,35 +440,49 @@ async def test_default_requires_source_identity_without_holding_ordinary_edges(
     files = "The archive tool files the certificate."
     french = "La responsable valide le dossier."
     gateway = LangGraphDiscoveryGateway(
+        retain_responses=True,
         directory=tmp_path / "audit",
         profile="fixture/legacy-identity",
-        gateway=_LegacyCandidates(
-            claims=[
-                _claim(name="intake-tool", title="Intake tool", quote=reads),
-                _claim(name="archive-tool", title="Archive tool", quote=files),
-                _claim(name="report", title="Report", quote=reads),
-                _claim(name="certificate", title="Certificate", quote=files),
-                _claim(name="manager", title="Manager role", quote=french),
-                _claim(name="file", title="File", quote=french),
-                _claim(
-                    name="reads", title="Reads", quote=reads, source="intake-tool", target="report"
-                ),
-                _claim(
-                    name="files",
-                    title="Files",
-                    quote=files,
-                    source="archive-tool",
-                    target="certificate",
-                ),
-                _claim(
-                    name="approves", title="Approves", quote=french, source="manager", target="file"
-                ),
-            ]
+        gateway=fixture_gateway(
+            _LegacyCandidates(
+                claims=[
+                    _claim(name="intake-tool", title="Intake tool", quote=reads),
+                    _claim(name="archive-tool", title="Archive tool", quote=files),
+                    _claim(name="report", title="Report", quote=reads),
+                    _claim(name="certificate", title="Certificate", quote=files),
+                    _claim(name="manager", title="Manager role", quote=french),
+                    _claim(name="file", title="File", quote=french),
+                    _claim(
+                        name="reads",
+                        title="Reads",
+                        quote=reads,
+                        source="intake-tool",
+                        target="report",
+                    ),
+                    _claim(
+                        name="files",
+                        title="Files",
+                        quote=files,
+                        source="archive-tool",
+                        target="certificate",
+                    ),
+                    _claim(
+                        name="approves",
+                        title="Approves",
+                        quote=french,
+                        source="manager",
+                        target="file",
+                    ),
+                ]
+            )
         ),
     )
     assert gateway.binding_contract is None
     client = Client(
-        actor="reader", config=ClientConfiguration(base_dir=tmp_path, model_gateway=gateway)
+        actor="reader",
+        config=ClientConfiguration(
+            retention=CAPTURE_RESPONSES, base_dir=tmp_path, model_gateway=fixture_gateway(gateway)
+        ),
     )
     project = await client.create_project(name="test")
     capture = await project.ingest_source(
@@ -509,51 +533,57 @@ async def test_repair_requires_explicit_identity_and_retains_both_mentions(
     reported = "A vacancy is reported to me."
     submits = "I am submitting the job description for consideration."
     graph = LangGraphDiscoveryGateway(
+        retain_responses=True,
         directory=tmp_path / "audit",
         profile="test/repair",
         binding_version="v3",
-        gateway=_LegacyCandidates(
-            claims=[
-                _claim(name="screening-tool", title="Screening tool", quote=ranks),
-                _claim(name="scheduling-tool", title="Scheduling tool", quote=books),
-                _claim(name="candidates", title="Candidates", quote=ranks),
-                _claim(name="interviews", title="Interviews", quote=books),
-                _claim(name="hr-clerk", title="HR clerk", quote=clerk),
-                _claim(name="job-description", title="Job description", quote=writes),
-                _claim(name="vacancy", title="Vacancy", quote=reported),
-                _claim(
-                    name="ranks",
-                    title="Ranks",
-                    quote=ranks,
-                    source="screening-tool",
-                    target="candidates",
-                ),
-                _claim(
-                    name="books",
-                    title="Books",
-                    quote=books,
-                    source="scheduling-tool",
-                    target="interviews",
-                ),
-                _claim(
-                    name="creates",
-                    title="Creates",
-                    quote=writes,
-                    source="hr-clerk",
-                    target="job-description",
-                ),
-                _claim(
-                    name="is-reported-to",
-                    title="Vacancy reported to HR clerk",
-                    quote=reported,
-                    source="vacancy",
-                    target="hr-clerk",
-                ),
-            ]
+        gateway=fixture_gateway(
+            _LegacyCandidates(
+                claims=[
+                    _claim(name="screening-tool", title="Screening tool", quote=ranks),
+                    _claim(name="scheduling-tool", title="Scheduling tool", quote=books),
+                    _claim(name="candidates", title="Candidates", quote=ranks),
+                    _claim(name="interviews", title="Interviews", quote=books),
+                    _claim(name="hr-clerk", title="HR clerk", quote=clerk),
+                    _claim(name="job-description", title="Job description", quote=writes),
+                    _claim(name="vacancy", title="Vacancy", quote=reported),
+                    _claim(
+                        name="ranks",
+                        title="Ranks",
+                        quote=ranks,
+                        source="screening-tool",
+                        target="candidates",
+                    ),
+                    _claim(
+                        name="books",
+                        title="Books",
+                        quote=books,
+                        source="scheduling-tool",
+                        target="interviews",
+                    ),
+                    _claim(
+                        name="creates",
+                        title="Creates",
+                        quote=writes,
+                        source="hr-clerk",
+                        target="job-description",
+                    ),
+                    _claim(
+                        name="is-reported-to",
+                        title="Vacancy reported to HR clerk",
+                        quote=reported,
+                        source="vacancy",
+                        target="hr-clerk",
+                    ),
+                ]
+            )
         ),
     )
     client = Client(
-        actor="reviewer", config=ClientConfiguration(base_dir=tmp_path, model_gateway=graph)
+        actor="reviewer",
+        config=ClientConfiguration(
+            retention=CAPTURE_RESPONSES, base_dir=tmp_path, model_gateway=fixture_gateway(graph)
+        ),
     )
     project = await client.create_project(name="test")
     capture = await project.ingest_source(
@@ -620,14 +650,18 @@ async def test_held_repair_disambiguates_same_name_without_merging(tmp_path: Pat
         ]
     )
     graph = LangGraphDiscoveryGateway(
+        retain_responses=True,
         directory=tmp_path / "audit",
         profile="fixture/ambiguous",
-        gateway=provider,
+        gateway=fixture_gateway(provider),
         proposal_batching=True,
         held_endpoint_repair=True,
     )
     project = await Client(
-        actor="reader", config=ClientConfiguration(base_dir=tmp_path, model_gateway=graph)
+        actor="reader",
+        config=ClientConfiguration(
+            retention=CAPTURE_RESPONSES, base_dir=tmp_path, model_gateway=fixture_gateway(graph)
+        ),
     ).create_project(
         name="test",
     )

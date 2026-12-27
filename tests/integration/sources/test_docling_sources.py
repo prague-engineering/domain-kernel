@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import socket
 from dataclasses import dataclass
 from io import BytesIO
 from typing import TYPE_CHECKING, Literal, override
@@ -23,6 +24,7 @@ from domain_kernel import (
     EvidenceUnavailableError,
     FormatParser,
     LangGraphDiscoveryGateway,
+    MissingCapabilityError,
     ModelGateway,
     ModelKind,
     ModelRequest,
@@ -42,6 +44,7 @@ from domain_kernel.configuration import (
 from domain_kernel.configuration import (
     FilesystemReader,
     InMemoryProcessing,
+    LocalProcessing,
     Parsers,
     Retention,
 )
@@ -51,6 +54,7 @@ from domain_kernel.discovery.application.policies.evidence.schema_spans_policy i
 from domain_kernel.discovery.application.requests.inference_input import InferenceInput
 from domain_kernel.discovery.application.value_objects.inventory import Inventory
 from domain_kernel.sources.domain.document_formats import DOCUMENT_EXTENSIONS
+from tests.support.inference import fixture_gateway
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -390,9 +394,15 @@ async def test_discovery_resumes_deferred_capture_and_keeps_full_pages(tmp_path:
     config = ClientConfiguration(
         base_dir=tmp_path,
         readers=[FilesystemReader(name="inputs", root="inputs")],
-        retention=Retention(extracted_text=True),
-        model_gateway=LangGraphDiscoveryGateway(
-            evidence_bound=False, gateway=witness, profile="test", directory=tmp_path / "workflow"
+        retention=Retention(extracted_text=True).with_changes(model_responses=True),
+        model_gateway=fixture_gateway(
+            LangGraphDiscoveryGateway(
+                retain_responses=True,
+                evidence_bound=False,
+                gateway=fixture_gateway(witness),
+                profile="test",
+                directory=tmp_path / "workflow",
+            )
         ),
     )
     initial = ClientIntegrations(format_parsers={"pdf": _PageCapture(version="1", deferred=True)})
@@ -627,6 +637,24 @@ async def test_document_selection_enforces_the_configured_page_limit(tmp_path: P
     assert not (await project.list_sources()).items
 
 
+async def test_hybrid_refuses_a_missing_or_replaced_vocabulary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def reject(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("Unexpected network attempt")
+
+    monkeypatch.setattr(socket, "getaddrinfo", reject)
+    monkeypatch.setattr(socket.socket, "connect", reject)
+    path = tmp_path / "vocab"
+    parser = DoclingParser.for_discovery(chunking="hybrid", tokenizer_path=path)
+    with pytest.raises(MissingCapabilityError, match="o200k_base"):
+        _ = parser.parser_version
+    _ = path.write_bytes(b"substitute")
+    with pytest.raises(MissingCapabilityError, match="o200k_base"):
+        _ = parser.parser_version
+    assert path.read_bytes() == b"substitute"
+
+
 @pytest.mark.parametrize("mode", ["hybrid", "hierarchical", "custom"])
 async def test_chunk_parser_preserves_physical_page_evidence(
     tmp_path: Path, mode: Literal["hybrid", "hierarchical", "custom"]
@@ -732,3 +760,49 @@ async def test_selected_pdf_retains_only_chunks_with_in_scope_page_provenance(
     path.unlink()
     reopened = await Client(actor="reader", config=config).get_project(name="maintenance")
     assert (await reopened.get_evidence(evidence=chunk)).excerpt == "Check the pressure valve."
+
+
+async def test_local_asset_pin_is_checked_at_use_and_recovers_without_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    attempts: list[str] = []
+
+    def reject(*_args: object, **_kwargs: object) -> None:
+        attempts.append("network")
+        raise AssertionError("Unexpected network attempt")
+
+    root = tmp_path / "approved"
+    root.mkdir()
+    original = tmp_path / "policy.pdf"
+    _ = original.write_bytes(_pdf())
+    baseline = DoclingParser.for_discovery(chunking="hierarchical").parser_version
+    recorded = ClientConfiguration(
+        base_dir=tmp_path,
+        parsers=Parsers(documents=DoclingConfiguration()),
+        local_processing=LocalProcessing(asset_root=root, document_parser_version=baseline),
+    )
+    monkeypatch.setattr(socket, "getaddrinfo", reject)
+    monkeypatch.setattr(socket.socket, "connect", reject)
+    project = await Client(config=recorded).create_project(name="offline")
+    changed = recorded.model_copy(
+        update={
+            "local_processing": LocalProcessing(asset_root=root, document_parser_version="other")
+        }
+    )
+    with pytest.raises(ValueError, match="overrides"):
+        _ = Client(
+            config=recorded,
+            integrations=ClientIntegrations(format_parsers={"pdf": DoclingParser()}),
+        )
+    blocked = await Client(config=changed).get_project(name="offline")
+    for _ in range(2):
+        with pytest.raises(MissingCapabilityError, match="approved parser version"):
+            _ = await blocked.ingest_source(name="policy", source=PDF(path="policy.pdf"))
+    assert not (await project.list_sources()).items
+    root.rmdir()
+    with pytest.raises(MissingCapabilityError, match="approved asset directory"):
+        _ = await project.ingest_source(name="policy", source=PDF(path="policy.pdf"))
+    root.mkdir()
+    stored = await project.ingest_source(name="policy", source=PDF(path="policy.pdf"))
+    assert stored.evidence
+    assert attempts == []

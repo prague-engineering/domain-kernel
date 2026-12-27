@@ -7,6 +7,8 @@ from typing import TYPE_CHECKING
 from domain_kernel import (
     Client,
     ClientConfiguration,
+    LangGraphDiscoveryGateway,
+    LocalReplayGateway,
     ModelKind,
     Person,
     PersonId,
@@ -14,6 +16,7 @@ from domain_kernel import (
     StatementForm,
     StatementIntent,
 )
+from tests.support.inference import CAPTURE_RESPONSES, fixture_gateway
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -32,8 +35,15 @@ async def create_discovery_workspace(
 ) -> tuple[Model, SourceRevision]:
     """Create a model workspace and capture the test statement as a source."""
     workspace = ClientConfiguration(base_dir=path) if config is None else config
+    if (
+        isinstance(gateway, (LangGraphDiscoveryGateway, LocalReplayGateway))
+        and gateway.retain_responses
+        and config is None
+    ):
+        workspace = ClientConfiguration(base_dir=path, retention=CAPTURE_RESPONSES)
     project = await Client(
-        actor="editor", config=workspace.model_copy(update={"model_gateway": gateway})
+        actor="editor",
+        config=workspace.model_copy(update={"model_gateway": fixture_gateway(gateway)}),
     ).create_project(name="recruitment")
     statement = await project.ingest_source(
         name="application-code-interview",

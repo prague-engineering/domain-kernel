@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import socket
+import sqlite3
+from contextlib import closing
 from dataclasses import replace
 from typing import TYPE_CHECKING, Literal, override
 
@@ -15,8 +17,11 @@ from domain_kernel import (
     CaseStatus,
     Client,
     ClientConfiguration,
+    ClientIntegrations,
     DiscoveryStage,
     DiscoveryStageRoute,
+    InferenceAccess,
+    InferenceDestination,
     InferenceError,
     LangGraphDiscoveryGateway,
     LiteLLMGateway,
@@ -36,6 +41,14 @@ from domain_kernel.discovery.infrastructure import litellm_gateway, openai_decis
 from domain_kernel.discovery.infrastructure.checkpoint.stage_checkpoints import StageCheckpoints
 from tests.support.discovery.delivery import Capture
 from tests.support.discovery.offline import NO_MATCH, copy_checkpoints, observe, restored
+from tests.support.inference import (
+    CAPTURE_RESPONSES,
+    SYNTHETIC_LUNA,
+    SyntheticAuthority,
+    fixture_gateway,
+    select_transport,
+    synthetic_access,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -152,6 +165,23 @@ async def test_default_decisions_and_fallback_in_public_discovery(
     await _exercise(tmp_path=tmp_path, monkeypatch=monkeypatch, setting=setting)
 
 
+async def test_classifier_cannot_inherit_response_capture_when_not_requested(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await _exercise(tmp_path=tmp_path, monkeypatch=monkeypatch, setting="default", retain=False)
+    for name in ("stages.sqlite3", "endpoint-decisions.sqlite3"):
+        path = tmp_path / "audit" / name
+        assert path.is_file()
+        with closing(sqlite3.connect(path)) as db:
+            rows = db.execute(
+                """SELECT digest IS NOT NULL, payload IS NULL, request IS NULL
+                FROM responses JOIN captures USING (key)"""
+            ).fetchall()
+        assert rows
+        assert set(rows) == {(1, 1, 1)}
+    assert not list((tmp_path / "audit").rglob("*.json"))
+
+
 async def test_offline_decisions(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, record_observation: Observations
 ) -> None:
@@ -170,6 +200,7 @@ async def _exercise(  # noqa: PLR0915 - Keep the existing default transport fixt
     monkeypatch: pytest.MonkeyPatch,
     setting: _Setting,
     offline: Observations | None = None,
+    retain: bool = True,
 ) -> None:
     attempts: list[str] = []
     text, claims = _fixture_claims()
@@ -208,9 +239,10 @@ async def _exercise(  # noqa: PLR0915 - Keep the existing default transport fixt
         }
 
     classify = _classification(attempts=attempts, sent=sent, setting=setting)
-    monkeypatch.setattr(LiteLLMGateway, "_completion", staticmethod(lambda: completion))
+    monkeypatch.setattr(LiteLLMGateway, "_completion", staticmethod(select_transport(completion)))
     monkeypatch.setattr(openai_decisions.OpenAIDecisions, "post", staticmethod(classify))
     transport = LiteLLMGateway(
+        access=SYNTHETIC_LUNA,
         api_key="fixture-key",
         reasoning_effort="xhigh",
         api_base="https://provider.example.invalid/v1"
@@ -218,8 +250,17 @@ async def _exercise(  # noqa: PLR0915 - Keep the existing default transport fixt
         else litellm_gateway.OPENAI_API_BASE,
     )
 
+    access = synthetic_access(
+        destination=InferenceDestination(
+            url=transport.api_base + "/chat/completions", deployment=transport.model
+        )
+    )
+    transport = replace(transport, access=access)
     gateway = LangGraphDiscoveryGateway(
-        gateway=_CustomProvider(transport=transport) if setting == "custom" else transport,
+        retain_responses=retain,
+        gateway=fixture_gateway(
+            _CustomProvider(transport=transport) if setting in ("custom", "mixed") else transport
+        ),
         directory=tmp_path / "audit",
         profile="openai-luna-xhigh-fixture",
         proposal_batching=True,
@@ -227,7 +268,7 @@ async def _exercise(  # noqa: PLR0915 - Keep the existing default transport fixt
         decisions_enabled=False if setting == "opt-out" else None,
         stage_routes={
             DiscoveryStage.ENDPOINTS: DiscoveryStageRoute(
-                gateway=_CustomProvider(transport=transport),
+                gateway=fixture_gateway(_CustomProvider(transport=transport)),
                 profile="fixture-custom-endpoints",
             )
         }
@@ -235,8 +276,19 @@ async def _exercise(  # noqa: PLR0915 - Keep the existing default transport fixt
         else {},
     )
     capture = Capture(gateway=gateway)
-    config = ClientConfiguration(base_dir=tmp_path, model_gateway=capture if offline else gateway)
-    project = await Client(actor="editor", config=config).create_project(name="routing")
+    config = ClientConfiguration(
+        inference=access.policy
+        if not offline and setting not in ("custom", "mixed")
+        else InferenceAccess().policy,
+        retention=CAPTURE_RESPONSES,
+        base_dir=tmp_path,
+        model_gateway=fixture_gateway(capture if offline else gateway),
+    )
+    project = await Client(
+        actor="editor",
+        config=config,
+        integrations=ClientIntegrations(data_authority=SyntheticAuthority()),
+    ).create_project(name="routing")
     source = await project.ingest_source(
         name="statement",
         source=Statement(
@@ -248,6 +300,12 @@ async def _exercise(  # noqa: PLR0915 - Keep the existing default transport fixt
         ),
     )
     model = await project.create_model(name="duties", kind=ModelKind.OBSERVED, description=_SCOPE)
+    if setting == "timeout":
+        with pytest.raises(InferenceError, match="timed out"):
+            _ = await model.extract_proposals(source_revisions=[source.revision])
+        assert attempts.count("decisions") == 1
+        assert not endpoint_requests
+        return
     if setting == "failed-fallback":
         with pytest.raises(InferenceError):
             _ = await model.extract_proposals(source_revisions=[source.revision])
@@ -283,7 +341,7 @@ async def _exercise(  # noqa: PLR0915 - Keep the existing default transport fixt
     for relationship in relationships:
         assert relationship.evidence
         assert (await project.get_evidence(evidence=relationship.evidence[0])).excerpt == text
-    if setting == "default":
+    if setting == "default" and retain:
         (path,) = (gateway.directory / draft.run_id.value).glob("*.json")
         audit = Audit.model_validate(_MAP.validate_json(path.read_bytes())["endpoint_decisions"])
         assert [route.reason for route in audit.routes] == [
@@ -298,7 +356,11 @@ async def _exercise(  # noqa: PLR0915 - Keep the existing default transport fixt
         assert (receipt.input_tokens, receipt.output_tokens) == (40, 8)
         assert audit.routes[0].endpoint_spans == ((0, 5), (15, 21))
         cfg = config.model_copy(
-            update={"model_gateway": replace(gateway, gateway=None, decisions_enabled=True)}
+            update={
+                "model_gateway": fixture_gateway(
+                    replace(gateway, gateway=None, decisions_enabled=True)
+                )
+            }
         )
         replay_project = await Client(actor="editor", config=cfg).get_project(name="routing")
         replay_model = await replay_project.get_model(name="duties")
@@ -360,8 +422,14 @@ def _classification(
     *, attempts: list[str], sent: list[dict[str, object]], setting: _Setting
 ) -> Callable[..., Awaitable[tuple[object, str | None]]]:
     async def classify(
-        *, body: JsonValue, api_key: str, timeout_seconds: float, client_request_id: str
+        *,
+        body: JsonValue,
+        api_key: str,
+        timeout_seconds: float,
+        client_request_id: str,
+        access: InferenceAccess,
     ) -> tuple[object, str | None]:
+        del access
         attempts.append("decisions")
         assert api_key == "fixture-key"
         assert client_request_id

@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, final
 
 from domain_kernel.shared.application.results.page import Page
 from domain_kernel.shared.application.results.page_cursor import PageCursor
+from domain_kernel.shared.domain.policies.limit_policy import page_limit
 from domain_kernel.shared.hashing import Hashing
 
 if TYPE_CHECKING:
@@ -27,8 +28,7 @@ class ReviewPagination:
     @staticmethod
     def after(*, cursor: PageCursor | None, key: str, limit: int) -> str:
         """Validate the page request and return its previous position."""
-        if type(limit) is not int or limit < 1:
-            raise ValueError("Page limit must be a positive integer")
+        _ = page_limit(value=limit)
         if cursor is None:
             return ""
         try:

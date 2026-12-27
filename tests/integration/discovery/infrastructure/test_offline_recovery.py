@@ -27,6 +27,7 @@ from tests.support.discovery.offline import (
     snapshot,
 )
 from tests.support.discovery.replay import Replay
+from tests.support.inference import fixture_gateway
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -49,7 +50,11 @@ async def test_completed_in_fresh_processes(
         script = Script()
         profile = "delivery"
         gateway = dk.LangGraphDiscoveryGateway(
-            directory=directory, profile=profile, gateway=script, evidence_bound=False
+            retain_responses=True,
+            directory=directory,
+            profile=profile,
+            gateway=fixture_gateway(script),
+            evidence_bound=False,
         )
         request, expected = await delivery(workspace=tmp_path, gateway=gateway)
         assert script.attempts == ["extract", "coverage", "verify"]
@@ -100,7 +105,11 @@ async def test_lookup_refusal_and_restoration(
     request, expected = await capture_lookup(original)
     recorder = Script(stop=True)
     gateway = dk.LangGraphDiscoveryGateway(
-        directory=original, profile="discovery-standards-v1", gateway=recorder, evidence_bound=False
+        retain_responses=True,
+        directory=original,
+        profile="discovery-standards-v1",
+        gateway=fixture_gateway(recorder),
+        evidence_bound=False,
     )
     directory = copy_checkpoints(original=original, directory=tmp_path / "isolated")
     await observe(
@@ -179,7 +188,11 @@ async def test_request_identity(
     request, expected = await capture_lookup(original)
     recorder = Script(stop=True)
     gateway = dk.LangGraphDiscoveryGateway(
-        directory=original, profile="discovery-standards-v1", gateway=recorder, evidence_bound=False
+        retain_responses=True,
+        directory=original,
+        profile="discovery-standards-v1",
+        gateway=fixture_gateway(recorder),
+        evidence_bound=False,
     )
     copy = copy_checkpoints(original=original, directory=tmp_path / "isolated")
     changes = {
@@ -232,7 +245,11 @@ async def test_journal_and_transposed_pointer(
 ) -> None:
     script = _TableAware()
     gateway = dk.LangGraphDiscoveryGateway(
-        directory=tmp_path / "source", profile="policy", gateway=script, evidence_bound=False
+        retain_responses=True,
+        directory=tmp_path / "source",
+        profile="policy",
+        gateway=fixture_gateway(script),
+        evidence_bound=False,
     )
     request = make_request(name="delivery", text=POLICY, scope="Delivery operations", arm="journal")
     saved = await gateway.generate(request=request)
@@ -241,7 +258,7 @@ async def test_journal_and_transposed_pointer(
     (first,) = [p for p in store.iterdir() if p.is_file()]
     table = replace(request, inputs=(replace(request.inputs[0], is_table=True),))
     baseline = _TableAware()
-    clean = replace(gateway, gateway=baseline, directory=tmp_path / "clean")
+    clean = replace(gateway, gateway=fixture_gateway(baseline), directory=tmp_path / "clean")
     empty = await clean.generate(request=table)
     assert empty != saved
     assert "delivery-time" not in empty.output_json
@@ -250,7 +267,7 @@ async def test_journal_and_transposed_pointer(
     assert script.attempts == ["extract", "coverage", "verify", *baseline.attempts]
     # Remove checkpoints from a separate copy to exercise the journal hit alone.
     journal = tmp_path / "journal"
-    journal.mkdir()
+    journal.mkdir(mode=0o700)
     _ = shutil.copy(gateway.directory / "stages.sqlite3", journal / "stages.sqlite3")
     script.stop = True
     assert await replace(gateway, directory=journal).generate(request=table) == empty
@@ -291,7 +308,11 @@ async def test_changed_request(
 ) -> None:
     script = Script()
     gateway = dk.LangGraphDiscoveryGateway(
-        directory=tmp_path / "source", profile="policy", gateway=script, evidence_bound=False
+        retain_responses=True,
+        directory=tmp_path / "source",
+        profile="policy",
+        gateway=fixture_gateway(script),
+        evidence_bound=False,
     )
     request, expected = await delivery(workspace=tmp_path, gateway=gateway)
     script.stop = True
@@ -354,14 +375,19 @@ async def test_changed_request(
 async def test_routing(tmp_path: Path, record_observation: Observations, *, multiple: bool) -> None:
     main, extract, verify = Script(), Script(), Script()
     routes = {
-        dk.DiscoveryStage.EXTRACT: dk.DiscoveryStageRoute(profile="paragraph", gateway=extract)
+        dk.DiscoveryStage.EXTRACT: dk.DiscoveryStageRoute(
+            profile="paragraph", gateway=fixture_gateway(extract)
+        )
     }
     if multiple:
-        routes[dk.DiscoveryStage.VERIFY] = dk.DiscoveryStageRoute(profile="review", gateway=verify)
+        routes[dk.DiscoveryStage.VERIFY] = dk.DiscoveryStageRoute(
+            profile="review", gateway=fixture_gateway(verify)
+        )
     source = dk.LangGraphDiscoveryGateway(
+        retain_responses=True,
         directory=tmp_path / "source",
         profile="main",
-        gateway=main,
+        gateway=fixture_gateway(main),
         evidence_bound=False,
         stage_routes=routes,
     )
@@ -439,12 +465,13 @@ async def test_active_route_refused_before_generation(
     predictions: list[tuple[str, list[str]]] = []
     detector = _hints(predictions)
     original = dk.LangGraphDiscoveryGateway(
+        retain_responses=True,
         directory=tmp_path / "original",
         profile="policy",
-        gateway=script,
+        gateway=fixture_gateway(script),
         mention_detector=detector,
         stage_routes={
-            stage: dk.DiscoveryStageRoute(gateway=script, profile=stage.value)
+            stage: dk.DiscoveryStageRoute(gateway=fixture_gateway(script), profile=stage.value)
             for stage in (dk.DiscoveryStage.EXTRACT, dk.DiscoveryStage.VERIFY)
         },
     )
@@ -454,7 +481,7 @@ async def test_active_route_refused_before_generation(
     before = snapshot(copy)
     isolated = OfflineRecovery.isolate(gateway=original, directory=copy)
     if route == "primary":
-        broken = replace(isolated, gateway=script)
+        broken = replace(isolated, gateway=fixture_gateway(script))
     elif route == "predictor":
         broken = replace(isolated, mention_detector=detector)
     else:
@@ -517,8 +544,9 @@ async def test_predictor_recovery_and_resumption(
     predict = detector.predict
     script = Script()
     gateway = dk.LangGraphDiscoveryGateway(
+        retain_responses=True,
         directory=tmp_path / "source",
-        gateway=script,
+        gateway=fixture_gateway(script),
         profile="mentions",
         decisions_enabled=False,
         mention_detector=detector,

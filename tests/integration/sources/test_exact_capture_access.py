@@ -27,7 +27,13 @@ from domain_kernel.shared.domain.codecs.record_codec import RecordCodec
 from domain_kernel.sources.application.capture_access import CaptureRepository
 from domain_kernel.sources.application.evidence_integrity import evidence_digest
 from domain_kernel.sources.application.service import Sources
+from domain_kernel.sources.infrastructure.filesystem_store import (
+    FilesystemArtifactStore,
+    FilesystemOriginalStore,
+)
 from tests.support.evidence_reader import OfflineResolver, ingest, leased_reading, prose, reading
+from tests.support.inference import fixture_gateway
+from tests.support.removal_restart import verify_in_fresh_process
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterator, Sequence
@@ -149,7 +155,7 @@ async def _mixed_captures(
         base_dir=tmp_path,
         readers=[FilesystemReader(name="inputs", root="inputs")],
         retention=Retention(extracted_text=True),
-        model_gateway=gateway,
+        model_gateway=fixture_gateway(gateway),
     )
     adapters = dk.ClientIntegrations(format_parsers={"pdf": _Parser()})
     client = dk.Client(actor="owner", config=config, integrations=adapters)
@@ -779,3 +785,193 @@ async def test_file_receipt_requires_its_exact_revision_and_empty_coverage(
         with pytest.raises(dk.DatabaseCompatibilityError):
             _ = await reader.create_project(name="forbidden")
         assert path.read_bytes() == before
+
+
+async def test_prohibited_copy_precedes_source_read_and_archive_is_removable(
+    tmp_path: Path,
+    database_backend: DatabaseBackend,
+) -> None:
+    fields = dk.ClientIntegrations(format_parsers={"pdf": _Parser()})
+    config = database_backend.config.model_copy(
+        update={"retention": dk.DataRetentionPolicy.confidential()}
+    )
+    private = await dk.Client(actor="owner", config=config, integrations=fields).create_project(
+        name="freight"
+    )
+    with pytest.raises(dk.RetentionDeniedError):
+        _ = await private.ingest_source(
+            name="unread",
+            source=dk.PDF(path="absent.pdf"),
+            retain_original=dk.CopyTo(store="artifacts"),
+        )
+    archive = database_backend.config.model_copy(
+        update={"retention": dk.DataRetentionPolicy.archive()}
+    )
+    project = await dk.Client(actor="owner", config=archive, integrations=fields).get_project(
+        name="freight"
+    )
+    source = tmp_path / "contract.pdf"
+    content = b"%PDF-1.7\n% freight-marker\n%%EOF"
+    _ = source.write_bytes(content)
+    result = await project.ingest_source(
+        name="guide", source=dk.PDF(path="contract.pdf", pages=[1])
+    )
+    source.unlink()
+    with pytest.raises(dk.RetentionDeniedError):
+        _ = await private.copy_source_original(
+            revision=result.revision, destination=dk.CopyTo(store="artifacts")
+        )
+
+    class NoReads:
+        def allows(self, *, access: dk.DataAccess) -> bool:
+            return access.action is not dk.DataAction.READ
+
+    restricted = await dk.Client(
+        actor="owner", config=archive, integrations=dk.ClientIntegrations(data_authority=NoReads())
+    ).get_project(name="freight")
+    with pytest.raises(dk.RetentionDeniedError):
+        _ = await restricted.get_evidence(evidence=result.evidence[0])
+    assert (await project.get_evidence(evidence=result.evidence[0])).excerpt == "Pin this output."
+    inventory = await project.inspect_retained_data(source_revision=result.revision)
+    copies = tuple(
+        item.reference
+        for item in inventory.items
+        if item.removal_capability is dk.RemovalCapability.REMOVABLE
+    )
+    assert dk.DataCategory.ORIGINAL in {ref.category for ref in copies}
+    plan = await project.plan_data_removal(targets=copies)
+    receipt = await project.remove_data(plan=plan, idempotency_key="remove-source")
+    assert receipt.verified
+    await verify_in_fresh_process(config=archive, project=project, actor="owner", receipt=receipt)
+    restart = await dk.Client(actor="owner", config=archive, integrations=fields).get_project(
+        name="freight"
+    )
+    assert (
+        await restart.get_source_revision(
+            source_id=result.source_id, revision_id=result.revision_id
+        )
+        == result.revision
+    )
+    assert await restart.verify_data_removal(removal_id=receipt.id) == receipt
+
+    def residual() -> bool:
+        return any(content in f.read_bytes() for f in tmp_path.rglob("*") if f.is_file())
+
+    assert not residual()
+    with pytest.raises(dk.EvidenceUnavailableError):
+        _ = await restart.get_evidence(evidence=result.evidence[0])
+
+
+async def test_removal_covers_every_acquisition_of_the_same_revision(tmp_path: Path) -> None:
+    config = dk.ClientConfiguration(base_dir=tmp_path, retention=dk.DataRetentionPolicy.archive())
+    adapters = dk.ClientIntegrations(format_parsers={"pdf": _Parser()})
+    client = dk.Client(actor="owner", config=config, integrations=adapters)
+    project = await client.create_project(name="freight")
+    _ = (tmp_path / "guide.pdf").write_bytes(b"%PDF-1.7\n% freight\n%%EOF")
+    first = await project.ingest_source(name="guide", source=dk.PDF(path="guide.pdf", pages=[1]))
+
+    async def plan() -> dk.RemovalPlan:
+        inventory = await project.inspect_retained_data(source_revision=first.revision)
+        return await project.plan_data_removal(
+            targets=[
+                i.reference
+                for i in inventory.items
+                if i.category in (dk.DataCategory.EXTRACTED_TEXT, dk.DataCategory.EVIDENCE_EXCERPT)
+            ]
+        )
+
+    initial = await plan()
+    second = await project.ingest_source_revision(
+        source_id=first.source_id, source=dk.PDF(path="guide.pdf")
+    )
+    assert first.revision == second.revision
+    workspace = tmp_path / ".domain-kernel/state.sqlite3"
+
+    def copies() -> list[tuple[str, bytes]]:
+        with closing(sqlite3.connect(database=workspace)) as connection:
+            rows: list[tuple[str, bytes]] = connection.execute(
+                "SELECT identity, data FROM dk_source_copy_intent ORDER BY rowid"
+            ).fetchall()
+            return rows
+
+    original, later = copies()
+    assert all(_Parser.text.encode() in data for _, data in (original, later))
+    with pytest.raises(dk.StaleStateError):
+        _ = await project.remove_data(plan=initial, idempotency_key="stale")
+    receipt = await project.remove_data(plan=await plan(), idempotency_key="remove")
+    assert receipt.verified
+    cleared = copies()
+    assert [key for key, _ in cleared] == [original[0], later[0]]
+    assert all(_Parser.text.encode() not in data for _, data in cleared)
+    await verify_in_fresh_process(config=config, project=project, actor="owner", receipt=receipt)
+
+    # Restoring only the later acquisition must invalidate the previous confirmation.
+    with closing(sqlite3.connect(database=workspace)) as db, db:
+        _ = db.execute(
+            "UPDATE dk_source_copy_intent SET data=? WHERE identity=?", (later[1], later[0])
+        )
+    check = await project.verify_data_removal(removal_id=receipt.id)
+    assert not check.verified
+    assert not check.unavailable
+
+
+async def test_authored_statement_is_independent_of_extracted_text(
+    database_backend: DatabaseBackend,
+) -> None:
+    class TextOnly:
+        def allows(self, *, access: dk.DataAccess) -> bool:
+            return (
+                access.action is not dk.DataAction.REMOVE
+                or access.category is dk.DataCategory.EXTRACTED_TEXT
+            )
+
+    config = database_backend.config.model_copy(
+        update={"retention": dk.DataRetentionPolicy.confidential()}
+    )
+    client = dk.Client(config=config, integrations=dk.ClientIntegrations(data_authority=TextOnly()))
+    project = await client.create_project(name="freight")
+    result = await project.ingest_source(
+        name="departure",
+        source=dk.Statement(
+            text="The ship departed Monday.",
+            speaker=dk.Person(id=dk.PersonId("author"), name="Ari", role="Owner"),
+            context="Ship schedule",
+            form=dk.StatementForm.QUOTATION,
+            intent=dk.StatementIntent.ASSERTION,
+        ),
+    )
+    items = (await project.inspect_retained_data(source_revision=result.revision)).items
+    assert dk.DataCategory.EXTRACTED_TEXT not in {i.category for i in items}
+    statement = next(i for i in items if i.category is dk.DataCategory.STATEMENT)
+    assert statement.removal_capability is dk.RemovalCapability.STRUCTURAL
+    with pytest.raises(dk.RetentionDeniedError):
+        _ = await project.plan_data_removal(targets=[statement.reference])
+    reopened = await dk.Client(config=config).get_project(name="freight")
+    view = await reopened.get_evidence(evidence=result.evidence[0])
+    assert view.excerpt == "The ship departed Monday."
+
+
+async def test_inspection_reports_composed_store_names_before_writing(tmp_path: Path) -> None:
+    client = dk.Client(
+        config=dk.ClientConfiguration(base_dir=tmp_path),
+        integrations=dk.ClientIntegrations(
+            format_parsers={"pdf": _Parser()},
+            original_stores={
+                "vault": FilesystemOriginalStore(name="vault", root=tmp_path / "vault")
+            },
+            artifact_stores={
+                "exports": FilesystemArtifactStore(name="exports", root=tmp_path / "published")
+            },
+        ),
+    )
+    locations = {r.category: r.locations for r in client.inspect_configuration().retention}
+    assert locations[dk.DataCategory.ORIGINAL] == ("artifacts", "vault")
+    assert locations[dk.DataCategory.EXPORT] == ("artifacts", "exports")
+    assert not await asyncio.to_thread(lambda: list(tmp_path.iterdir()))
+    _ = (tmp_path / "guide.pdf").write_bytes(b"%PDF-1.7\n% freight\n%%EOF")
+    project = await client.create_project(name="freight")
+    result = await project.ingest_source(
+        name="guide", source=dk.PDF(path="guide.pdf"), retain_original=dk.CopyTo(store="vault")
+    )
+    assert result.retained_original is not None
+    assert (tmp_path / "vault" / result.retained_original.artifact.key).is_file()

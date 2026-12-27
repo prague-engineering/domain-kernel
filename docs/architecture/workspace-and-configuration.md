@@ -364,7 +364,10 @@ client = Client(
 | Model gateway | `None` |
 | Reference-pack catalog | `None` |
 | Environment file | None |
-| Original-document retention | Disabled |
+| Original-document retention | On explicit request only |
+| Discovery guidance | Retained with the run when supplied |
+| Raw model requests and replies | Both off |
+| Managed inference destinations | None |
 | Extracted-content retention | Disabled |
 | Evidence-excerpt retention | Disabled |
 
@@ -393,13 +396,17 @@ records. Omit those arguments and empty evidence when constructing typed inputs.
 ### Configure inference
 
 AI-assisted discovery requires an application-provided model gateway.
+[Inspect storage and authorize the exact route](data-handling.md) before
+processing. The following example explicitly entrusts the entire request and
+transport to the application's own integration. Use the managed adapter when
+the SDK must check the final destination and content.
 
 ```python
-from domain_kernel import Client, ClientConfiguration
+from domain_kernel import Client, ClientConfiguration, HostManagedGateway
 
 client = Client(
     config=ClientConfiguration(
-        model_gateway=gateway,
+        model_gateway=HostManagedGateway(gateway=gateway, integration_id="company"),
     ),
 )
 ```
@@ -408,7 +415,7 @@ The application constructs and configures `gateway` before passing it to Domain 
 
 Manual authoring and deterministic modeling operations do not require a gateway.
 
-The `inference` configuration controls SDK timeout and retry policies. Provider selection, credentials, model selection and transport remain host responsibilities.
+The `inference` configuration limits destinations, timeout and retry policies. The host chooses the gateway and model, provides credentials and decides which content it may send.
 
 ### Configure readers and integrations
 
@@ -550,7 +557,7 @@ The model gateway is a runtime-only exception to serializable configuration.
 
 `ClientConfiguration.model_gateway` accepts a caller-owned `ModelGateway` instance or `None`.
 
-The SDK retains the exact gateway instance without copying, constructing or closing it.
+Configuration retains the supplied instance. At client construction, the SDK binds a private copy of each SDK adapter to the client policy. The application owns the lifetime of its extensions. A generation-only extension requires an explicit `HostManagedGateway` trust decision.
 
 The gateway is excluded from:
 

@@ -27,6 +27,7 @@ from tests.support.discovery.create_discovery_workspace import (
 from tests.support.discovery.handlers import traced_handlers
 from tests.support.discovery.lookup import lookup_claims
 from tests.support.discovery.v23_gateway import V23Gateway
+from tests.support.inference import CAPTURE_RESPONSES, fixture_gateway
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -40,7 +41,10 @@ async def test_models_review_the_same_source_independently(tmp_path: Path) -> No
     gateway = V23Gateway()
     first, revision = await create_discovery_workspace(path=tmp_path, gateway=gateway)
     other_client = Client(
-        actor="editor", config=ClientConfiguration(base_dir=tmp_path, model_gateway=gateway)
+        actor="editor",
+        config=ClientConfiguration(
+            retention=CAPTURE_RESPONSES, base_dir=tmp_path, model_gateway=fixture_gateway(gateway)
+        ),
     )
     project = await other_client.get_project(name="recruitment")
     second = await project.create_model(
@@ -163,8 +167,9 @@ async def test_staged_discovery_requires_quoted_evidence_and_replays(
 
     stages = Stages()
     gateway = LangGraphDiscoveryGateway(
+        retain_responses=True,
         evidence_bound=False,
-        gateway=stages,
+        gateway=fixture_gateway(stages),
         directory=tmp_path / "private",
         profile="test-v1",
         verification=verification,
@@ -202,6 +207,7 @@ async def test_staged_discovery_requires_quoted_evidence_and_replays(
     # A completed stage checkpoint can restore the same run even if its raw journal is archived.
     _ = (gateway.directory / "stages.sqlite3").rename(tmp_path / "archived.sqlite3")
     offline = LangGraphDiscoveryGateway(
+        retain_responses=True,
         evidence_bound=False,
         gateway=None,
         directory=gateway.directory,
@@ -257,8 +263,9 @@ async def test_endpoint_check_quarantines_a_true_sentence_with_the_wrong_target(
             return ModelResponse(output_json=json.dumps(data), model_id="local/test")
 
     graph = LangGraphDiscoveryGateway(
+        retain_responses=True,
         evidence_bound=False,
-        gateway=Gateway(),
+        gateway=fixture_gateway(Gateway()),
         directory=tmp_path / "graph",
         profile="example",
         verification="fields",
@@ -308,8 +315,9 @@ async def test_repaired_meaning_keeps_the_original_claim_identity(tmp_path: Path
 
     provider = Gateway()
     graph = LangGraphDiscoveryGateway(
+        retain_responses=True,
         evidence_bound=False,
-        gateway=provider,
+        gateway=fixture_gateway(provider),
         directory=tmp_path / "graph",
         profile="test",
         verification="fields",

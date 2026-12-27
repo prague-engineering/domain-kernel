@@ -16,6 +16,7 @@ from domain_kernel import (
 )
 from tests.support.discovery.create_discovery_workspace import create_discovery_workspace
 from tests.support.discovery.v23_gateway import V23Gateway
+from tests.support.inference import CAPTURE_RESPONSES, fixture_gateway
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -35,14 +36,17 @@ async def test_rejected_continuation_does_not_open_a_child_or_change_history(
 ) -> None:
     provider = V23Gateway()
     gateway = LangGraphDiscoveryGateway(
-        gateway=provider,
+        retain_responses=True,
+        gateway=fixture_gateway(provider),
         profile="fixture/parent",
         directory=tmp_path / "receipts",
         proposal_batching=True,
         resumable_omissions=True,
     )
     model, revision = await create_discovery_workspace(
-        path=tmp_path, gateway=gateway, config=database_backend.config
+        path=tmp_path,
+        gateway=gateway,
+        config=database_backend.config.model_copy(update={"retention": CAPTURE_RESPONSES}),
     )
     parent = await model.discover(sources=[revision])
     assert parent.status is RunStatus.NEEDS_REVIEW
@@ -57,7 +61,9 @@ async def test_rejected_continuation_does_not_open_a_child_or_change_history(
     requests = tuple(provider.requests)
 
     alternate = replace(gateway, profile="fixture/different") if change_profile else gateway
-    config = database_backend.config.model_copy(update={"model_gateway": alternate})
+    config = database_backend.config.model_copy(
+        update={"model_gateway": fixture_gateway(alternate)}
+    )
     reopened = await Client(actor="editor", config=config).get_project(name="recruitment")
     current = await reopened.get_model(name="locators")
     with pytest.raises(StaleStateError, match=reason):

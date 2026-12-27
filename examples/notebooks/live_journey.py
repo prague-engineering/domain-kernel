@@ -29,6 +29,7 @@ from domain_kernel import (
     EvidenceBasis,
     EvidenceWitness,
     Exclude,
+    HostManagedGateway,
     LiteLLMGateway,
     ModelGateway,
     ModelKind,
@@ -40,7 +41,12 @@ from domain_kernel import (
     WitnessRole,
 )
 from domain_kernel.configuration import FilesystemReader, InferencePolicy, Retention
-from examples.notebooks.live_campaign import DEFAULT_LEDGER, CampaignBudget, CampaignGateway
+from examples.notebooks.live_campaign import (
+    CAMPAIGN_ACCESS,
+    DEFAULT_LEDGER,
+    CampaignBudget,
+    CampaignGateway,
+)
 from examples.notebooks.live_discovery import official_api_key
 from examples.notebooks.originals import load_originals
 
@@ -281,6 +287,7 @@ async def integrated(
     gateway = ObservedGateway(
         upstream=CampaignGateway(
             gateway=LiteLLMGateway(
+                access=CAMPAIGN_ACCESS,
                 api_key=await asyncio.to_thread(official_api_key),
                 max_output_tokens=4096,
             ),
@@ -296,7 +303,7 @@ async def integrated(
             readers=[FilesystemReader(name="inputs", root=originals_root)],
             retention=Retention(extracted_text=True),
             inference=InferencePolicy(timeout_seconds=1200.0),
-            model_gateway=gateway,
+            model_gateway=HostManagedGateway(integration_id="campaign", gateway=gateway),
         )
         client = Client(
             actor="demo:operator",

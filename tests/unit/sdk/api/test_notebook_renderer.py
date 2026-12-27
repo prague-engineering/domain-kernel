@@ -106,15 +106,18 @@ def test_definition_page_is_bounded_and_keeps_the_cursor_private() -> None:
 
 
 def test_configuration_rendering_only_shows_the_selected_capability_summary(tmp_path: Path) -> None:
+    from dataclasses import replace  # noqa: PLC0415
+
+    from domain_kernel import Client, ClientConfiguration  # noqa: PLC0415
     from domain_kernel.diagnostics import (  # noqa: PLC0415
-        ConfigurationReport,
         ConfigurationSetting,
         ConfigurationSource,
         DatabaseInitialization,
     )
     from domain_kernel.notebook import render_notebook  # noqa: PLC0415
 
-    value = ConfigurationReport(
+    value = replace(
+        Client(config=ClientConfiguration(base_dir=tmp_path)).inspect_configuration(),
         source=ConfigurationSource.PYTHON,
         source_path=None,
         base_dir=tmp_path / "private-location",

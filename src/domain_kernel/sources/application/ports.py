@@ -215,6 +215,16 @@ class ReadableOriginalStore(Protocol):
         ...
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class RetainedPayloads:
+    """Versions of each independently retained source category, including recovery copies."""
+
+    shared_original: bool
+    text: str | None
+    excerpts: str | None
+    statement: str | None
+
+
 class SourceRepository(Protocol, metaclass=ABCMeta):
     """Persist immutable source revisions and guarded operation results."""
 
@@ -239,6 +249,18 @@ class SourceRepository(Protocol, metaclass=ABCMeta):
         cursor: PageCursor | None,
     ) -> Page[Source]:
         """Page through one project's exact sources."""
+
+    @abstractmethod
+    async def retained_payloads(self, *, revision: SourceRevision) -> RetainedPayloads:
+        """Return shared-original status and exact workspace payload versions."""
+        ...
+
+    @abstractmethod
+    async def remove_payloads(
+        self, *, revision: SourceRevision, text: bool, expected_version: str
+    ) -> None:
+        """Remove selected workspace content and its copy-intent aliases atomically."""
+        ...
 
     @abstractmethod
     async def revision(

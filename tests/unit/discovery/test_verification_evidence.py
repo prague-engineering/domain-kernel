@@ -19,6 +19,7 @@ from domain_kernel.discovery.application.schemas.claims.batch_result import Batc
 from domain_kernel.discovery.application.schemas.claims.claim import Claim
 from domain_kernel.discovery.infrastructure.langgraph.execution import _Execution
 from tests.support.discovery.make_request import make_request
+from tests.support.inference import fixture_gateway
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -68,7 +69,11 @@ def test_a_referenced_heading_must_belong_to_the_cited_revision(tmp_path: Path) 
     )
     engine = _Execution(
         config=LangGraphDiscoveryGateway(
-            evidence_bound=False, gateway=None, directory=tmp_path, profile="fixture"
+            retain_responses=True,
+            evidence_bound=False,
+            gateway=None,
+            directory=tmp_path,
+            profile="fixture",
         ),
         request=req,
     )
@@ -130,7 +135,11 @@ async def test_unusable_verifier_groups_recover_with_bounded_replay(
         name="source", text="Open the inlet. Close the outlet.", scope="", arm="review"
     )
     gateway = LangGraphDiscoveryGateway(
-        evidence_bound=False, gateway=Capped(), directory=tmp_path, profile="fixture"
+        retain_responses=True,
+        evidence_bound=False,
+        gateway=fixture_gateway(Capped()),
+        directory=tmp_path,
+        profile="fixture",
     )
     for provider in (gateway, replace(gateway, gateway=None)):
         engine = _Execution(config=provider, request=req)

@@ -67,6 +67,7 @@ from domain_kernel import (
     ContentHash,
     DoclingParser,
     DocumentSpan,
+    HostManagedGateway,
     IssueSeverity,
     ModelKind,
     ModelNotFoundError,
@@ -86,7 +87,7 @@ config = ClientConfiguration(
     base_dir=workspace,
     readers=[FilesystemReader(name="mortgage-documents", root=documents)],
     retention=Retention(extracted_text=True),
-    model_gateway=replay,
+    model_gateway=HostManagedGateway(integration_id="mortgage-replay", gateway=replay),
 )
 client = Client(
     actor=author,
@@ -710,24 +711,48 @@ print("SHACL · complete RDF record passes; missing cash to close fails")
 #
 # from domain_kernel import (
 #     PDF, Client, ClientConfiguration, ClientIntegrations, CompetencyQuestion,
-#     DoclingParser, LiteLLMGateway, ModelKind, ReaderLocation, SchemaDiscoveryOptions,
+#     DataAccess, DataAction, DataCategory, DataRetentionPolicy, DoclingParser,
+#     InferenceDestination, InferencePolicy, LiteLLMGateway, ModelKind,
+#     ReaderLocation, SchemaDiscoveryOptions,
 # )
-# from domain_kernel.configuration import FilesystemReader, Retention
+# from domain_kernel.configuration import FilesystemReader
 #
 # document = Path("/absolute/path/to/your-document.pdf")
 # actor = "tutorial:author"
+# os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
+# target = InferenceDestination(
+#     url="https://api.openai.com/v1/chat/completions",
+#     deployment=os.environ["DOMAIN_KERNEL_DISCOVERY_MODEL"],
+# )
+#
+#
+# class TutorialAuthority:
+#     # Only use this example with inputs approved in full for this one destination.
+#     def allows(self, *, access: DataAccess) -> bool:
+#         if access.category is DataCategory.MODEL_REQUEST:
+#             return (
+#                 access.action in (DataAction.PROCESS, DataAction.TRANSMIT)
+#                 and access.destination == target
+#                 and access.content is not None
+#             )
+#         return access.action in (DataAction.PROCESS, DataAction.RETAIN, DataAction.READ)
+#
+#
 # client = Client(
 #     actor=actor,
 #     config=ClientConfiguration(
 #         base_dir=Path("my-ontology-workspace").resolve(),
 #         readers=[FilesystemReader(name="my-documents", root=document.parent)],
-#         retention=Retention(extracted_text=True),
+#         retention=DataRetentionPolicy(extracted_text=True),
+#         inference=InferencePolicy(authorized_remote_destinations=(target,)),
 #         model_gateway=LiteLLMGateway(
-#             model=os.environ["DOMAIN_KERNEL_DISCOVERY_MODEL"],
+#             model=target.deployment,
 #             api_key=os.environ["OPENAI_API_KEY"],
 #         ),
 #     ),
-#     integrations=ClientIntegrations(format_parsers={"pdf": DoclingParser()}),
+#     integrations=ClientIntegrations(
+#         format_parsers={"pdf": DoclingParser()}, data_authority=TutorialAuthority()
+#     ),
 # )
 # project = await client.create_project(name="my-project")
 # model = await project.create_model(

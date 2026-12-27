@@ -18,6 +18,7 @@ from domain_kernel.discovery.application.results.truncated_response import Trunc
 from domain_kernel.discovery.application.schemas.claims.batch_result import BatchResult
 from domain_kernel.discovery.infrastructure.langgraph.execution import _Execution
 from tests.support.discovery.make_request import make_request
+from tests.support.inference import fixture_gateway
 
 _FIRST = "Hidhir Hasbiallah is a footballer."
 _SECOND = "He played for Gombak United."
@@ -79,7 +80,8 @@ async def test_truncated_extraction_keeps_adjacent_sentence_identity(tmp_path: P
     )
     engine = _Execution(
         config=LangGraphDiscoveryGateway(
-            gateway=_SplitProvider(),
+            retain_responses=True,
+            gateway=fixture_gateway(_SplitProvider()),
             directory=tmp_path,
             profile="fixture",
             preserve_split_context=True,

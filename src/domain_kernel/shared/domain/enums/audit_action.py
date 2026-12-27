@@ -15,6 +15,7 @@ class AuditAction(StrEnum):
     INGEST_SOURCE_REVISION = "ingest_source_revision"
     CAPTURE_SOURCE_MANIFEST = "capture_source_manifest"
     PROFILE_SOURCE = "profile_source"
+    REMOVE_RETAINED_DATA = "remove_retained_data"
     COPY_SOURCE_ORIGINAL = "copy_source_original"
     DISCOVER = "discover"
     EXTRACT_PROPOSALS = "extract_proposals"
