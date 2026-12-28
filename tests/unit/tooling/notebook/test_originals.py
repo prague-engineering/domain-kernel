@@ -82,6 +82,20 @@ def test_ontology_respects_retry_after_and_reopens_verified_file(
     assert publisher.requests == len(publisher.waits) + 1
 
 
+def test_download_mode_verifies_restored_ontology_without_contacting_publisher(
+    tmp_path: Path, publisher: _Publisher
+) -> None:
+    cached = tmp_path / "test.ttl"
+    _ = cached.write_bytes(_PAYLOAD)
+    inputs = originals.load_ontology_inputs(directory=tmp_path, group="ontologies", download=True)
+    assert inputs["test"].payload == _PAYLOAD
+
+    _ = cached.write_bytes(_PAYLOAD.swapcase())
+    with pytest.raises(ValueError, match="matching the acquisition manifest"):
+        _ = originals.load_ontology_inputs(directory=tmp_path, group="ontologies", download=True)
+    assert publisher.requests == 0
+
+
 def test_persistent_rate_limit_stops_without_a_partial_file(
     tmp_path: Path, publisher: _Publisher
 ) -> None:
