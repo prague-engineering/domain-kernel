@@ -81,7 +81,7 @@ jobs:
     needs: [candidate, security]
     if: always() && !cancelled() && needs.candidate.result == 'success'
     env:
-      DK107_PILLOW: ${{ needs.security.outputs.pillow }}
+      DK_PR153_PILLOW: ${{ needs.security.outputs.pillow }}
     runs-on: ubuntu-latest
     # Clean Debian userspace with no system JRE. The observer also checks bundled files.
     container: debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
@@ -156,7 +156,7 @@ jobs:
     name: Quality (Python ${{ matrix.python }})
     needs: [candidate, locked, independent, security]
     env:
-      DK107_PILLOW: ${{ needs.security.outputs.pillow }}
+      DK_PR153_PILLOW: ${{ needs.security.outputs.pillow }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
