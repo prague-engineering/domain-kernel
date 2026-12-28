@@ -592,3 +592,43 @@
 "WitnessRole" = { DIRECT = "'direct'", INFERENCE = "'inference'", QUALIFICATION = "'qualification'" }
 "Word" = { path = "str | Path | None = None", location = "ReaderLocation | None = None", expected_hash = "ContentHash | None = None", format = "derived Literal['word'] = 'word'" }
 "nested.DoclingParser" = { type = "derived Literal['docling'] = 'docling'", artifacts_path = "str | Path | None = None", ocr = "StrictBool = False", asr_model_path = "str | Path | None = None", xbrl_taxonomy_path = "str | Path | None = None" }
+
+# Evaluation case contracts (#88)
+"evaluation.Alternative" = { construction = "keywords", id = "AlternativeId", slots = "Sequence[EmissionSlot]", assignments = "Sequence[Assignment]" }
+"evaluation.AlternativeId" = { construction = "positional", value = "str" }
+"evaluation.Assignment" = { construction = "keywords", observable = "ObservableId", slot = "SlotId", role = "str" }
+"evaluation.BoundExpectations" = { construction = "keywords", case_id = "CaseId", expectations = "Expectations", format = "derived Literal['evaluation.key.v1'] = 'evaluation.key.v1'" }
+"evaluation.CaseId" = { construction = "positional", value = "str" }
+"evaluation.CaseQuestion" = { construction = "keywords", id = "QuestionId", text = "str" }
+"evaluation.CaseSource" = { construction = "keywords", pin = "SourcePin", rights = "str", license = "str", permissions = "Sequence[str]" }
+"evaluation.Delivery" = { DELIVERED = "'delivered'", ABSTAINED = "'abstained'", MISSING = "'missing'" }
+"evaluation.EmissionInventory" = { construction = "keywords", delivery = "Delivery", kinds = "Sequence[DefinitionKind]", format = "derived Literal['evaluation.emissions.v1'] = 'evaluation.emissions.v1'" }
+"evaluation.EmissionSlot" = { construction = "keywords", id = "SlotId", kind = "DefinitionKind", body = "DefinitionBody | None = None" }
+"evaluation.EvaluationCase" = { construction = "keywords", id = "CaseId", family = "FamilyId", ancestry = "Sequence[CaseId]", split = "Split", track = "Track", sources = "Sequence[CaseSource]", parser = "Parser", questions = "Sequence[CaseQuestion]", context = "Sequence[str]", format = "derived Literal['evaluation.case.v1'] = 'evaluation.case.v1'" }
+"evaluation.EvaluationFiles" = { construction = "keywords", directory = "Path" }
+"evaluation.EvaluationInventory" = { construction = "keywords", cases = "Sequence[PreparedCase]", keys = "Sequence[BoundExpectations]", manifests = "Sequence[ScoringManifest]" }
+"evaluation.ExecutionInput" = { construction = "keywords", sources = "Sequence[str]", parser = "Parser", questions = "Sequence[str]", context = "Sequence[str]", format = "derived Literal['evaluation.input.v1'] = 'evaluation.input.v1'" }
+"evaluation.Expectations" = { construction = "keywords", required = "Sequence[Observable]", alternatives = "Sequence[Alternative]", probes = "Sequence[Probe]", rubric = "Rubric", outcome = "Outcome = Outcome.FACTS", out_of_scope = "Sequence[ObservableId] = ()", format = "derived Literal['evaluation.expectations.v1'] = 'evaluation.expectations.v1'" }
+"evaluation.FamilyId" = { construction = "positional", value = "str" }
+"evaluation.Locator" = { construction = "keywords", pin = "SourcePin", capture = "EvidenceCaptureId", line = "int", span = "DocumentSpan" }
+"evaluation.Observable" = { construction = "keywords", id = "ObservableId", question = "QuestionId", meaning = "str", source_role = "str", model_role = "str", witnesses = "Sequence[WitnessGroup]", qualifications = "Sequence[str] = ()", exclusions = "Sequence[str] = ()", conflicts = "Sequence[str] = ()", ambiguities = "Sequence[str] = ()", severity = "Severity = Severity.ERROR" }
+"evaluation.ObservableId" = { construction = "positional", value = "str" }
+"evaluation.Outcome" = { FACTS = "'facts'", ABSTENTION = "'abstention'" }
+"evaluation.Parser" = { construction = "keywords", separator = "Literal['\\n', '\\r\\n'] = '\\n'", format = "derived Literal['utf8-lines-v1'] = 'utf8-lines-v1'" }
+"evaluation.PreparedCase" = { construction = "keywords", case = "EvaluationCase", input = "ExecutionInput" }
+"evaluation.Probe" = { construction = "keywords", id = "ProbeId", kind = "ProbeKind", question = "QuestionId", detail = "str", roles = "Sequence[ObservableId] = ()", severity = "Severity = Severity.ERROR" }
+"evaluation.ProbeId" = { construction = "positional", value = "str" }
+"evaluation.ProbeKind" = { MUST_DIFFER = "'must_differ'", MUST_CO_REFER = "'must_co_refer'", FORBID_JOIN = "'forbid_join'", FORBID_EQUALITY = "'forbid_equality'", FORBID_CARDINALITY = "'forbid_cardinality'", FORBID_ASSERTION = "'forbid_assertion'", REQUIRE_UNCERTAINTY = "'require_uncertainty'" }
+"evaluation.Rubric" = { construction = "keywords", id = "RubricId", description = "str", selection = "Selection = Selection.WHOLE_CASE", recall = "derived Literal['distinct_required_only'] = 'distinct_required_only'" }
+"evaluation.RubricId" = { construction = "positional", value = "str" }
+"evaluation.ScoringManifest" = { construction = "keywords", case_id = "CaseId", case_revision = "ContentHash", input_digest = "ContentHash", expectation_digest = "ContentHash", rubric_digest = "ContentHash", format = "derived Literal['evaluation.manifest.v1'] = 'evaluation.manifest.v1'" }
+"evaluation.Selection" = { WHOLE_CASE = "'whole_case'", BLIND_ADJUDICATION = "'blind_adjudication'" }
+"evaluation.Severity" = { ERROR = "'error'", WARNING = "'warning'" }
+"evaluation.SlotId" = { construction = "positional", value = "str" }
+"evaluation.SourceBindings" = { alias = "Mapping[SourcePin, bytes | SourceResolver]" }
+"evaluation.SourcePin" = { construction = "keywords", source = "SourceId", revision = "SourceRevisionId" }
+"evaluation.SourceResolver" = { protocol = "runtime_checkable" }
+"evaluation.Split" = { DEVELOPMENT = "'development'", VALIDATION = "'validation'", REGRESSION = "'regression'", PROTECTED = "'protected'" }
+"evaluation.Track" = { COMMON = "'common'", SPECIALIST = "'specialist'" }
+"evaluation.WitnessGroup" = { construction = "keywords", id = "WitnessGroupId", members = "Sequence[Locator]" }
+"evaluation.WitnessGroupId" = { construction = "positional", value = "str" }

@@ -10,34 +10,21 @@ from domain_kernel.discovery.application.policies.proposal_context_policy import
 from domain_kernel.discovery.application.policies.proposal_member_policy import ProposalMemberPolicy
 from domain_kernel.discovery.domain.errors.proposal_validation_error import ProposalValidationError
 from domain_kernel.discovery.domain.value_objects.proposal_scope import ProposalScope
-from domain_kernel.modeling.domain.identifiers.definition_id import DefinitionId
 from domain_kernel.reference_packs.domain.identifiers.reference_definition_id import (
     ReferenceDefinitionId,
 )
 from domain_kernel.shared.diagnostics.issue import Issue
-from domain_kernel.shared.domain.enums.collection_kind import CollectionKind
-from domain_kernel.shared.domain.enums.data_type import DataType
-from domain_kernel.shared.domain.enums.value_set_membership import ValueSetMembership
+from domain_kernel.shared.domain.policies.shape_binding_policy import ShapeBindingPolicy
 from domain_kernel.shared.domain.policies.shape_graph_validation_policy import (
     ShapeGraphValidationPolicy,
 )
 from domain_kernel.shared.domain.value_objects.attribution_selector import digest
-from domain_kernel.shared.domain.value_objects.business_decision_definition import (
-    BusinessDecisionDefinition,
-)
-from domain_kernel.shared.domain.value_objects.concept_definition import ConceptDefinition
 from domain_kernel.shared.domain.value_objects.ontology_module_definition import (
     OntologyModuleDefinition,
-)
-from domain_kernel.shared.domain.value_objects.pinned_definition_reference import (
-    PinnedDefinitionReference,
 )
 from domain_kernel.shared.domain.value_objects.process_definition import ProcessDefinition
 from domain_kernel.shared.domain.value_objects.relationship_definition import RelationshipDefinition
 from domain_kernel.shared.domain.value_objects.rule_definition import RuleDefinition
-from domain_kernel.shared.domain.value_objects.scalar_value_type import ScalarValueType
-from domain_kernel.shared.domain.value_objects.value_set_definition import ValueSetDefinition
-from domain_kernel.shared.domain.value_objects.value_set_type import ValueSetType
 
 if TYPE_CHECKING:
     from domain_kernel.discovery.domain.value_objects.discovery_context import DiscoveryContext
@@ -45,7 +32,6 @@ if TYPE_CHECKING:
     from domain_kernel.discovery.domain.value_objects.proposal_member import ProposalMember
     from domain_kernel.shared.domain.types.definition_body import DefinitionBody
     from domain_kernel.shared.domain.types.definition_reference import DefinitionReference
-    from domain_kernel.shared.domain.value_objects.cardinality_rule import CardinalityRule
     from domain_kernel.shared.identifiers.content_hash import ContentHash
 
 
@@ -128,7 +114,7 @@ class ProposalGraphPolicy:
         if (
             isinstance(body, RuleDefinition)
             and body.cardinality is not None
-            and not ProposalGraphPolicy._valid_rule(rule=body.cardinality, bodies=bodies)
+            and not ShapeBindingPolicy.valid_rule(rule=body.cardinality, bodies=bodies)
         ):
             raise ProposalValidationError(
                 issue=Issue(
@@ -143,15 +129,9 @@ class ProposalGraphPolicy:
         *, index: int, process: ProcessDefinition, bodies: dict[DefinitionReference, DefinitionBody]
     ) -> None:
         """Share a symbolic guard only with a referenced decision declaring that condition."""
-        decisions = {a.decision_id for a in process.activities if a.decision_id is not None}
-        bindings = [
-            condition
-            for ref in decisions
-            if isinstance(table := bodies[ref], BusinessDecisionDefinition)
-            for condition in table.conditions
-        ]
+        owners = ShapeBindingPolicy.guard_owners(process=process, bodies=bodies)
         for position, guard in enumerate(process.conditions):
-            if guard.input_ids and bindings.count(guard) != 1:
+            if guard.input_ids and owners.get(guard.id) is None:
                 raise ProposalValidationError(
                     issue=Issue(
                         code="unbound_condition",
@@ -167,66 +147,3 @@ class ProposalGraphPolicy:
                         message="Bind symbolic inputs to one exact referenced decision condition.",
                     )
                 )
-
-    @staticmethod
-    def _valid_rule(
-        *, rule: CardinalityRule, bodies: dict[DefinitionReference, DefinitionBody]
-    ) -> bool:
-        """Bind a count rule to its directed source and compatible single scalar field."""
-        relation = bodies[rule.relationship]
-        focus = bodies[rule.focus]
-        if not isinstance(relation, RelationshipDefinition) or not isinstance(
-            focus, ConceptDefinition
-        ):
-            return False
-        source = relation.source_concept_id
-        if (
-            isinstance(rule.relationship, PinnedDefinitionReference)
-            and isinstance(rule.focus, PinnedDefinitionReference)
-            and source == rule.focus.definition_id
-            and rule.relationship.model == rule.focus.model
-        ):
-            source = rule.focus
-        if source != rule.focus:
-            return False
-        when = rule.when
-        if when is None:
-            return True
-        field = next((a for a in focus.attributes if a.id == when.attribute), None)
-        if field is None or field.collection is not CollectionKind.SINGLE:
-            return False
-        if isinstance(field.value_type, ValueSetType):
-            return type(when.value) is str and ProposalGraphPolicy._valid_code(
-                owner=rule.focus, target=field.value_type.value_set, code=when.value, bodies=bodies
-            )
-        kinds = {DataType.INTEGER: int, DataType.BOOLEAN: bool, DataType.STRING: str}
-        return isinstance(field.value_type, ScalarValueType) and type(when.value) is kinds.get(
-            field.value_type.data_type
-        )
-
-    @staticmethod
-    def _valid_code(
-        *,
-        owner: DefinitionReference,
-        target: DefinitionReference,
-        code: str,
-        bodies: dict[DefinitionReference, DefinitionBody],
-    ) -> bool:
-        """Resolve a dependency's local vocabulary in its own exact model version."""
-        if isinstance(owner, PinnedDefinitionReference) and isinstance(target, DefinitionId):
-            vocabulary = next(
-                (
-                    body
-                    for pin, body in bodies.items()
-                    if isinstance(pin, PinnedDefinitionReference)
-                    and pin.model == owner.model
-                    and pin.definition_id == target
-                ),
-                None,
-            )
-        else:
-            vocabulary = bodies.get(target)
-        return isinstance(vocabulary, ValueSetDefinition) and (
-            vocabulary.membership is ValueSetMembership.OPEN
-            or any(member.code.value == code for member in vocabulary.members)
-        )

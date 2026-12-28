@@ -284,6 +284,77 @@ For example, if a mapping cannot distinguish a missing collection from a present
 
 See [bundles and interoperability](bundles-and-interoperability.md).
 
+### Preparing evaluation cases
+
+The [orders-07 consumer](../../development/public_api/consumers/evaluation.py)
+shows the checked alpha API. Order 27 has a promise for 12 May and a receipt
+on 15 May. The next receipt belongs to order 72. All three lines reach the
+reader. Only the private key identifies the two passages needed for the join.
+
+```python
+from domain_kernel import evaluation
+
+prepared = await case.prepare(bindings=host_sources)
+private = expectations.bind(case=prepared)
+manifest = private.manifest(case=prepared)
+request = prepared.input.serialize()
+```
+
+The host maps each `SourcePin` to exact bytes or a trusted asynchronous
+resolver. Grant a specific source ID and full SHA-256 revision. The SDK
+[checks every grant](../../src/domain_kernel/_evaluation/application/cases.py)
+before the first lookup. Recorded rights, licenses and permissions survive
+each case revision and cannot grant access. Bindings stay in the host.
+
+Version 1 handles UTF-8 text with an explicit LF or CRLF separator. Source
+order, exact text, competency question order and approved context are public.
+The parser preserves newlines. References in the reader input are positional.
+Keep secrets out of the permitted text. Hand only `prepared.input` to a
+reader. This limits the supplied data. The host still controls filesystem,
+credentials and process isolation.
+
+Use `prepared.locate(pin=pin, line=1)` to turn a one-based label into a
+half-open Unicode code point span excluding the separator. The capture binds
+the pin and parser. Binding recomputes each span, including on repeated
+text. A witness group requires every member. Separate groups express
+independent sufficient alternatives. The [evidence checks](../../tests/unit/evaluation/test_evidence.py)
+exercise capture and record mismatches separately.
+
+Define shared observables and probes once. An attribute representation
+requires one order concept. An event representation can require three
+concepts and two relationships for the same three observables. Each
+[alternative](../../src/domain_kernel/_evaluation/domain/alternatives.py)
+assigns every observable and every required slot. For detailed expectations
+use SDK definition bodies. Local definition references use the author’s
+slot names. Supply all referenced bodies and ontology closures in that
+alternative. Independent declarations normalize together, including local
+attribute references. Decision rule order remains significant.
+
+The rubric specifies one complete mapping or blind adjudication. Actual
+emissions retain extra and duplicate occurrences by kind. Neither increases
+required recall. Explicit abstention can satisfy a negative case with no
+positive denominator. Missing output and delivered empty output remain
+distinct. Semantic matching, scoring and execution belong to later operations.
+
+[Validate the inventory](../../src/domain_kernel/_evaluation/application/inventory.py)
+before use. Include all parent cases, keys and manifests. Give repeats and
+translations their own IDs with parent links. A family has one allocation
+across tracks. A reused source ID or revision cannot cross families in this
+inventory. Hosts must record other known ancestry and establish independence.
+
+Canonical UTF-8 JSON uses the SDK's closed record shapes, a separate version
+tag per artifact, a 16 MiB limit and at most 64 nesting levels. Keep the case,
+input, bound key and scoring manifest separately. Use `deserialize` with the
+expected hash, reconstruct `PreparedCase(case=case, input=reader)` and
+recheck the manifest before trusting a reopened key. Changing only a key
+updates the grading association and leaves the input bytes intact.
+
+[EvaluationFiles](../../src/domain_kernel/_evaluation/infrastructure/files.py)
+publishes by digest through an atomic hard link in a trusted local directory.
+An identical retry succeeds. A conflicting file stays untouched. Use separate
+host-controlled locations for private and reader material. The SDK provides
+no retention service and never rewrites older results.
+
 ### Evidence of implementation
 
 Documentation, diagrams and examples explain intended behaviour. They do not establish runtime correctness.

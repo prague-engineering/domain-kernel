@@ -6,7 +6,7 @@ import runpy
 import sys
 from inspect import getattr_static
 from pathlib import Path
-from types import CodeType
+from types import CodeType, ModuleType
 from typing import TYPE_CHECKING, Final
 
 if TYPE_CHECKING:
@@ -58,6 +58,9 @@ class ScenarioProbe:
         # Resolve only after execution so observing a consumer cannot trigger lazy imports.
         owner, _, member = operation.partition(".")
         target: object = getattr(sys.modules.get("domain_kernel"), owner, None)
+        if isinstance(target, ModuleType) and member:
+            owner, _, member = member.partition(".")
+            target = getattr(target, owner, None)
         receiver: type[object] | None = None
         if isinstance(target, type):
             member = member or "__init__"

@@ -1,0 +1,1 @@
+{"context":["PO means purchase order."],"format":"evaluation.input.v1","parser":{"format":"utf8-lines-v1","separator":"\n"},"questions":["Which dates can a buyer compare for one order?"],"sources":["PO 27 promises delivery on 12 May.","PO 27 arrived on 15 May.\nPO 72 arrived on 11 May."]}

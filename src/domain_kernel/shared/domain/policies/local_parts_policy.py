@@ -7,6 +7,7 @@ from itertools import count
 from typing import TYPE_CHECKING, final
 from uuid import uuid4
 
+from domain_kernel.modeling.domain.identifiers.condition_id import ConditionId
 from domain_kernel.shared.domain.codecs.record_restoration import RecordRestoration
 from domain_kernel.shared.domain.policies.shape_traversal_policy import ShapeTraversalPolicy
 from domain_kernel.shared.domain.types.definition_reference import DefinitionReference
@@ -39,13 +40,23 @@ class LocalPartsPolicy:
     @staticmethod
     def copy_local_parts(*, body: DefinitionBody) -> DefinitionBody:
         """Remint owner-local parts and keep all local references to those parts."""
-        return LocalPartsPolicy._with_parts(body=body, next_id=lambda: uuid4().hex)
+        return LocalPartsPolicy._with_parts(body=body, next_id=lambda _: uuid4().hex)
 
     @staticmethod
-    def normalize_local_parts(*, body: DefinitionBody) -> DefinitionBody:
+    def normalize_local_parts(
+        *, body: DefinitionBody, condition_ids: Mapping[ConditionId, ConditionId] | None = None
+    ) -> DefinitionBody:
         """Compare deterministic structure after removing newly minted child identities."""
         positions = count()
-        return LocalPartsPolicy._with_parts(body=body, next_id=lambda: f"part-{next(positions)}")
+
+        def next_id(original: OpaqueIdentifier) -> str:
+            # Reserve the local position even when a shared guard has a graph-wide identity.
+            position = next(positions)
+            if isinstance(original, ConditionId) and condition_ids and original in condition_ids:
+                return condition_ids[original].value
+            return f"part-{position}"
+
+        return LocalPartsPolicy._with_parts(body=body, next_id=next_id)
 
     @staticmethod
     def copy_shape_bodies[RefT: DefinitionReference](
@@ -74,10 +85,14 @@ class LocalPartsPolicy:
         *,
         bodies: Mapping[RefT, DefinitionBody],
         replacements: Mapping[DefinitionReference, DefinitionReference],
+        condition_ids: Mapping[RefT, Mapping[ConditionId, ConditionId]] | None = None,
     ) -> dict[RefT, DefinitionBody]:
         """Normalize linked local parts while comparing two exact model scopes."""
         normalized = {
-            key: LocalPartsPolicy.normalize_local_parts(body=body) for key, body in bodies.items()
+            key: LocalPartsPolicy.normalize_local_parts(
+                body=body, condition_ids=condition_ids.get(key) if condition_ids else None
+            )
+            for key, body in bodies.items()
         }
 
         return LocalPartsPolicy._rewrite_shape_bodies(
@@ -88,7 +103,7 @@ class LocalPartsPolicy:
         )
 
     @staticmethod
-    def _part[T](*, value: T, next_id: Callable[[], str], **edges: object) -> T:
+    def _part[T](*, value: T, next_id: Callable[[OpaqueIdentifier], str], **edges: object) -> T:
         """Copy a local part with a replacement identity and any rewritten links."""
         if not is_dataclass(value):
             raise TypeError("Use a declared local part record")
@@ -101,7 +116,7 @@ class LocalPartsPolicy:
             raise TypeError("Use a nominal local part identity")
 
         attributes.update(edges)
-        attributes["id"] = type(identifier)(value=next_id())
+        attributes["id"] = type(identifier)(value=next_id(identifier))
 
         record = type(value)
         copied = RecordRestoration.construct_record(record=record, attributes=attributes)
@@ -111,7 +126,9 @@ class LocalPartsPolicy:
         return copied
 
     @staticmethod
-    def _process(*, body: ProcessDefinition, next_id: Callable[[], str]) -> ProcessDefinition:
+    def _process(
+        *, body: ProcessDefinition, next_id: Callable[[OpaqueIdentifier], str]
+    ) -> ProcessDefinition:
         """Rewrite all process-local identities and the edges that refer to them."""
         roles = {
             item.id: LocalPartsPolicy._part(value=item, next_id=next_id) for item in body.roles
@@ -166,7 +183,7 @@ class LocalPartsPolicy:
     def _decision(
         *,
         body: BusinessDecisionDefinition,
-        next_id: Callable[[], str],
+        next_id: Callable[[OpaqueIdentifier], str],
     ) -> BusinessDecisionDefinition:
         """Rewrite decision-local identities and the rules that pin their outputs."""
         conditions = {
@@ -189,7 +206,7 @@ class LocalPartsPolicy:
     def _fields(
         *,
         body: ConceptDefinition | StructuredValueDefinition,
-        next_id: Callable[[], str],
+        next_id: Callable[[OpaqueIdentifier], str],
     ) -> DefinitionBody:
         """Rewrite local attribute and key identities together with their links."""
         attributes = {
@@ -222,7 +239,9 @@ class LocalPartsPolicy:
         return replace(body, attributes=copied, quantity=quantity)
 
     @staticmethod
-    def _with_parts(*, body: DefinitionBody, next_id: Callable[[], str]) -> DefinitionBody:
+    def _with_parts(
+        *, body: DefinitionBody, next_id: Callable[[OpaqueIdentifier], str]
+    ) -> DefinitionBody:
         """Apply the identity policy to the body type that owns the local parts."""
         if isinstance(body, (ConceptDefinition, StructuredValueDefinition)):
             return LocalPartsPolicy._fields(body=body, next_id=next_id)

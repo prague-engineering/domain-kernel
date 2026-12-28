@@ -97,6 +97,31 @@ class ReferenceDocumentation(BaseModel):
     symbols: list[SymbolDocumentation]
 
 
+def _namespace(*, name: str, index: Source, contract: Contract, root: Path) -> SymbolDocumentation:
+    path = index.namespaces[name]
+    declarations = index.exports(name)
+    members: list[FieldDocumentation] = []
+    for key in declarations:
+        fields = contract.values[key]
+        signature = ", ".join(
+            f"{field}: {value}" for field, value in fields.items() if field != "construction"
+        )
+        members.append(FieldDocumentation(name=key, annotation=signature))
+    return SymbolDocumentation(
+        name=name,
+        kind="module",
+        signature=f"from domain_kernel import {name}",
+        description=ast.get_docstring(ast.parse(path.read_text())) or "",
+        source=path.relative_to(root).as_posix(),
+        line=1,
+        fields=[],
+        members=members,
+        status=contract.names[name],
+        extras=[],
+        methods=_methods(name=name, contract=contract),
+    )
+
+
 def reference(*, root: Path) -> ReferenceDocumentation:
     """Read public exports without executing source or planned interface examples."""
     verify(root=root)
@@ -104,6 +129,9 @@ def reference(*, root: Path) -> ReferenceDocumentation:
     index = Source(root=root)
     symbols: list[SymbolDocumentation] = []
     for name in index.names:
+        if name in index.namespaces:
+            symbols.append(_namespace(name=name, index=index, contract=contract, root=root))
+            continue
         source, node = index.declaration(path=index.entry, name=name)
         fields, members, initializer = _details(index=index, path=source, node=node)
         if isinstance(node, ast.TypeAlias):
