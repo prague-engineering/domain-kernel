@@ -7,7 +7,7 @@ Releases are built from protected Git tags and include reproducible Python distr
 **Prerequisites**
 
 - Python 3.13 and 3.14
-- [uv](https://docs.astral.sh/uv/) 0.13.7
+- [uv](https://docs.astral.sh/uv/) 0.14.0
 - GitHub CLI (`gh`) with the required repository permissions
 - A POSIX-compatible shell
 

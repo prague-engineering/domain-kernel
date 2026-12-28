@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterable
 
 ROOT: Final = Path(__file__).resolve().parents[2]
+UV_VERSION: Final = "0.14.0"
 PYTHONS: Final = ("3.13", "3.14")
 EXTRAS: Final = (
     "documents",

@@ -313,6 +313,7 @@
     "test_incomplete_control_evidence_blocks_all_rows[missing]",
     "test_incomplete_control_evidence_blocks_all_rows[partial]",
     "test_independent_rows_cover_the_approved_combinations",
+    "test_independent_installer_uses_the_bundled_build_backend",
     "test_java_bundled_below_a_package_is_rejected",
     "test_missing_raw_checkpoint_measurement_is_rejected",
     "test_missing_route_observation_blocks_a_passing_test",

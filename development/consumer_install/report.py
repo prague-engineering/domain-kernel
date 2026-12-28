@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field, TypeAdapter
 from development.consumer_install.audit import RegistryFile
 from development.consumer_install.installation_evidence import check_installation
 from development.consumer_install.inventory import Inventory, ResolverLog, Selection
-from development.consumer_install.matrix import PYTHONS, ROOT, ConsumerMatrix
+from development.consumer_install.matrix import PYTHONS, ROOT, UV_VERSION, ConsumerMatrix
 from development.consumer_install.measurements import verify_measurements
 from development.consumer_install.pillow import PillowException
 from development.consumer_install.policy import DependencyPolicy
@@ -102,8 +102,9 @@ class RowResult(BaseModel):
         if self.system != "Linux":
             msg = f"Linux qualification requires Linux reports. Received {self.system}."
             raise ValueError(msg)
-        if self.resolver != "uv 0.13.7":
-            raise ValueError("Repeat the installation with uv 0.13.7")
+        if self.resolver != f"uv {UV_VERSION}":
+            msg = f"Repeat the installation with uv {UV_VERSION}"
+            raise ValueError(msg)
         if self.revision != source or self.digests != digests:
             raise ValueError("Mismatched build identity. Use the same revision and artifact pair.")
         if (self.profile, self.python, self.extras, self.artifact) != (
@@ -251,8 +252,9 @@ def _verify_suite(*, path: Path, result: RowResult, inventory: Inventory) -> Non
 
 def check_evidence(*, path: Path, row: InstallationRow, result: RowResult) -> None:
     """Reconcile the raw measurements both on production and on independent review."""
-    if result.resolver != "uv 0.13.7":
-        raise ValueError("Repeat the installation with uv 0.13.7")
+    if result.resolver != f"uv {UV_VERSION}":
+        msg = f"Repeat the installation with uv {UV_VERSION}"
+        raise ValueError(msg)
     files = evidence_files(row)
     if not files.issubset(result.evidence):
         raise ValueError("Missing mandatory evidence")
