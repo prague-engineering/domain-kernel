@@ -54,6 +54,33 @@ in the original checkout.
 See [independent sign-off](#final-independent-sign-off), [acceptance controls](#acceptance-controls),
 [verification runs](#verification-runs) and [individual observations](#requirement-observations).
 
+## Temporary Pillow disposition for PR #159
+
+On 28 December 2026 the maintainer authorized the same limits as
+[#158](dk1-016-evaluation-cases.md#temporary-pillow-disposition-for-pr-158)
+if the audit failed again. The [first locked audit](https://github.com/prague-engineering/domain-kernel/actions/runs/52252408422/job/161586550625)
+reported only [GHSA-rr9w-vmjp-9cg9](https://github.com/advisories/GHSA-rr9w-vmjp-9cg9).
+The [OSV record](https://osv.dev/vulnerability/GHSA-rr9w-vmjp-9cg9) was unchanged
+and listed no fix. [PyPI](https://pypi.org/project/pillow/) still listed
+Pillow 13.0.0 as the latest release. Controlled CI inputs allow testing
+to continue while the ImageMath process crash risk remains.
+
+The [locked audit](../../development/audit_locked.sh) covers only SDK 0.1.0a1
+on the same-repository branch `feat/89-evaluation-scoring` in
+[#159](https://github.com/prague-engineering/domain-kernel/pull/159) against
+`main` at `e37cec72227b5a8388a66f4800139fcec2527aa3` and the first CI
+attempt on its confirmed merge from that base. The
+[installation checks](../../development/consumer_install/pillow.py) require
+approval from the audit for the same revision. Only transitive Pillow
+13.0.0 in the six existing document profiles qualifies. The reports retain
+the finding. Other findings still block and the seven-day cooldown remains.
+
+The [scope tests](../../tests/unit/tooling/test_pillow_exception.py) verify
+approval and refusal. Missing evidence, an advisory change, a newer release
+or 7 January 2027 at 00:00 UTC ends this exception, whichever comes first.
+Remove it and repeat both audits when ordinary enforcement resumes.
+This CI change is separate from the scoring revisions reviewed below.
+
 ## Reference observations
 
 All inputs are synthetic or existing development fixtures. No live reader,
