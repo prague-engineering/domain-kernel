@@ -123,6 +123,13 @@ pipeline = "core"
 "Project.get_source" = "await(*, name: str | None=None, source_id: SourceId | None=None) -> Source"
 "ReviewCase.same_as" = "call(*, definition: Definition | None=None, local_definition: Definition | None=None, reference_definition: ReferenceDefinition | None=None, reason: str) -> MapToDefinition | MapToReference"
 
+[journeys.scoring]
+primary = "evaluation.score"
+consumer = "evaluation.score"
+lifecycle = "Grade a sealed observation offline, retain the first report and compare supported facts separately from correctness."
+errors = ["ValueError", "PermissionError", "FileExistsError", "FileNotFoundError"]
+advanced = { "evaluation.compare_reports" = "Measure changes across two eligible saved reports.", "evaluation.Judgments.write" = "Exclusively publish one verified set.", "evaluation.Judgments.read" = "Verify blinded grading decisions through the host.", "evaluation.rescore" = "Apply an adjudicated rubric to the complete assigned cohort.", "evaluation.summarize" = "Account for missing families, replays and reviewer effort." }
+
 [journeys.cases]
 primary = "evaluation.EvaluationCase.prepare"
 consumer = "evaluation.cases"
@@ -286,7 +293,6 @@ ontology_inspection = { owner = 96, consumer = "ontology.inspect", target = "Ope
 pack_authoring = { owner = 124, consumer = "packs.authoring", target = "Author and curate drafts, compare versions, register and retrieve an exact pack for detached use" }
 ontology_conversion = { owner = 125, consumer = "ontology.conversion", target = "Seed a model draft from selected asserted OWL terms and inspect its mapping report before adoption" }
 pack_upgrade = { owner = 126, consumer = "packs.upgrade", target = "Propose, review and recalculate scoped reference pack changes, resolve alignments and preserve published releases" }
-scoring = { owner = 89, consumer = "evaluation.score", target = "Meaning-preserving evaluation alternatives" }
 evaluation = { owner = 90, consumer = "evaluation.compare", target = "Installed evaluation and replay" }
 tutorial = { owner = 97, consumer = "tutorial.journey", target = "Genuine notebook and advanced interoperability tour" }
 candidate = { owner = 99, consumer = "release.candidate", target = "Integrated installed contracts on both interpreters" }

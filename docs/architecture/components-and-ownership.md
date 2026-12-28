@@ -494,8 +494,8 @@ src/domain_kernel/
 ├── review/              # Decisions and coordinated changes
 ├── modeling/            # Models, validation and publication
 ├── reference_packs/     # Reference catalogs and codecs
-├── evaluation.py        # Lazy public case namespace
-└── _evaluation/         # Case preparation, grading references and local files
+├── evaluation.py        # Lazy public evaluation namespace
+└── _evaluation/         # Case preparation, offline scoring and local files
 ```
 
 Each architectural slice contains the layers necessary for its responsibilities.
@@ -541,7 +541,10 @@ the package and opening a manual model leave the namespace unloaded. The
 [installed consumer](../../development/public_api/consumers/evaluation.py)
 uses only the core wheel. Evaluation operates alongside the modeling lifecycle.
 It reuses the modeling vocabulary without calling discovery or opening a database.
-See [preparing evaluation cases](guarantees-and-verification.md#preparing-evaluation-cases).
+The scoring entry point composes verified judgments with a pure application
+service. Only the judgment file boundary calls a host authority.
+See [preparing evaluation cases](guarantees-and-verification.md#preparing-evaluation-cases)
+and [grading saved observations](guarantees-and-verification.md#grading-saved-observations).
 
 ### Dependency placement
 

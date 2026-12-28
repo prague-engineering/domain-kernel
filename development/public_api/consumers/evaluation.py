@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from hashlib import sha256
 from typing import assert_type
 
@@ -191,5 +192,178 @@ async def cases() -> None:
         raise RuntimeError("The grading manifest or reader projection changed")
 
 
+def reseal(
+    *, task: evaluation.ScoringTask, observed: evaluation.Observation
+) -> evaluation.ScoringTask:
+    """Represent a custodian saving an independently captured synthetic output."""
+    if task.seal is None:
+        raise ValueError("Missing assignment")
+    return replace(
+        task,
+        seal=replace(
+            task.seal,
+            stage=observed.stage,
+            blind_id=observed.blind_id,
+            output_digest=observed.digest,
+        ),
+    )
+
+
+def _guide() -> evaluation.Guide:
+    links = tuple(
+        evaluation.Link(
+            alternative=evaluation.AlternativeId("events"),
+            slot=evaluation.SlotId(name),
+            source=evaluation.SlotId(event),
+            target=evaluation.SlotId("order"),
+            inverse=inverse,
+        )
+        for name, event, inverse in (
+            ("promised_for", "promise", "has_promise"),
+            ("received_for", "receipt", "has_receipt"),
+        )
+    )
+    return evaluation.Guide(
+        links=links,
+        meanings=tuple(
+            evaluation.Meaning(
+                observable=evaluation.ObservableId(name),
+                fact=evaluation.Fact(subject="PO 27", role=role, value=value),
+                date=name != "same-order",
+            )
+            for name, role, value in (
+                ("promise", "commitment", "12 May"),
+                ("receipt", "arrival", "15 May"),
+                ("same-order", "identity", "PO 27"),
+            )
+        ),
+    )
+
+
+def _units(*, events: bool) -> tuple[evaluation.Emission, ...]:
+    promise = evaluation.Claim(
+        part="date" if events else "promised_date",
+        fact=evaluation.Fact(subject="PO 27", role="commitment", value="12 May"),
+        citations=(evaluation.Reference(citation="a", role="promised"),),
+    )
+    receipt = evaluation.Claim(
+        part="date" if events else "received_date",
+        fact=evaluation.Fact(subject="PO 27", role="arrival", value="15 May"),
+        citations=(evaluation.Reference(citation="b", role="received"),),
+    )
+    number = evaluation.Claim(
+        part="number",
+        fact=evaluation.Fact(subject="PO 27", role="identity", value="PO 27"),
+        citations=tuple(evaluation.Reference(citation=c, role="order number") for c in ("a", "b")),
+    )
+    order = evaluation.Emission(
+        id="o",
+        name="order",
+        kind=dk.DefinitionKind.CONCEPT,
+        claims=(number,) if events else (number, promise, receipt),
+    )
+    if not events:
+        return (order,)
+    target = replace(number, part="order target")
+    return (
+        order,
+        evaluation.Emission(
+            id="p", name="promise", kind=dk.DefinitionKind.CONCEPT, claims=(promise,)
+        ),
+        evaluation.Emission(
+            id="r", name="receipt", kind=dk.DefinitionKind.CONCEPT, claims=(receipt,)
+        ),
+        evaluation.Emission(
+            id="p-o",
+            name="promised_for",
+            kind=dk.DefinitionKind.RELATIONSHIP,
+            claims=(target,),
+            source="p",
+            target="o",
+        ),
+        evaluation.Emission(
+            id="r-o",
+            name="received_for",
+            kind=dk.DefinitionKind.RELATIONSHIP,
+            claims=(target,),
+            source="r",
+            target="o",
+        ),
+    )
+
+
+def example(*, events: bool) -> tuple[evaluation.ScoringTask, evaluation.Observation]:
+    """Build two independently recorded descriptions of the same delivered order."""
+    case = order_case()
+    a, b = case.sources
+    prepared = asyncio.run(case.prepare(bindings={a.pin: PROMISE, b.pin: RECEIPTS}))
+    key = answers(prepared=prepared).bind(case=prepared)
+    guide = _guide()
+    observed = evaluation.Observation(
+        blind_id="b2" if events else "b1",
+        input_digest=prepared.input.digest,
+        stage=evaluation.Stage.DRAFT,
+        delivery=evaluation.Delivery.DELIVERED,
+        emissions=_units(events=events),
+        citations=(
+            evaluation.Citation(id="a", location=prepared.locate(pin=a.pin, line=1)),
+            evaluation.Citation(id="b", location=prepared.locate(pin=b.pin, line=1)),
+        ),
+        answers=(evaluation.Answer(question=QUESTION, delivery=evaluation.Delivery.DELIVERED),),
+    )
+    seal = evaluation.Seal(
+        manifest=key.manifest(case=prepared),
+        family=case.family,
+        track=case.track,
+        split=case.split,
+        scope=evaluation.Scope(profile="common", allowance="one pass", trial=observed.blind_id),
+        stage=observed.stage,
+        blind_id=observed.blind_id,
+        output_digest=observed.digest,
+        guide_digest=guide.digest,
+        alternative=evaluation.AlternativeId("events" if events else "attributes"),
+    )
+    return evaluation.ScoringTask(case=prepared, key=key, guide=guide, seal=seal), observed
+
+
+def score() -> None:
+    """Verify offline semantic equivalence, missingness and JSON through public types."""
+    task, out = example(events=False)
+    other, events = example(events=True)
+    before = evaluation.score(task=task, observation=out)
+    _ = assert_type(before, evaluation.Report)
+    after = evaluation.score(task=other, observation=events)
+    pair = evaluation.compare_reports(before=before, after=after)
+    full = evaluation.Ratio(numerator=3, denominator=3)
+    if before.recall != full or after.recall != full or pair.agreement != full:
+        raise RuntimeError("Equivalent forms disagree")
+    if (
+        evaluation.Comparison.deserialize(payload=pair.serialize(), expected_hash=pair.digest)
+        != pair
+    ):
+        raise RuntimeError("Comparison changed on read")
+    if (
+        evaluation.Report.deserialize(payload=before.serialize(), expected_hash=before.digest)
+        != before
+    ):
+        raise RuntimeError("Report changed on read")
+    empty = replace(out, emissions=())
+    absent = replace(empty, delivery=evaluation.Delivery.MISSING, answers=(), citations=())
+    blank = evaluation.score(task=reseal(task=task, observed=empty), observation=empty)
+    missing = evaluation.score(task=reseal(task=task, observed=absent), observation=absent)
+    for result, denominator in ((blank, 0), (missing, None)):
+        comparison = evaluation.compare_reports(before=result, after=result)
+        if comparison.agreement.denominator != denominator or not comparison.agreement.reason:
+            raise RuntimeError("Missing or undefined observations lost")
+        if evaluation.Comparison.deserialize(payload=comparison.serialize()) != comparison:
+            raise RuntimeError("Missing comparison changed")
+    if not evaluation.compare_reports(before=before, after=blank).critical_added:
+        raise RuntimeError("Critical changes lost")
+    if evaluation.score(task=task, observation=out).serialize() != before.serialize():
+        raise RuntimeError("Replay changed the report")
+
+
 if __name__ == "__main__":
     asyncio.run(cases())
+
+    score()

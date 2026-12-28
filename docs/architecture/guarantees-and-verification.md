@@ -334,7 +334,7 @@ The rubric specifies one complete mapping or blind adjudication. Actual
 emissions retain extra and duplicate occurrences by kind. Neither increases
 required recall. Explicit abstention can satisfy a negative case with no
 positive denominator. Missing output and delivered empty output remain
-distinct. Semantic matching, scoring and execution belong to later operations.
+distinct. Score saved observations separately from running a reader.
 
 [Validate the inventory](../../src/domain_kernel/_evaluation/application/inventory.py)
 before use. Include all parent cases, keys and manifests. Give repeats and
@@ -354,6 +354,86 @@ publishes by digest through an atomic hard link in a trusted local directory.
 An identical retry succeeds. A conflicting file stays untouched. Use separate
 host-controlled locations for private and reader material. The SDK provides
 no retention service and never rewrites older results.
+
+### Grading saved observations
+
+Use the [installed scoring example](../../development/public_api/consumers/evaluation.py)
+with the same lazy namespace. The host supplies a prepared case, a private bound
+key, an approved `Guide` and an independent `Seal` for each output. Keep all four
+outside the strategy. A seal binds the blind ID, trial, family, stage, scope,
+input, output, case, key, rubric, guide, scorer and policy identity.
+Only a custodian can establish that a seal is authoritative. Rebuilding one
+from untrusted data defeats the check.
+
+```python
+from domain_kernel import evaluation
+
+draft = evaluation.score(task=draft_task, observation=saved_draft)
+review = evaluation.score(task=review_task, observation=saved_review)
+changes = evaluation.compare_reports(before=draft, after=review)
+reopened = evaluation.Report.deserialize(payload=draft.serialize(), expected_hash=draft.digest)
+```
+
+[Alignment](../../src/domain_kernel/_evaluation/domain/alignment.py)
+uses one selected alternative. The guide binds canonical facts, explicit synonyms,
+optional inverse directions, supported extras, question eligibility and independently
+known conflicts. Emission names denote declared structural roles. Occurrence IDs
+identify actual endpoints, even when two rows repeat the same assertion.
+A typed shape uses the same slot references and normalization as its answer key.
+The scorer checks each occurrence with its dependencies. The origin of an
+issue distinguishes a probe from an identically named occurrence. A failed
+claim belongs to its own question even on an item answering several questions.
+The host supplies semantic assertions and part names in the saved observation.
+The scorer does not extract meaning from arbitrary text.
+
+Shared recovery counts a supported required fact once across all of its parts.
+Structural precision counts each distinct supported unit once over every actual
+occurrence of its kind. Slot recall uses that alternative's requirements.
+Rule slots can be classified as atomic clauses or constraints. Preserve the
+typed rule shape when emitting either kind. An extra relationship needs approved
+source and target role names and supported endpoints. For a specific forbidden
+fact, supply a `Prohibition` on its probe. A prohibition with neither roles nor
+a target applies to all assertions on that question. Identify the question
+explicitly on unmapped emissions when several questions are assigned. A resolvable
+locator can support the wrong role. Count associations individually and require
+one complete witness group per claim. Compare parsed, issued and selected
+coverage against the original markers independently. The policy uses the
+in-scope resolution count. The report retains the total for all submitted citations.
+
+A zero denominator has a reason and no numeric value. Missing required delivery
+misses every target. Unobserved intermediate stages lack measured counts.
+`compare_reports` pairs compatible saved reports and computes Jaccard overlap
+of distinct supported facts including extras. Preserve both underlying reports
+to inspect occurrence counts, critical changes and damage. `summarize` needs
+one report per assigned seal including missing rows. Keep independent trials
+apart from replays. Reviewer minutes include failed attempts. The denominator counts distinct
+usable cases, even when two cases belong to one family. Partial totals
+identify unmeasured rows and costs retain their currency.
+
+Provide `Policy` only with its approved digest. Thresholds use integer basis
+points with explicit tolerances. A known veto or required failure takes
+precedence over unresolved evidence. A missed observable with error severity
+is a veto. Warning severity allows a threshold to tolerate the omission.
+No thresholds means measurements alone.
+For a development policy change supply the earlier report as `previous`.
+The custodian must retain the frozen policy for protected assignments.
+
+[Judgments](../../src/domain_kernel/_evaluation/infrastructure/judgments.py)
+requires a trusted local directory supporting exclusive hard links.
+The host authorizes exact votes through `Authority.authorize`, resolves aliases
+to independent principals and confirms blinding and qualifications. A write
+checks grants again immediately before publication. Keep the returned verified
+value or read the destination by its expected digest. After interruption inspect
+the destination independently. An occupied path always refuses a new write.
+Corrections use a new path and reference the verified parent. Retain every
+original decision, observation, policy and report to reproduce history.
+
+An unknown representation has no approved mapping. Obtain blinded judgments
+and independent adjudication, issue a revised rubric and call `rescore` with
+the complete affected roster. The host owns roster completeness and arm identity.
+This SDK operation neither runs readers nor manages protected datasets.
+The historical [procurement study](../../benchmarks/procurement_score.py)
+keeps its own version and zero-denominator convention.
 
 ### Evidence of implementation
 

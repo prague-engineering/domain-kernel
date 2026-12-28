@@ -102,6 +102,8 @@ def _namespace(*, name: str, index: Source, contract: Contract, root: Path) -> S
     declarations = index.exports(name)
     members: list[FieldDocumentation] = []
     for key in declarations:
+        if key in contract.operations:
+            continue  # Module functions appear with methods and their journey guidance.
         fields = contract.values[key]
         signature = ", ".join(
             f"{field}: {value}" for field, value in fields.items() if field != "construction"
