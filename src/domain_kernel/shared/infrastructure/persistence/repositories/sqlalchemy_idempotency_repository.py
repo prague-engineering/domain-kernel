@@ -121,12 +121,14 @@ class SqlAlchemyIdempotencyRepository(IdempotencyRepository, LeaseInspection, Pe
         )
 
     @override
-    async def is_current(self, *, invocation: Invocation, lease: Lease) -> bool:
+    async def is_current(self, *, invocation: Invocation, lease: Lease, lock: bool = False) -> bool:
         query = select(OperationRow.request_key).where(
             *self._fence(invocation=invocation, lease=lease),
             OperationRow.result_kind.is_(None),
             OperationRow.result_id.is_(None),
         )
+        if lock:
+            query = query.with_for_update()
         return await self._session.scalar(query) is not None
 
     async def _apply_fenced(

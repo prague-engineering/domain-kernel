@@ -5,6 +5,7 @@ import json
 import re
 import shutil
 import sys
+import tomllib
 import xml.etree.ElementTree as ET
 from datetime import UTC, datetime, timedelta
 from importlib.metadata import version as installed_version
@@ -15,7 +16,7 @@ import pytest
 import yaml
 from hypothesis import given
 from hypothesis import strategies as st
-from pydantic import BaseModel, TypeAdapter
+from pydantic import BaseModel, Field, TypeAdapter
 
 from development.consumer_install import audit
 from development.consumer_install.audit import AdvisoryAudit
@@ -26,6 +27,7 @@ from development.consumer_install.matrix import (
     EXTRAS,
     PYTHONS,
     ROOT,
+    UV_VERSION,
     ConsumerMatrix,
     InstallationRow,
     project_metadata,
@@ -220,7 +222,7 @@ def _policy_evidence(folder: Path, *, python: str, artifact: str, row: Installat
     extras = f"[{','.join(row.extras)}]" if row.extras else ""
     target = f"file://<workspace>/{artifact}"
     events = [
-        "DEBUG uv 0.13.7 (controlled)",
+        f"DEBUG uv {UV_VERSION} (controlled)",
         "DEBUG Checking for Python interpreter at path `.venv/bin/python`",
         f"DEBUG Using Python {python}.12 environment at: .venv",
         f"DEBUG At least one requirement is not satisfied: domain-kernel{extras} @ {target}",
@@ -442,7 +444,7 @@ def _reports(root: Path) -> None:
                 artifact=artifact,
                 digests=_DIGESTS,
                 system="Linux",
-                resolver="uv 0.13.7",
+                resolver=f"uv {UV_VERSION}",
                 checks=dict.fromkeys(required(row), "PASSED"),
                 evidence={
                     p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in folder.iterdir()
@@ -591,7 +593,7 @@ def test_resolver_identity(tmp_path: Path, change: str) -> None:
     inventory = Inventory.model_validate_json(original["inventory.json"])
     sdk, direct = inventory.packages
     replacements = {
-        "uv-version": ("uv 0.13.7", "uv 0.13.6"),
+        "uv-version": (f"uv {UV_VERSION}", "uv 0.13.7"),
         "python-version": ("Using Python 3.13.12", "Using Python 3.14.3"),
         "cutoff": ("2026-01-01", "2026-01-02"),
         "sdk-receipt": (f" + domain-kernel=={sdk.version}", " + domain-kernel==4.5.6"),
@@ -752,6 +754,18 @@ class _Job(_Step):
 
 class _Workflow(BaseModel):
     jobs: dict[str, _Job]
+    env: dict[str, str] = Field(default_factory=dict)
+
+
+def test_independent_installer_uses_the_bundled_build_backend() -> None:
+    """Source receipts require a direct build with the same uv version as the backend."""
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text())
+    tools = tomllib.loads((ROOT / "mise.toml").read_text())
+    path = ROOT / ".github/workflows/ci.yml"
+    workflow = _Workflow.model_validate(yaml.safe_load(path.read_text()))
+    assert project["build-system"]["requires"] == [f"uv_build=={UV_VERSION}"]
+    assert tools["tools"]["uv"] == UV_VERSION
+    assert workflow.env["UV_VERSION"] == UV_VERSION
 
 
 def _check_pins(path: Path) -> None:

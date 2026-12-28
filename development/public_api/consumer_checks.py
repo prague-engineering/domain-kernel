@@ -22,6 +22,7 @@ _API: Final = Path(__file__).resolve().parent
 _STAGES: Final = (
     "",
     "DefinitionId,ModelKind",
+    "evaluation",
     "ClientConfiguration",
     "ClientIntegrations,SourceReader,FormatParser,OriginalStore,ArtifactStore,SemanticValidator,ModelGateway",
     "OntologyReasoner,ReasoningRequest,ReasoningResult,reason_ontology",
@@ -121,6 +122,14 @@ class InstalledConsumers:
             checker.check_rejections()
             for stage in _STAGES:
                 self._package.run(args=("-I", str(_API / "isolation.py"), stage))
+            self._package.run(
+                args=(
+                    "-I",
+                    str(_API / "isolation.py"),
+                    "manual",
+                    str(self._package.workspace / "evaluation.py"),
+                )
+            )
         self.execute(programs)
         if profile == "core":
             installed = self._package.check_exports(tuple(self._contract.names))

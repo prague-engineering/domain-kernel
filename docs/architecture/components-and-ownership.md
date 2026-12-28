@@ -493,7 +493,9 @@ src/domain_kernel/
 ├── reconciliation/      # Source and reference comparisons
 ├── review/              # Decisions and coordinated changes
 ├── modeling/            # Models, validation and publication
-└── reference_packs/     # Reference catalogs and codecs
+├── reference_packs/     # Reference catalogs and codecs
+├── evaluation.py        # Lazy public evaluation namespace
+└── _evaluation/         # Case preparation, offline scoring and local files
 ```
 
 Each architectural slice contains the layers necessary for its responsibilities.
@@ -531,6 +533,18 @@ permit the following existing exceptions.
 The [verification tool](../../development/public_api/verification.py) reads source
 declarations and compares public identities, fields and call shapes. The runtime
 package has no dependency on the manifest or inspection tools.
+
+The checked alpha namespace `from domain_kernel import evaluation` loads on
+first request. Its [explicit exports](../../src/domain_kernel/evaluation.py)
+and reachable signatures belong to the same compatibility manifest. Importing
+the package and opening a manual model leave the namespace unloaded. The
+[installed consumer](../../development/public_api/consumers/evaluation.py)
+uses only the core wheel. Evaluation operates alongside the modeling lifecycle.
+It reuses the modeling vocabulary without calling discovery or opening a database.
+The scoring entry point composes verified judgments with a pure application
+service. Only the judgment file boundary calls a host authority.
+See [preparing evaluation cases](guarantees-and-verification.md#preparing-evaluation-cases)
+and [grading saved observations](guarantees-and-verification.md#grading-saved-observations).
 
 ### Dependency placement
 

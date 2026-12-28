@@ -65,7 +65,6 @@ The following example assumes an existing component catalog model and three prev
 from domain_kernel import RunStatus
 
 run = await model.discover(
-    actor="user:model-editor",
     sources=[
         components.revision,
         policy.revision,
@@ -352,9 +351,9 @@ async def check_proposals(
 
 The owner closes the invocation even if the strategy raises or is
 cancelled. The controlled entry point does not register a pipeline with
-`Model.discover`. Its existing extraction and reconciliation paths continue
-to own their draft formats. Custom routing, binding and admission remain
-separate work.
+`Model.discover`. The built-in coordinated workflow now binds and admits
+the consolidated response. A host cannot submit an arbitrary captured
+batch through the public SDK. Custom strategy selection remains separate.
 
 - **Identity.** A `PipelineDescriptor` names a version of the strategy,
   declares the supported `DefinitionKind` values and uses contract major 1.
@@ -377,7 +376,7 @@ separate work.
   A cardinality rule triggered by a value-set field must use an exact
   member code for a closed vocabulary. Open vocabularies allow other
   strings. Resolve a pinned field's local vocabulary in its model version.
-  These identities remain local until reviewed binding. Existing context
+  These identities remain local until coordinated admission. Existing context
   uses opaque aliases, exact dependency references and the members of
   the explicitly selected reference pack. A token alone grants no rights.
 - **Support.** A `DefinitionProposal` carries `AuthoredContent`, question
@@ -431,7 +430,8 @@ Inspect `ValidatedBatch.unsupported` for obligations that need a separate
 validator or human decision. Structural success establishes no business
 truth, execution authority or containment of in-process Python. The
 [conformance vectors](../../tests/support/discovery/pipeline/conformance.py)
-retain expectations for later binding and publication.
+exercise admission, review and portable readback in the
+[connected workflow tests](../../tests/integration/discovery/test_connected_pipeline.py).
 
 ### 3.3 Draft and verify proposed meanings
 
@@ -475,7 +475,27 @@ This separates the interpretation of local evidence from the comparison with reu
 
 A reference pack can help identify possible alignments or differences. It should not cause the original interpretation of a source to be silently rewritten.
 
-The workflow persists the draft, diagnostics and resulting pending review cases.
+The run owner captures the evidence identifiers and source roles before
+consolidation. The first transaction saves a sealed response for recovery.
+A separate fenced transaction checks the original invocation, input revisions,
+approved definitions, current dependencies, witness assignments and execution
+authority. It commits the coordinated draft and its complete identity map
+together. A source checkpoint or sealed response alone cannot open a case.
+
+Reconciliation rechecks admission before replaying or preparing an alignment.
+It opens pending cases in a separate transaction. The reviewer can create a
+definition, map the occurrence to an inspected target, defer it or exclude it.
+For example, mapping the proposed kilogram to a local unit changes the unit
+reference in the proposed value set. Include affected dependents in the same
+change plan and inspect its preview again. An unresolved child reference, a
+revised target, lost support or an unavailable required validator prevents
+approval. The preview lists remaining declarative obligations separately from
+blockers. Approval alone never runs a business rule or publishes a model.
+
+The internal proposal boundary also accepts an SDK-sealed invocation from
+the detached validator. It preserves the original response, issued witnesses
+and owner-specific child IDs. General strategy selection remains separate from
+the current whole-question workflow.
 
 Failures may leave a partial draft. Eligible resumption reuses completed work and the recorded identities rather than starting an unrelated discovery run.
 
@@ -553,20 +573,40 @@ These journals may contain confidential source material and generated interpreta
 
 See [persistence and reliability](persistence-and-reliability.md) for recovery, idempotency and resource ownership.
 
-### Run extraction and reconciliation separately
+### Migrate code that opened cases from standalone extraction
 
-Applications do not always need to execute the entire discovery workflow in one operation.
+Use `model.extract_proposals(source_revisions=...)` to inspect a draft.
+Passing its ID to `model.propose_alignment()` now raises `StaleStateError`.
+For new review work, use a client configured with the acting reviewer and start
+an authorized coordinated run on the intended revisions. The coordinated
+operation can make fresh model requests. It never adopts a standalone draft.
 
-The SDK exposes two operations for applications that need to inspect or control the intermediate stages independently.
+```python
+run = await model.discover(
+    sources=[policy.revision],
+    idempotency_key="receiving-policy-review",
+)
+if run.reconciliation_id is not None:
+    alignment = await model.get_alignment(alignment_id=run.reconciliation_id)
+    cases = await model.list_review_cases(reconciliation_id=alignment.id)
+```
 
-| Operation | Responsibility |
-|---|---|
-| `model.extract_proposals(source_revisions=...)` | Produce a standalone discovery draft. |
-| `model.propose_alignment(discovery_id=...)` | Reconcile an existing draft and open the corresponding review work. |
+If only the alignment reply was lost, `model.propose_alignment(discovery_id=...)`
+can recover an eligible **coordinated** draft under the current permissions.
+Reusing a key cannot restore a revoked grant or repair stale evidence.
+Inspect earlier alignments and cases through `get_alignment()` and
+`get_review_case()` in a compatible workspace. Legacy drafts receive no
+automatic admission. WS-1 now records discovery runs at family version 4.
+For a version 3 workspace, preserve the original and inspect it with its
+compatible SDK. Follow the [workspace recovery guidance](persistence-and-reliability.md#ws-1-recognition-and-writes).
+Changing the family marker by hand would bypass compatibility checks.
 
-`model.discover()` coordinates these responsibilities as a complete workflow.
-
-Separating the operations does not bypass the review requirements. Neither a standalone draft nor a proposed alignment constitutes approved domain knowledge.
+A cancelled wait can leave a committed result. Check the stored run before
+retrying. The host must withdraw execution authority for a deliberate stop.
+While a stop is unconfirmed, resolve it against the current owner and durable
+history. A replacement lease alone cannot continue stopped work. The original
+evidence remains available only under the current read policy. A new review
+decision still requires an authorized reviewer.
 
 ## 5. Focus discovery without changing its output contract
 
@@ -600,7 +640,6 @@ The following example uses a previously captured revision of the full legislatio
 
 ```python
 run = await model.discover(
-    actor="user:model-editor",
     sources=[legislation.revision],
     additional_instructions=(
         "Focus on AI used in recruitment and selection: "
@@ -998,7 +1037,6 @@ Once the reviewer has inspected the proposed effects and explicitly authorized t
 
 ```python
 receipt = await model.record_decision(
-    actor="user:model-reviewer",
     preview=impact,
 )
 

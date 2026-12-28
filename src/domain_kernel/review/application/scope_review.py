@@ -3,16 +3,23 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from functools import partial
 from typing import TYPE_CHECKING
 
+from domain_kernel.discovery.application.policies.proposal_constraint_policy import (
+    ProposalConstraintPolicy,
+)
 from domain_kernel.discovery.application.protocols.discovery_transaction import DiscoveryTransaction
 from domain_kernel.discovery.application.protocols.extraction_transaction import (
     ExtractionTransaction,
 )
+from domain_kernel.discovery.application.services.admission_service import AdmissionService
 from domain_kernel.discovery.domain.enums.run_status import RunStatus
+from domain_kernel.discovery.domain.errors.proposal_validation_error import ProposalValidationError
 from domain_kernel.modeling.application.dependencies import DependencyTransaction
 from domain_kernel.review.application.source_review import source_decisions
 from domain_kernel.review.domain.decisions import (
+    AcceptChanges,
     ApproveLocalExtension,
     Defer,
     EditDefinition,
@@ -50,11 +57,30 @@ if TYPE_CHECKING:
     from domain_kernel.review.application.ports import DefinitionRepository, ReviewRepository
     from domain_kernel.review.domain.decisions import ReviewAction
     from domain_kernel.review.domain.identifiers.decision_id import DecisionId
+    from domain_kernel.review.domain.identifiers.review_case_id import ReviewCaseId
     from domain_kernel.review.domain.models import DecisionRecord, ReviewCase, ReviewImpact
     from domain_kernel.review.domain.scope import ImpactAssessment, ReviewGap
     from domain_kernel.shared.application.protocols.transaction_manager import TransactionManager
     from domain_kernel.shared.domain.entities.definition import Definition
+    from domain_kernel.shared.domain.types.definition_body import DefinitionBody
     from domain_kernel.shared.identifiers.content_hash import ContentHash
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _EditedShapes:
+    """One local parser result, valid only for this member and these exact declarations."""
+
+    case_id: ReviewCaseId
+    hashes: tuple[ContentHash, ...]
+    failure: Issue | None = None
+
+    def verified(self, *, body: DefinitionBody) -> tuple[ContentHash, ...]:
+        """Recheck the declarations after rereading the member in the transaction."""
+        if self.hashes != ProposalConstraintPolicy.shapes(bodies=(body,)):
+            raise StaleStateError(message="Reinspect the edited shape declarations.")
+        if self.failure is not None:
+            raise ProposalValidationError(issue=self.failure)
+        return self.hashes
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -64,6 +90,36 @@ class ScopeReview:
     transaction: TransactionManager
     reviews: ReviewRepository
     definitions: DefinitionRepository
+    edits: tuple[_EditedShapes, ...] = ()
+
+    async def prepare_edits(self, *, case: ReviewCase, decision: ReviewAction) -> ScopeReview:
+        """Parse edited SHACL before opening either the preview or decision transaction."""
+        actions = (
+            tuple((member.case_id, member.decision) for member in case.members)
+            if case.members and isinstance(decision, AcceptChanges)
+            else ((case.id, decision),)
+        )
+        edits: list[_EditedShapes] = []
+        for case_id, action in actions:
+            if not isinstance(action, EditDefinition) or action.body is None:
+                continue
+            bodies = (action.body,)
+            hashes = ProposalConstraintPolicy.shapes(bodies=bodies)
+            if not hashes:
+                continue
+            from domain_kernel.sources.application.file_parsing import run_parser  # noqa: PLC0415 - Keep parser schemas out of portable imports.
+
+            try:
+                _ = await run_parser(
+                    parse=partial(
+                        ProposalConstraintPolicy.check_bodies, bodies=bodies, verified=None
+                    )
+                )
+            except ProposalValidationError as error:
+                edits.append(_EditedShapes(case_id=case_id, hashes=hashes, failure=error.issue))
+            else:
+                edits.append(_EditedShapes(case_id=case_id, hashes=hashes))
+        return replace(self, edits=tuple(edits))
 
     async def _questions(self, case: ReviewCase) -> tuple[ReviewCase, ...]:
         cursor = None
@@ -132,7 +188,17 @@ class ScopeReview:
         missing, pins = DependencyClosure.references(required)
         open_cases = await self._unresolved(case, missing)
         facts: list[object] = list(required[1:])
-        facts.extend((item.id, item.version, item.status, item.question) for item in open_cases)
+        facts.extend(
+            (
+                item.id,
+                item.version,
+                item.status,
+                item.question,
+                item.definitions[:1],
+                item.proposed_support,
+            )
+            for item in open_cases
+        )
         if pins and isinstance(self.transaction, DependencyTransaction):
             selected = await self.transaction.dependencies.selected(scope=case.scope)
             facts.append(tuple(pin for pin in pins if pin.model in selected))
@@ -175,6 +241,41 @@ class ScopeReview:
             )
         return stored
 
+    def _obligations(
+        self, *, subjects: tuple[ReviewSubject, ...], blockers: list[Issue]
+    ) -> tuple[Issue, ...]:
+        """Recheck edited content and keep the distinction between validation and review."""
+        pending: list[Issue] = []
+        edits = {item.case_id: item for item in self.edits}
+        for subject in subjects:
+            case = subject.case
+            if (
+                case.kind is not CaseKind.SOURCE_ALIGNMENT
+                or not subject.retains
+                or subject.definition is None
+                or isinstance(subject.action, MapToDefinition)
+            ):
+                continue
+            edit = edits.get(case.id)
+            try:
+                checked = (
+                    edit.verified(body=subject.definition.body)
+                    if edit is not None
+                    else ProposalConstraintPolicy.shapes(bodies=(case.definitions[0].body,))
+                )
+                issues = ProposalConstraintPolicy.check_bodies(
+                    bodies=(subject.definition.body,), verified=checked
+                )
+            except ProposalValidationError as failure:
+                blockers.append(
+                    replace(failure.issue, path=("review", case.id.value, *failure.issue.path[2:]))
+                )
+            else:
+                pending.extend(
+                    replace(item, path=("review", case.id.value, *item.path[2:])) for item in issues
+                )
+        return tuple(pending)
+
     async def evaluate(
         self,
         *,
@@ -207,6 +308,7 @@ class ScopeReview:
             if subject.retains and subject.support is not None
         )
         blockers = list(impact.blockers)
+        obligations = self._obligations(subjects=selected, blockers=blockers)
         blockers.extend(
             Issue(
                 code="unresolved_support",
@@ -292,6 +394,7 @@ class ScopeReview:
             closure=closure,
             runs=tuple(runs),
             blockers=blockers,
+            obligations=obligations,
         )
         return replace(inspected, binding=digest(inspected))
 
@@ -478,6 +581,13 @@ class ScopeReview:
                     run_id=run.outcome.run_id,
                     version=head.snapshot.version,
                 )
+                if run.outcome.discovery_id is not None:
+                    if not isinstance(self.transaction, ExtractionTransaction):
+                        raise AdmissionService.refusal()
+                    draft = await self.transaction.extraction.draft(
+                        identifier=run.outcome.discovery_id, scope=impact.case.scope
+                    )
+                    _ = AdmissionService.proof(run=head, draft=draft)
         stored = await self.current(impact.case)
         # Replay needs the inspected value even when the last dependency disappeared.
         if not (

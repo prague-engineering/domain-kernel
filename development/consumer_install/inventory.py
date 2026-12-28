@@ -1,4 +1,4 @@
-"""Observe runtime packages and separate isolated build selections from uv 0.13.7."""
+"""Observe runtime packages and separate isolated build selections from the pinned uv."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from urllib.parse import unquote, urlsplit
 from packaging.utils import canonicalize_name
 from pydantic import BaseModel, TypeAdapter
 
-from development.consumer_install.matrix import EXTRAS, ROOT, project_metadata
+from development.consumer_install.matrix import EXTRAS, ROOT, UV_VERSION, project_metadata
 from development.consumer_install.policy import DependencyPolicy, Distribution
 
 if TYPE_CHECKING:
@@ -172,7 +172,7 @@ class ResolverLog:
         versions = records("DEBUG uv ")
         if (
             len(versions) != 1
-            or versions[0].split(" ", 1)[0] != "0.13.7"
+            or versions[0].split(" ", 1)[0] != UV_VERSION
             or records("DEBUG Checking for Python interpreter at path ") != ["`.venv/bin/python`"]
             or records("DEBUG Using Python ") != [f"{inventory.python} environment at: .venv"]
             or records("DEBUG At least one requirement is not satisfied: ") != [package]

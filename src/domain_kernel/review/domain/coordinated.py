@@ -5,11 +5,17 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
-from domain_kernel.review.domain.decisions import AcceptChanges, RejectChanges
+from domain_kernel.review.domain.decisions import (
+    AcceptChanges,
+    EditDefinition,
+    MapToDefinition,
+    RejectChanges,
+)
 from domain_kernel.review.domain.enums.case_kind import CaseKind
 from domain_kernel.review.domain.enums.case_status import CaseStatus
 from domain_kernel.review.domain.errors.invalid_decision_error import InvalidDecisionError
 from domain_kernel.review.domain.models import preview_case
+from domain_kernel.review.domain.review_binding import rebind, reviewed_support
 from domain_kernel.shared.domain.policies.definition_lifecycle_policy import (
     DefinitionLifecyclePolicy,
 )
@@ -22,6 +28,7 @@ if TYPE_CHECKING:
     from domain_kernel.review.domain.models import DecisionRecord, ReviewCase
     from domain_kernel.shared.diagnostics.issue import Issue
     from domain_kernel.shared.domain.entities.definition import Definition
+    from domain_kernel.shared.domain.types.definition_reference import DefinitionReference
     from domain_kernel.shared.domain.value_objects.model_scope import ModelScope
     from domain_kernel.shared.domain.value_objects.ontology_closure import OntologyClosure
     from domain_kernel.shared.domain.value_objects.pinned_definition_reference import (
@@ -43,6 +50,7 @@ class MemberEffect:
     after: ReviewCase
     action: ReviewAction | None
     definitions: tuple[Definition, ...]
+    rebound: ReviewCase | None = None
     confirmation: DecisionRecord | None = None
     source_changes: tuple[SourceAlignmentChange, ...] = ()
     reference_changes: tuple[ReferenceDispositionChange, ...] = ()
@@ -95,6 +103,48 @@ def member_effects(
                 definitions=preview_case(case=released, decision=action),
             )
         )
+    return _mapped_members(result)
+
+
+def _mapped_members(effects: Sequence[MemberEffect]) -> tuple[MemberEffect, ...]:
+    """Bind the whole inspected set before checking dependencies or producing support."""
+    result: list[MemberEffect] = []
+    for effect in effects:
+        case = effect.before
+        if not effect.definitions or case.kind is not CaseKind.SOURCE_ALIGNMENT:
+            result.append(effect)
+            continue
+        selected: dict[DefinitionReference, DefinitionReference] = {}
+        for sibling in effects:
+            if (
+                isinstance(sibling.action, MapToDefinition)
+                and sibling.before.kind is CaseKind.SOURCE_ALIGNMENT
+                and (sibling.before.run_id, sibling.before.discovery_id)
+                == (case.run_id, case.discovery_id)
+            ):
+                source = sibling.before.definitions[0].id
+                target = sibling.action.definition.id
+                if selected.setdefault(source, target) != target:
+                    raise InvalidDecisionError(message="Select one target for each occurrence.")
+        if not selected:
+            result.append(effect)
+            continue
+        (value,) = effect.definitions
+        rebound = rebind(original=value, selected=selected)
+        if rebound == value:
+            result.append(effect)
+            continue
+        if isinstance(effect.action, EditDefinition):
+            raise InvalidDecisionError(
+                message="Edit the dependent with the inspected mapping target."
+            )
+        proposed = replace(case.definitions[0], body=rebound.body)
+        checked = replace(
+            case,
+            definitions=(proposed, *case.definitions[1:]),
+            proposed_support=reviewed_support(definition=proposed, support=case.proposed_support),
+        )
+        result.append(replace(effect, rebound=checked, definitions=(rebound,)))
     return tuple(result)
 
 

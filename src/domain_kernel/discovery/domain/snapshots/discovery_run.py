@@ -14,6 +14,9 @@ from domain_kernel.shared.validators.text_validation import TextValidation
 
 if TYPE_CHECKING:
     from domain_kernel.discovery.domain.snapshots.discovery_result import DiscoveryResult
+    from domain_kernel.discovery.domain.value_objects.execution_decision import ExecutionDecision
+    from domain_kernel.discovery.domain.value_objects.proposal_admission import ProposalAdmission
+    from domain_kernel.discovery.domain.value_objects.sealed_draft import SealedDraft
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -27,6 +30,9 @@ class DiscoveryRun:
     workflow_profile: str | None = None
     schema_version: str | None = None
     previous_outcomes: tuple[DiscoveryOutcome, ...] = ()
+    sealed: SealedDraft | None = None
+    admissions: tuple[ProposalAdmission, ...] = ()
+    execution: tuple[ExecutionDecision, ...] = ()
 
     def __post_init__(self) -> None:
         """Require the captured schema bytes and detached exact source checkpoints."""
