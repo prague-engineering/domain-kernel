@@ -171,6 +171,21 @@ def test_retired_greeting_and_only_approved_inventory_change() -> None:
         | publication
         | exchange
         | {"evaluation"}
+        | {
+            "WorkspaceMaintenance",
+            "MaintenanceError",
+            "WorkspaceTarget",
+            "MaintenanceWindow",
+            "WorkspaceOrigin",
+            "WorkBinding",
+            "ReconciliationDecision",
+            "ReconciliationReceipt",
+            "RestoredHold",
+            "WorkspaceInspection",
+            "BackupReceipt",
+            "PendingRestore",
+            "VerifiedWorkspace",
+        }
     )
     assert added <= set(dk.__all__)
     original = "\n".join(sorted((set(dk.__all__) - added) | contract.removed.keys()))
