@@ -83,6 +83,9 @@ def test_ci_caches_only_pinned_inputs() -> None:
     }
     for job, spec in workflow.jobs.items():
         for step in spec.steps:
+            if str(step.get("uses")).startswith("astral-sh/setup-uv@"):
+                options = TypeAdapter(dict[str, object]).validate_python(step["with"])
+                assert options.get("enable-cache") is False, job
             if str(step.get("uses")).startswith("actions/cache@"):
                 assert step["uses"] == pin
                 inputs = TypeAdapter(dict[str, str]).validate_python(step["with"])

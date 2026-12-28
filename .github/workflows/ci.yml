@@ -235,11 +235,9 @@ jobs:
         with:
           version: ${{ env.UV_VERSION }}
           python-version: ${{ matrix.python }}
-          enable-cache: true
-          cache-dependency-glob: uv.lock
-          # Prune prebuilt wheels to leave space for the pinned notebook inputs.
-          cache-suffix: locked
-          prune-cache: true
+          # Keep uv's cache local to the job. Even pruned archives exceeded 3 GB
+          # per job and restored more slowly than a fresh locked install.
+          enable-cache: false
       - name: Verify committed and synchronized lockfile
         run: |
           git ls-files --error-unmatch uv.lock
@@ -428,10 +426,7 @@ jobs:
         with:
           version: ${{ env.UV_VERSION }}
           python-version: '3.13'
-          enable-cache: true
-          cache-dependency-glob: uv.lock
-          cache-suffix: notebook
-          prune-cache: true
+          enable-cache: false
       - name: Install locked notebook development tooling
         run: uv sync --locked --group notebook --extra documents --extra ontology --extra linkml --extra s3 --extra sharepoint --extra postgres
       - name: Check pairing, capability coverage, source pins and saved outputs
@@ -562,9 +557,7 @@ jobs:
         with:
           version: ${{ env.UV_VERSION }}
           python-version: '3.13'
-          cache-dependency-glob: uv.lock
-          cache-suffix: docs
-          prune-cache: true
+          enable-cache: false
       - run: pnpm install --frozen-lockfile
       - run: pnpm --filter @domain-kernel/docs exec playwright install --with-deps chromium
       - run: pnpm check:docs
