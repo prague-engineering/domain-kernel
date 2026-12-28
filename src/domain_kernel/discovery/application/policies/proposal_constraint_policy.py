@@ -50,15 +50,17 @@ _MAX_EXPRESSION = 65536
 _MAX_SHAPES = 8
 _CODE = re.compile(
     r"""
-    (?:^|;)[ \t]*(?:\x60{3}|\#!|@|(?:async|def|class|assert|del|import|from|global|
-        nonlocal|pass|continue|break|raise|return|try|with|while)\b)
+    (?:^|;)[ \t]*(?:\x60{3}|\#!|@|(?:async|def|class|assert|del|from|global|
+        nonlocal|pass|continue|break|raise|try|with|while)\b)
     | \b__\w+__ | := | \x00 | \\\n | (?<![=<>!])=(?!=)
-    | \b(?:await|yield|lambda)\b | \b(?i:f|fr|rf|t|tr|rt)['"]
+    | \blambda\b | \b(?i:f|fr|rf|t|tr|rt)['"]
     | (?:^|;)[ \t]*(?:if|for|match|case)\b[^\n;]*:
-    | (?:^|;)[ \t]*[^\W\d]\w*[ \t]*:[ \t]*\w+(?:\.\w+)*(?:[ \t]*$|\[)
+    | (?:^|;)[ \t]*[^\W\d]\w*(?:[ \t]*(?:\.[ \t]*\w+|\[[^\[\]\n]*\]))*
+        [ \t]*:[ \t]*\w+(?:\.\w+)*[ \t]*(?:$|[;#|\[])
     """,
     re.MULTILINE | re.VERBOSE,
 )
+_STATEMENT = re.compile(r"(?m)(?:^|;)[ \t]*(?:return|import)\b(?:[ \t]+(\w+)[ \t]+(\w+))?")
 _TEXT_TOKEN = re.compile(r"\w+|[^\s]")
 _ALLOWED = SHACL_CORE_PREDICATES | {f"{RDF}first", f"{RDF}rest", f"{RDF}type"}
 
@@ -156,6 +158,13 @@ class ProposalConstraintPolicy:
         normalized = text.replace("\r\n", "\n").replace("\r", "\n")
         if _CODE.search(normalized):
             raise ValueError
+        # Two adjacent ordinary names distinguish "import duties apply" from
+        # "import duties as fees" and "return rejected invoices" from "return rejected".
+        for statement in _STATEMENT.finditer(normalized):
+            if not all(
+                word.isidentifier() and not iskeyword(word) for word in statement.groups("")
+            ):
+                raise ValueError
         ProposalConstraintPolicy._operands(text=normalized)
 
     @staticmethod
@@ -167,10 +176,13 @@ class ProposalConstraintPolicy:
         for line in text.splitlines():
             # Adjacent prose words cannot straddle a statement boundary.
             before = ""
-            if not depth:
-                previous = ""
+            previous = previous if depth else ""
             for token in _TEXT_TOKEN.finditer(line):
                 word = token.group()
+                if word in {"await", "yield"} and (
+                    not previous.isidentifier() or iskeyword(previous)
+                ):
+                    raise ValueError
                 if word == "(" and previous:
                     ProposalConstraintPolicy._parenthesis(
                         previous=previous,

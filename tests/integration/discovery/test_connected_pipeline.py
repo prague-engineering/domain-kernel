@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -17,6 +17,7 @@ from domain_kernel._composition import source_runtime
 from domain_kernel._database import SQLiteSettings, SQLiteUnitOfWorkFactory
 from domain_kernel._settings import load_settings
 from domain_kernel.discovery.api.proposal_invocation import ProposalInvocation
+from domain_kernel.discovery.application.policies import proposal_constraint_policy
 from domain_kernel.discovery.application.policies.proposal_constraint_policy import (
     ProposalConstraintPolicy,
 )
@@ -40,6 +41,7 @@ from tests.support.evidence_reader import LIMITS, OfflineResolver, ingest, prose
 from tests.support.inference import fixture_gateway
 
 if TYPE_CHECKING:
+    from collections.abc import Generator
     from pathlib import Path
 
     from domain_kernel.discovery.application.commands.extract_captured_proposals_command import (
@@ -327,6 +329,108 @@ async def test_missing_validator_then_recovered_review(tmp_path: Path) -> None:
     refreshed = await model.preview_decision(case=parent, decision=_APPROVE)
     assert not refreshed.blockers
     _ = await model.record_decision(preview=refreshed, idempotency_key="validator")
+
+
+@contextmanager
+def _observe_shape_parser() -> Generator[list[bytes]]:
+    """Count real parser calls and reject use under a SQL transaction."""
+    in_transaction: set[object] = set()
+    parsed: list[bytes] = []
+
+    def observe(*, document: dk.OntologyDocument, limits: dk.OntologyLimits) -> dk.OntologyClosure:
+        assert not in_transaction
+        parsed.append(document.payload)
+        return dk.load_ontology(document=document, limits=limits)
+
+    def begin(connection: object) -> None:
+        in_transaction.add(connection)
+
+    def end(connection: object) -> None:
+        in_transaction.discard(connection)
+
+    event.listen(Engine, "begin", begin)
+    event.listen(Engine, "commit", end)
+    event.listen(Engine, "rollback", end)
+    try:
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(proposal_constraint_policy, "load_ontology", observe)
+            yield parsed
+    finally:
+        event.remove(Engine, "begin", begin)
+        event.remove(Engine, "commit", end)
+        event.remove(Engine, "rollback", end)
+
+
+@pytest.mark.parametrize("grouped", [True, False])
+async def test_review_edited_shape_outside_transaction(tmp_path: Path, *, grouped: bool) -> None:
+    _, result = await _connected(tmp_path)
+    model = await _reopen(tmp_path)
+    cases = (await model.list_review_cases(reconciliation_id=result.reconciliation_id)).items
+    case = next(c for c in cases if c.definitions[0].name == "parent")
+    definition = case.definitions[0]
+    assert isinstance(definition.body, dk.RuleDefinition)
+    prefix = "@prefix sh: <http://www.w3.org/ns/shacl#> . "
+    shape = replace(
+        conformance.restriction(),
+        language=dk.ConstraintLanguage.SHACL,
+        expression=prefix + "<urn:test> a sh:NodeShape ; sh:targetClass <urn:Order> .",
+    )
+    body = replace(
+        definition.body,
+        constraints=(shape,),
+        cardinality=definition.body.cardinality if grouped else None,
+    )
+    edit = dk.EditDefinition(
+        target=definition,
+        reason="Clarify the required order shape.",
+        body=body,
+        qualifications=(replace(QUALIFICATION, clause="Domestic orders only."),),
+    )
+    if grouped:
+        parent = await model.propose_change_set(
+            expected_workspace_revision=model.info.revision,
+            decisions=tuple(
+                dk.CaseDecision(
+                    case_id=c.id,
+                    expected_version=c.version,
+                    decision=edit if c == case else _APPROVE,
+                )
+                for c in cases
+            ),
+            reason="Review the order shape with its dependencies.",
+        )
+    else:
+        parent = case
+        malformed = replace(shape, expression=prefix + "invalid Turtle")
+        refused = await model.preview_decision(
+            case=case, decision=replace(edit, body=replace(body, constraints=(malformed,)))
+        )
+        assert {issue.code for issue in refused.blockers} == {"unsafe_constraint"}
+        with pytest.raises(dk.InvalidDecisionError):
+            _ = await model.record_decision(preview=refused)
+        assert not (await model.list_definitions()).items
+    decision = _APPROVE if grouped else edit
+
+    def unavailable(*, document: dk.OntologyDocument, limits: dk.OntologyLimits) -> None:
+        assert document.payload == shape.expression.encode()
+        assert limits.max_documents == 1
+        raise UnsupportedCapabilityError
+
+    with _observe_shape_parser() as parsed:
+        preview = await model.preview_decision(case=parent, decision=decision)
+        assert not preview.blockers
+        assert parsed == [shape.expression.encode()]
+        with pytest.MonkeyPatch.context() as offline:
+            offline.setattr(proposal_constraint_policy, "load_ontology", unavailable)
+            blocked = await model.preview_decision(case=parent, decision=decision)
+            assert {i.code for i in blocked.blockers} == {"unsupported_constraint_profile"}
+            with pytest.raises(dk.StaleStateError):
+                _ = await model.record_decision(preview=preview, idempotency_key="shape")
+            assert not (await model.list_definitions()).items
+        refreshed = await model.preview_decision(case=parent, decision=decision)
+        _ = await model.record_decision(preview=refreshed, idempotency_key="shape")
+        assert parsed == [shape.expression.encode()] * 3
+    assert (await model.get_definition(name="parent")).body == body
 
 
 async def test_cancel_group_after_second_insert(tmp_path: Path) -> None:

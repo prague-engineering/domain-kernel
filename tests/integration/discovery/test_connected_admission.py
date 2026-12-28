@@ -123,7 +123,7 @@ async def test_withdrawal_survives_takeover_and_lost_stop_reply(tmp_path: Path) 
         _ = await model.propose_alignment(discovery_id=result.discovery_id, idempotency_key="new")
     assert snapshot_rows(path) == before
     assert await model.get_alignment(alignment_id=result.reconciliation_id) == expected
-    current = await _confirm_after_takeover(path=path, withdrawal=withdrawal, frame=frame)
+    current = await confirm_after_takeover(path=path, withdrawal=withdrawal, frame=frame)
     stopped = stored_run(path, result)
     assert stopped.admissions == run.admissions
     stop = ExecutionAuthority.inspect(run=stopped, frame=frame)
@@ -159,7 +159,7 @@ async def test_withdrawal_survives_takeover_and_lost_stop_reply(tmp_path: Path) 
     ]
 
 
-async def _confirm_after_takeover(
+async def confirm_after_takeover(
     *, path: Path, withdrawal: DiscoveryRun, frame: AdmissionFrame
 ) -> _Worker:
     resources = SQLiteUnitOfWorkFactory(settings=SQLiteSettings(path=path))
@@ -230,7 +230,7 @@ async def test_seal_survives_cancelled_commit(tmp_path: Path, *, withdraw: bool)
             withdrawn = await ExecutionAuthority.withdraw(
                 transaction=tx, run=run, frame=frame, grant=grant
             )
-        _ = await _confirm_after_takeover(path=path, withdrawal=withdrawn, frame=frame)
+        _ = await confirm_after_takeover(path=path, withdrawal=withdrawn, frame=frame)
         blocked = await model.resume_discovery(run_id=interrupted.id)
         assert not blocked.discovery_id
         stopped = stored_run(path, interrupted)

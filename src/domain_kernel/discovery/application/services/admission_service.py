@@ -32,6 +32,7 @@ from domain_kernel.sources.application.ports import ParsedSourceRepository, Sour
 if TYPE_CHECKING:
     from domain_kernel.discovery.application.state.leased_extraction import _LeasedExtraction
     from domain_kernel.discovery.application.state.worker import _Worker
+    from domain_kernel.discovery.domain.identifiers.discovery_draft_id import DiscoveryDraftId
     from domain_kernel.discovery.domain.snapshots.discovery_draft import DiscoveryDraft
     from domain_kernel.discovery.domain.snapshots.discovery_run import DiscoveryRun
     from domain_kernel.discovery.domain.value_objects.proposal_identity import ProposalIdentity
@@ -78,6 +79,18 @@ class AdmissionService:
             raise AdmissionService.refusal()
         await AdmissionService.fence(transaction=transaction, owner=owner)
         return transaction
+
+    @staticmethod
+    async def check_repair(
+        *, transaction: Transaction, owner: _Worker | None, prior: DiscoveryDraft | None
+    ) -> None:
+        """Check the exact predecessor under the run fence before claiming repair work."""
+        if prior is None:
+            return
+        if owner is None or prior.id != owner.run.snapshot.discovery_id:
+            raise AdmissionService.refusal()
+        _ = await AdmissionService.current(transaction=transaction, owner=owner)
+        _ = AdmissionService.proof(run=owner.run, draft=prior)
 
     @staticmethod
     async def pins(
@@ -293,6 +306,12 @@ class AdmissionService:
         if sealed is None:
             return None
         ExecutionAuthority.require(run=run, frame=sealed.frame)
+        if sealed.frame.prior is not None:
+            # A repair has its own grant. Its predecessor can be stopped independently
+            # while the repair is sealed, including across a lease takeover.
+            if sealed.frame.prior != run.snapshot.discovery_id:
+                raise AdmissionService.refusal()
+            _ = AdmissionService._authorized(run=run, draft_id=sealed.frame.prior)
         if (
             sealed.binding != digest(sealed.frame)
             or invocation.request_hash != sealed.frame.intent
@@ -367,13 +386,19 @@ class AdmissionService:
         return admission
 
     @staticmethod
-    def proof(*, run: DiscoveryRun, draft: DiscoveryDraft) -> ProposalAdmission:
-        """Check the immutable admission independently of subsequent approved revisions."""
-        matches = [a for a in run.admissions if a.frame.draft_id == draft.id]
+    def _authorized(*, run: DiscoveryRun, draft_id: DiscoveryDraftId) -> ProposalAdmission:
+        """Resolve the current execution decision for exactly one admitted draft."""
+        matches = [a for a in run.admissions if a.frame.draft_id == draft_id]
         if len(matches) != 1:
             raise AdmissionService.refusal()
         admission = matches[0]
         ExecutionAuthority.require(run=run, frame=admission.frame)
+        return admission
+
+    @staticmethod
+    def proof(*, run: DiscoveryRun, draft: DiscoveryDraft) -> ProposalAdmission:
+        """Check the immutable admission independently of subsequent approved revisions."""
+        admission = AdmissionService._authorized(run=run, draft_id=draft.id)
         AdmissionService._verify(run=run, draft=draft, frame=admission.frame)
         if admission.binding != digest(
             (

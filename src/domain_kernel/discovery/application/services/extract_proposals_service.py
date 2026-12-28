@@ -267,6 +267,9 @@ class ExtractProposalsService(ExtractProposals):
         )
 
         async with self._transaction() as transaction:
+            await AdmissionService.check_repair(
+                transaction=transaction, owner=command.owner, prior=request.schema_prior
+            )
             lease = await transaction.operations.claim(invocation=invocation, owner=uuid4().hex)
             if isinstance(lease, OperationOutcome):
                 if lease.resource_kind != "discovery_draft":
