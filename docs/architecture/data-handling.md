@@ -59,7 +59,10 @@ constraints, effective value, state, controlling settings, next action and an
 explanation derived from the same fields. An undisclosed host ceiling leaves
 the SDK value an upper bound. Tied ceilings appear together. A disabled
 optional gateway cap, an unknown external ceiling and an inapplicable run
-deadline have different meanings. A source override of `None` inherits the
+deadline have different meanings. Omitting a gateway limit reports a default.
+Passing the same value explicitly reports Python as its origin, including
+an explicit `None` on an optional cap. Client binding preserves this distinction
+for nested providers and stage routes. A source override of `None` inherits the
 configured ceiling. Invalid keywords or a foreign callable are refused.
 
 - Standalone inference defaults to 60 seconds. With the example above the
@@ -239,6 +242,12 @@ endpoint ends in `/chat/completions`. Set `LITELLM_LOCAL_MODEL_COST_MAP=True`
 before importing LiteLLM. Disable callbacks, caches, debugging and alternate
 routes. An enabled classifier uses a separate destination and needs its own
 grant. A replay miss checks its delegate.
+
+The managed LiteLLM path accepts one choice with a `stop` or `length`
+finish reason. It checks the reply before LiteLLM can log or normalize an
+unknown reason. A truncated reply still reports truncation. An unsupported
+reply after dispatch leaves delivery unresolved. Reconcile it before any
+repeat. SDK usage logs omit the provider's finish text.
 
 An application-owned implementation keeps `generate(*, request)`. To release
 inputs to that code explicitly, use

@@ -28,6 +28,7 @@ from domain_kernel.discovery.application.protocols.schema_discovery_gateway impo
 from domain_kernel.discovery.application.results.model_response import ModelResponse
 from domain_kernel.discovery.application.results.truncated_response import TruncatedResponse
 from domain_kernel.discovery.infrastructure.decisions.gateway import Gateway
+from domain_kernel.discovery.infrastructure.gateway_options import GatewayOptions
 from domain_kernel.discovery.infrastructure.host_managed_gateway import HostManagedGateway
 from domain_kernel.discovery.infrastructure.inference_access import InferenceAccess
 from domain_kernel.discovery.infrastructure.litellm_gateway import LiteLLMGateway
@@ -49,7 +50,7 @@ if TYPE_CHECKING:
 
 
 @dataclass(frozen=True, kw_only=True)
-class LocalReplayGateway(ModelGateway):
+class LocalReplayGateway(GatewayOptions, ModelGateway):
     """Record with a provider, or replay an exact request when no provider is supplied."""
 
     path: Path

@@ -12,6 +12,9 @@ import pytest
 from pydantic import TypeAdapter
 
 import domain_kernel as dk
+from domain_kernel.discovery.application.errors.truncated_response_error import (
+    TruncatedResponseError,
+)
 from tests.support.discovery.create_discovery_workspace import (
     DISCOVERY_STATEMENT,
     create_discovery_workspace,
@@ -29,6 +32,7 @@ class _Receiver:
     def __init__(self) -> None:
         self.bodies: list[bytes] = []
         self.addresses: list[bytes] = []
+        self.finish_reason: str = "stop"
 
     async def receive(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         header = await reader.readuntil(b"\r\n\r\n")
@@ -45,11 +49,12 @@ class _Receiver:
                 "object": "chat.completion",
                 "created": 1,
                 "model": "freight",
+                "usage": {"prompt_tokens": 42, "completion_tokens": 9, "total_tokens": 51},
                 "choices": [
                     {
                         "index": 0,
                         "message": {"role": "assistant", "content": "{}"},
-                        "finish_reason": "stop",
+                        "finish_reason": self.finish_reason,
                     }
                 ],
             }
@@ -490,3 +495,50 @@ async def test_unavailable_local_endpoint_never_changes_provider(
         assert (await journal.generate(request=request)).output_json == "{}"
         assert attempts == [endpoint, endpoint, endpoint]
         assert len(recipient.bodies) == 1
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_litellm_checks_the_reply_before_vendor_logging(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    monkeypatch.setenv("LITELLM_MODE", "PRODUCTION")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    receiver = _Receiver()
+    async with await asyncio.start_server(receiver.receive, host="127.0.0.1", port=0) as server:
+        base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/v1"
+        target = dk.InferenceDestination(
+            url=base + "/chat/completions", deployment="openai/freight"
+        )
+
+        def connect() -> dk.LiteLLMGateway:
+            return dk.LiteLLMGateway(
+                api_base=base,
+                model=target.deployment,
+                api_key="fixture",
+                access=replace(synthetic_access(destination=target), state_directory=tmp_path),
+            )
+
+        request = replace(
+            make_request(name="doc", text="Freight.", scope="Scope", arm="checked"),
+            provider_stage="extract",
+        )
+        with caplog.at_level("INFO"):
+            response = await connect().generate(request=request)
+            assert response.output_json == "{}"
+            assert "input=42 output=9" in caplog.text
+            receiver.finish_reason = "length"
+            with pytest.raises(TruncatedResponseError):
+                _ = await connect().generate(request=replace(request, request_id="truncated"))
+
+            receiver.finish_reason = "private-quotation-172"
+            invalid = replace(request, request_id="invalid")
+            with pytest.raises(dk.DispatchUncertainError) as error:
+                _ = await connect().generate(request=invalid)
+            with pytest.raises(dk.DispatchUncertainError):
+                _ = await connect().generate(request=invalid)
+        assert receiver.finish_reason not in caplog.text
+        assert receiver.finish_reason not in str(error.value)
+        expected_sends = 3  # success, truncation and the single unresolved handoff
+        assert len(receiver.bodies) == expected_sends
