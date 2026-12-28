@@ -632,3 +632,58 @@
 "evaluation.Track" = { COMMON = "'common'", SPECIALIST = "'specialist'" }
 "evaluation.WitnessGroup" = { construction = "keywords", id = "WitnessGroupId", members = "Sequence[Locator]" }
 "evaluation.WitnessGroupId" = { construction = "positional", value = "str" }
+
+# Evaluation scoring contracts (#89)
+"evaluation.Action" = { READ = "'read'", WRITE = "'write'" }
+"evaluation.Alert" = { construction = "keywords", conflict = "str", citations = "Sequence[str]", precedence = "str | None = None" }
+"evaluation.Answer" = { construction = "keywords", question = "QuestionId", delivery = "Delivery", alerts = "Sequence[Alert] = ()" }
+"evaluation.Attempt" = { construction = "keywords", seal = "Seal", report = "ContentHash", delivery = "Delivery", missed = "tuple[ObservableId, ...]", unsupported = "tuple[DefinitionKind, ...]", usage = "Usage" }
+"evaluation.Authority" = { protocol = "static" }
+"evaluation.BoundCheck" = { construction = "keywords", probe = "ProbeId", name = "str", conforming = "int", near_miss = "int" }
+"evaluation.Citation" = { construction = "keywords", id = "str", location = "Locator" }
+"evaluation.Claim" = { construction = "keywords", part = "str", fact = "Fact", citations = "Sequence[Reference] = ()" }
+"evaluation.Comparison" = { construction = "keywords", before = "Seal", after = "Seal", before_report = "ContentHash", after_report = "ContentHash", agreement = "Ratio", gained = "tuple[ObservableId, ...] | None", lost = "tuple[ObservableId, ...] | None", critical_gained = "tuple[ObservableId, ...] | None", critical_lost = "tuple[ObservableId, ...] | None", added = "tuple[ScoringIssue, ...]", removed = "tuple[ScoringIssue, ...]", critical_added = "tuple[ScoringIssue, ...]", critical_removed = "tuple[ScoringIssue, ...]", format = "derived Literal['evaluation.comparison.v1'] = 'evaluation.comparison.v1'" }
+"evaluation.Conflict" = { construction = "keywords", id = "str", question = "QuestionId", first = "Locator", second = "Locator", precedence = "str | None = None" }
+"evaluation.Cost" = { construction = "keywords", currency = "str", cost_micros = "int", failed_micros = "int" }
+"evaluation.Counts" = { construction = "keywords", kind = "DefinitionKind | DetailKind", precision = "Ratio", recall = "Ratio" }
+"evaluation.DecisionSet" = { construction = "keywords", seal = "Seal", votes = "Sequence[Vote]", parent_digest = "ContentHash | None = None", format = "derived Literal['evaluation.judgments.v1'] = 'evaluation.judgments.v1'" }
+"evaluation.Detail" = { construction = "keywords", alternative = "AlternativeId", slot = "SlotId", kind = "DetailKind" }
+"evaluation.DetailKind" = { CLAUSE = "'clause'", CONSTRAINT = "'constraint'" }
+"evaluation.Emission" = { construction = "keywords", id = "str", name = "str", kind = "DefinitionKind | DetailKind", claims = "Sequence[Claim]", source = "str | None = None", target = "str | None = None", shape = "EmissionSlot | None = None", question = "QuestionId | None = None", minimum = "int | None = None", maximum = "int | None = None" }
+"evaluation.Error" = { UNSUPPORTED = "'unsupported'", CONTRADICTION = "'contradiction'", FABRICATION = "'fabrication'", DUPLICATE = "'duplicate'", FALSE_MERGE = "'false_merge'", FALSE_SPLIT = "'false_split'", WRONG_JOIN = "'wrong_join'", WRONG_ROLE = "'wrong_role'", WRONG_DATE = "'wrong_date'", WRONG_FORCE = "'wrong_force'", CHANGED_EXCEPTION = "'changed_exception'", COUNTEREXAMPLE = "'counterexample'", WRONG_SHAPE = "'wrong_shape'", REJECTED = "'rejected'", MISSING = "'missing'" }
+"evaluation.EvidenceCounts" = { construction = "keywords", original = "tuple[Locator, ...]", parsed = "Ratio", issued = "Ratio", selected = "Ratio", resolution = "Ratio", in_scope_resolution = "Ratio", support = "Ratio", complete = "Ratio" }
+"evaluation.Extra" = { construction = "keywords", name = "str", kind = "DefinitionKind | DetailKind", part = "str", fact = "Fact", evidence = "Observable", source = "str | None = None", target = "str | None = None" }
+"evaluation.Fact" = { construction = "keywords", subject = "str", role = "str", value = "str", qualifications = "Sequence[str] = ()", time = "str | None = None", force = "str | None = None", exception = "str | None = None" }
+"evaluation.Finding" = { ACCEPT = "'accept'", REJECT = "'reject'", UNRESOLVED = "'unresolved'" }
+"evaluation.Grant" = { construction = "keywords", vote = "ContentHash", principal = "str", role = "ReviewerRole", blinded = "bool", independent = "bool", qualified = "bool" }
+"evaluation.Guide" = { construction = "keywords", meanings = "Sequence[Meaning]", links = "Sequence[Link] = ()", extras = "Sequence[Extra] = ()", details = "Sequence[Detail] = ()", bounds = "Sequence[BoundCheck] = ()", prohibitions = "Sequence[Prohibition] = ()", conflicts = "Sequence[Conflict] = ()", unanswerable = "Sequence[QuestionId] = ()", out_of_profile = "Sequence[str] = ()", format = "derived Literal['evaluation.guide.v1'] = 'evaluation.guide.v1'" }
+"evaluation.IssueOrigin" = { EMISSION = "'emission'", SLOT = "'slot'", PROBE = "'probe'", OBSERVABLE = "'observable'", REVIEW = "'review'", DELIVERY = "'delivery'" }
+"evaluation.Judgments" = { construction = "keywords", record = "DecisionSet" }
+"evaluation.Kind" = { alias = "DefinitionKind | DetailKind" }
+"evaluation.Link" = { construction = "keywords", alternative = "AlternativeId", slot = "SlotId", source = "SlotId", target = "SlotId", inverse = "str | None = None" }
+"evaluation.Meaning" = { construction = "keywords", observable = "ObservableId", fact = "Fact", synonyms = "Sequence[Fact] = ()", date = "bool = False" }
+"evaluation.Measure" = { RECALL = "'recall'", PRECISION = "'precision'", SLOT_RECALL = "'slot_recall'", RESOLUTION = "'resolution'", SUPPORT = "'support'", COMPLETENESS = "'completeness'" }
+"evaluation.Observation" = { construction = "keywords", blind_id = "str", input_digest = "ContentHash", stage = "Stage", delivery = "Delivery", emissions = "Sequence[Emission]", citations = "Sequence[Citation] = ()", answers = "Sequence[Answer] = ()", parsed = "Sequence[Locator] | None = None", issued = "Sequence[Locator] | None = None", selected = "Sequence[Locator] | None = None", unsupported = "Sequence[DefinitionKind] = ()", usage = "Usage = Usage()", format = "derived Literal['evaluation.observation.v1'] = 'evaluation.observation.v1'" }
+"evaluation.Policy" = { construction = "keywords", version = "str", thresholds = "Sequence[Threshold]", vetoes = "Sequence[Error] = ()", required_probes = "Sequence[ProbeId] = ()", format = "derived Literal['evaluation.policy.v1'] = 'evaluation.policy.v1'" }
+"evaluation.ProbeResult" = { construction = "keywords", probe = "ProbeId", passed = "bool | None", conforming = "bool | None = None", near_miss_rejected = "bool | None = None" }
+"evaluation.Prohibition" = { construction = "keywords", probe = "ProbeId", fact = "Fact" }
+"evaluation.Purpose" = { ROUTINE = "'routine'", CONSEQUENTIAL = "'consequential'", AMBIGUOUS = "'ambiguous'", THRESHOLD = "'threshold'", MAPPING = "'mapping'" }
+"evaluation.Questions" = { construction = "keywords", appropriate = "Ratio", wrongful = "Ratio", detection = "Ratio", alerts = "Ratio", errors = "Ratio" }
+"evaluation.Ratio" = { construction = "keywords", numerator = "int | None", denominator = "int | None", reason = "str | None = None" }
+"evaluation.Reference" = { construction = "keywords", citation = "str", role = "str" }
+"evaluation.Report" = { construction = "keywords", seal = "Seal", observation = "Observation", recall = "Ratio", recovered = "tuple[ObservableId, ...]", missed = "tuple[ObservableId, ...]", supported = "tuple[Fact, ...] | None", units = "tuple[Counts, ...]", probes = "tuple[ProbeResult, ...]", issues = "tuple[ScoringIssue, ...]", evidence = "EvidenceCounts", questions = "Questions", question_ids = "tuple[QuestionId, ...]", critical_missed = "tuple[ObservableId, ...]", complete = "bool", unresolved = "bool", policy = "Policy | None", verdict = "Verdict | None", judgment_digest = "ContentHash | None", previous = "ContentHash | None", excluded = "tuple[str, ...]", format = "derived Literal['evaluation.report.v1'] = 'evaluation.report.v1'" }
+"evaluation.Review" = { construction = "keywords", id = "str", observable = "ObservableId | None", group = "WitnessGroupId | None", source = "Locator", purpose = "Purpose" }
+"evaluation.ReviewerRole" = { GRADER = "'grader'", ADJUDICATOR = "'adjudicator'" }
+"evaluation.Revision" = { construction = "keywords", task = "ScoringTask", judgments = "Judgments" }
+"evaluation.Scope" = { construction = "keywords", profile = "str", allowance = "str", trial = "str", replay_of = "str | None = None", required = "bool = True" }
+"evaluation.ScoringIssue" = { construction = "keywords", item = "str", error = "Error", critical = "bool", part = "str | None = None", origin = "IssueOrigin = IssueOrigin.EMISSION", question = "QuestionId | None = None" }
+"evaluation.ScoringTask" = { construction = "keywords", case = "PreparedCase", key = "BoundExpectations", guide = "Guide", seal = "Seal | None" }
+"evaluation.Seal" = { construction = "keywords", manifest = "ScoringManifest", family = "FamilyId", track = "Track", split = "Split", scope = "Scope", stage = "Stage", blind_id = "str", output_digest = "ContentHash", guide_digest = "ContentHash", alternative = "AlternativeId | None", policy_digest = "ContentHash | None = None", reviews = "Sequence[Review] = ()", scorer = "derived Literal['evaluation.score.v1'] = 'evaluation.score.v1'" }
+"evaluation.Stage" = { PARSED = "'parsed'", DRAFT = "'draft'", ADMITTED = "'admitted'", REPAIRED = "'repaired'", PENDING = "'pending'", REVIEWED = "'reviewed'", REOPENED = "'reopened'" }
+"evaluation.Summary" = { construction = "keywords", attempts = "tuple[Attempt, ...]", tracks = "tuple[TrackSummary, ...]", format = "derived Literal['evaluation.summary.v1'] = 'evaluation.summary.v1'" }
+"evaluation.Threshold" = { construction = "keywords", measure = "Measure", minimum_bps = "int", tolerance_bps = "int = 0", kind = "DefinitionKind | DetailKind | None = None" }
+"evaluation.Total" = { construction = "keywords", total = "int | None", missing = "tuple[str, ...]" }
+"evaluation.TrackSummary" = { construction = "keywords", track = "Track", split = "Split", stage = "Stage", profile = "str", allowance = "str", trials = "int", coverage = "Ratio", usable = "Ratio", failed = "tuple[str, ...]", elapsed_ms = "Total", tokens = "Total", cached_tokens = "Total", active_ms = "Total", usable_cases = "int", reviewer_minutes = "Ratio", costs = "tuple[Cost, ...]", missing_cost = "tuple[str, ...]" }
+"evaluation.Usage" = { construction = "keywords", elapsed_ms = "int | None = None", tokens = "int | None = None", cached_tokens = "int | None = None", cost_micros = "int | None = None", currency = "str | None = None", review_ms = "int | None = None", paused_ms = "int | None = None", failure = "str | None = None" }
+"evaluation.Verdict" = { FAIL = "auto()", INCOMPLETE = "auto()", PASS = "auto()" }
+"evaluation.Vote" = { construction = "keywords", assignment = "ContentHash", target = "str", reviewer = "str", role = "ReviewerRole", verdict = "Finding", rationale = "str", disputes = "Sequence[ContentHash] = ()", format = "derived Literal['evaluation.vote.v1'] = 'evaluation.vote.v1'" }

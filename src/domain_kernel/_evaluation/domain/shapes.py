@@ -183,3 +183,12 @@ def normalize_bodies(
             body, cardinality=rule, constraints=_ordered(parts=body.constraints)
         )
     return {key: normalized_body(value) for key, value in normalized.items()}
+
+
+def normalized_owner(*, body: DefinitionBody) -> DefinitionBody:
+    """Compare local copies without discarding cross-definition condition IDs."""
+    if isinstance(body, (ConceptDefinition, StructuredValueDefinition)):
+        return normalized_body(
+            LocalPartsPolicy.normalize_local_parts(body=_declarations(body=body))
+        )
+    return body

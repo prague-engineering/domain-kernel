@@ -1,5 +1,10 @@
-"""Prepare evaluation cases and separate private grading keys from reader inputs."""
+"""Prepare evaluation cases and grade sealed observations offline with private expectations."""
 
+from domain_kernel._evaluation.api.scoring import (
+    Revision,
+    rescore,
+    score,
+)
 from domain_kernel._evaluation.application.cases import (
     EvaluationCase,
     PreparedCase,
@@ -8,6 +13,10 @@ from domain_kernel._evaluation.application.cases import (
     Split,
     Track,
 )
+from domain_kernel._evaluation.application.comparison import (
+    Comparison,
+    compare_reports,
+)
 from domain_kernel._evaluation.application.expectations import (
     BoundExpectations,
     Expectations,
@@ -15,12 +24,51 @@ from domain_kernel._evaluation.application.expectations import (
     ScoringManifest,
 )
 from domain_kernel._evaluation.application.inventory import EvaluationInventory
+from domain_kernel._evaluation.application.judging import (
+    Action,
+    Authority,
+    DecisionSet,
+    Grant,
+)
+from domain_kernel._evaluation.application.scoring import (
+    Report,
+)
+from domain_kernel._evaluation.application.summary import (
+    Attempt,
+    Cost,
+    Summary,
+    Total,
+    TrackSummary,
+    summarize,
+)
+from domain_kernel._evaluation.application.tasks import (
+    Scope,
+    ScoringTask,
+    Seal,
+)
 from domain_kernel._evaluation.domain.alternatives import (
     Alternative,
     Assignment,
     Delivery,
     EmissionInventory,
     EmissionSlot,
+)
+from domain_kernel._evaluation.domain.decisions import (
+    Finding,
+    Purpose,
+    Review,
+    ReviewerRole,
+    Vote,
+)
+from domain_kernel._evaluation.domain.grading import (
+    BoundCheck,
+    Conflict,
+    Detail,
+    Extra,
+    Guide,
+    Link,
+    Meaning,
+    Prohibition,
 )
 from domain_kernel._evaluation.domain.identifiers import (
     AlternativeId,
@@ -41,6 +89,38 @@ from domain_kernel._evaluation.domain.observables import (
     Severity,
     WitnessGroup,
 )
+from domain_kernel._evaluation.domain.observations import (
+    Alert,
+    Answer,
+    Citation,
+    Claim,
+    DetailKind,
+    Emission,
+    Fact,
+    Kind,
+    Observation,
+    Reference,
+    Stage,
+    Usage,
+)
+from domain_kernel._evaluation.domain.policy import (
+    Measure,
+    Policy,
+    Threshold,
+    Verdict,
+)
+from domain_kernel._evaluation.domain.questions import (
+    Questions,
+)
+from domain_kernel._evaluation.domain.results import (
+    Counts,
+    Error,
+    EvidenceCounts,
+    IssueOrigin,
+    ProbeResult,
+    Ratio,
+    ScoringIssue,
+)
 from domain_kernel._evaluation.domain.sources import (
     CaseQuestion,
     CaseSource,
@@ -50,36 +130,84 @@ from domain_kernel._evaluation.domain.sources import (
     SourcePin,
 )
 from domain_kernel._evaluation.infrastructure.files import EvaluationFiles
+from domain_kernel._evaluation.infrastructure.judgments import (
+    Judgments,
+)
 
 __all__ = [
+    "Action",
+    "Alert",
     "Alternative",
     "AlternativeId",
+    "Answer",
     "Assignment",
+    "Attempt",
+    "Authority",
+    "BoundCheck",
     "BoundExpectations",
     "CaseId",
     "CaseQuestion",
     "CaseSource",
+    "Citation",
+    "Claim",
+    "Comparison",
+    "Conflict",
+    "Cost",
+    "Counts",
+    "DecisionSet",
     "Delivery",
+    "Detail",
+    "DetailKind",
+    "Emission",
     "EmissionInventory",
     "EmissionSlot",
+    "Error",
     "EvaluationCase",
     "EvaluationFiles",
     "EvaluationInventory",
+    "EvidenceCounts",
     "ExecutionInput",
     "Expectations",
+    "Extra",
+    "Fact",
     "FamilyId",
+    "Finding",
+    "Grant",
+    "Guide",
+    "IssueOrigin",
+    "Judgments",
+    "Kind",
+    "Link",
     "Locator",
+    "Meaning",
+    "Measure",
     "Observable",
     "ObservableId",
+    "Observation",
     "Outcome",
     "Parser",
+    "Policy",
     "PreparedCase",
     "Probe",
     "ProbeId",
     "ProbeKind",
+    "ProbeResult",
+    "Prohibition",
+    "Purpose",
+    "Questions",
+    "Ratio",
+    "Reference",
+    "Report",
+    "Review",
+    "ReviewerRole",
+    "Revision",
     "Rubric",
     "RubricId",
+    "Scope",
+    "ScoringIssue",
     "ScoringManifest",
+    "ScoringTask",
+    "Seal",
     "Selection",
     "Severity",
     "SlotId",
@@ -87,7 +215,19 @@ __all__ = [
     "SourcePin",
     "SourceResolver",
     "Split",
+    "Stage",
+    "Summary",
+    "Threshold",
+    "Total",
     "Track",
+    "TrackSummary",
+    "Usage",
+    "Verdict",
+    "Vote",
     "WitnessGroup",
     "WitnessGroupId",
+    "compare_reports",
+    "rescore",
+    "score",
+    "summarize",
 ]

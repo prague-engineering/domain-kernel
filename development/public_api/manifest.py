@@ -196,7 +196,13 @@ class Contract(Record):
             if (
                 set(route.errors)
                 - self.names.keys()
-                - {"TypeError", "ValueError", "PermissionError"}
+                - {
+                    "TypeError",
+                    "ValueError",
+                    "PermissionError",
+                    "FileExistsError",
+                    "FileNotFoundError",
+                }
             ):
                 msg = f"Unknown public error for {task}"
                 raise ValueError(msg)
