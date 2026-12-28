@@ -161,6 +161,8 @@ def test_gateway_bound_is_distinct_from_handoff_and_run(tmp_path: Path) -> None:
         )
     )
     report = client.inspect_configuration()
+    assert report.limits["gateway.standalone_timeout"].origin is dk.LimitOrigin.PYTHON
+    assert report.limits["gateway.stage_timeout_seconds"].origin is dk.LimitOrigin.PYTHON
     assert report.limits.call_timeout.state is dk.LimitState.UPPER_BOUND
     assert report.limits.call_timeout.controlling == (
         "inference.timeout_seconds",
@@ -307,3 +309,64 @@ def test_synthetic_worker_profile_cannot_hide_a_host_ceiling(
     disabled = dk.LimitConstraint(path="host", value=None, state=dk.LimitState.DISABLED)
     assert policy(None, disabled).state is dk.LimitState.DISABLED
     assert policy(amount, disabled).effective == amount
+
+
+def test_bound_gateways_distinguish_omitted_limits_from_explicit_defaults(tmp_path: Path) -> None:
+    routed = dk.DiscoveryStageRoute(
+        profile="verify", gateway=dk.LiteLLMGateway(api_key="fixture", max_output_tokens=2048)
+    )
+    implicit = dk.LangGraphDiscoveryGateway(
+        stage_routes={dk.DiscoveryStage.VERIFY: routed},
+        directory=tmp_path,
+        profile="freight",
+        gateway=dk.LocalReplayGateway(
+            path=tmp_path / "replay",
+            profile="local",
+            gateway=dk.LiteLLMGateway(api_key="fixture"),
+        ),
+    )
+    explicit = dk.LangGraphDiscoveryGateway(
+        stage_routes={dk.DiscoveryStage.VERIFY: routed},
+        directory=tmp_path,
+        profile="freight",
+        gateway=dk.LocalReplayGateway(
+            path=tmp_path / "replay",
+            profile="local",
+            gateway=dk.LiteLLMGateway(api_key="fixture", max_output_tokens=2048),
+            max_attempts=1,
+        ),
+        batch_bytes=48_000,
+        concurrency=3,
+        max_request_bytes=512_000,
+        stage_timeout_seconds=None,
+        stage_max_attempts=None,
+        endpoint_concurrency=1,
+    )
+
+    def inspect(gateway: dk.LangGraphDiscoveryGateway) -> dk.LimitReport:
+        config = dk.ClientConfiguration(base_dir=tmp_path, model_gateway=gateway)
+        return dk.Client(config=config).inspect_configuration().limits
+
+    defaults, supplied = inspect(implicit), inspect(explicit)
+    for name in (
+        "batch_bytes",
+        "concurrency",
+        "max_request_bytes",
+        "endpoint_concurrency",
+        "stage_timeout_seconds",
+        "stage_max_attempts",
+        "default.max_attempts",
+        "default.default.max_output_tokens",
+    ):
+        key = f"gateway.{name}"
+        assert defaults[key].configured == supplied[key].configured
+        assert defaults[key].origin is dk.LimitOrigin.DEFAULT
+        assert supplied[key].origin is dk.LimitOrigin.PYTHON
+        assert "(default," in defaults[key].explanation
+        assert "(python," in supplied[key].explanation
+    assert defaults["gateway.verify.max_output_tokens"].origin is dk.LimitOrigin.PYTHON
+    assert supplied["gateway.stage_timeout_seconds"].state is dk.LimitState.DISABLED
+    assert defaults["gateway.standalone_timeout"].origin is dk.LimitOrigin.DEFAULT
+    assert supplied["gateway.standalone_timeout"].origin is dk.LimitOrigin.DEFAULT
+    assert implicit.discovery_profile == explicit.discovery_profile
+    assert not list(tmp_path.iterdir())

@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from domain_kernel.discovery.domain.value_objects.issued_evidence import IssuedEvidence
     from domain_kernel.discovery.domain.value_objects.proposal_batch import ProposalBatch
     from domain_kernel.discovery.domain.value_objects.proposal_scope import ProposalScope
+    from domain_kernel.shared.identifiers.content_hash import ContentHash
     from domain_kernel.sources.domain.models import Evidence
 
 
@@ -41,6 +42,7 @@ class ProposalPolicy:
         batch: ProposalBatch,
         issued: tuple[IssuedEvidence, ...],
         evidence: tuple[Evidence, ...],
+        verified: tuple[ContentHash, ...] | None = None,
     ) -> ValidatedBatch:
         """Resolve the complete detached batch without I/O or identity allocation."""
         scope.descriptor.require_compatible()
@@ -85,7 +87,7 @@ class ProposalPolicy:
             support=support,
             members=members,
             reference_digest=structure,
-            unsupported=ProposalConstraintPolicy.obligations(batch=result),
+            unsupported=ProposalConstraintPolicy.obligations(batch=result, verified=verified),
         )
 
     @staticmethod

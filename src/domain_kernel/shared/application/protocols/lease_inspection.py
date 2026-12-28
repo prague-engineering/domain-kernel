@@ -13,6 +13,6 @@ if TYPE_CHECKING:
 class LeaseInspection(Protocol):
     """Check the same scoped owner and expiry predicates as a fenced write."""
 
-    async def is_current(self, *, invocation: Invocation, lease: Lease) -> bool:
-        """Return whether this exact unexpired lease still owns the unfinished operation."""
+    async def is_current(self, *, invocation: Invocation, lease: Lease, lock: bool = False) -> bool:
+        """Check exact ownership, optionally excluding takeover until the writer commits."""
         ...

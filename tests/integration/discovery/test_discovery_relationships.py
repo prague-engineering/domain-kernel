@@ -43,6 +43,7 @@ from domain_kernel.discovery.application.schemas.claims.claims import Claims
 from domain_kernel.discovery.application.schemas.claims.finding import Finding
 from domain_kernel.discovery.application.schemas.claims.identified_claim import IdentifiedClaim
 from domain_kernel.discovery.application.schemas.claims.qualification import Qualification
+from tests.support.discovery.coordinated_observations import coordinated_observations
 from tests.support.discovery.make_request import make_request
 from tests.support.inference import CAPTURE_RESPONSES, fixture_gateway
 
@@ -61,6 +62,8 @@ class _CandidateList(BaseModel):
 
 
 class _RecordedStages(ModelGateway):
+    supports_schema_discovery: bool = True
+
     def __init__(self, *, claims: list[Claim]) -> None:
         self.claims: list[Claim] = claims
 
@@ -153,8 +156,8 @@ async def test_repeated_predicate_survives_into_distinct_evidence_backed_review_
     model = await project.create_model(
         name="model", kind=ModelKind.OBSERVED, description="Review directed links."
     )
-    result = await model.extract_proposals(
-        source_revisions=[document.revision], idempotency_key="same"
+    result = await coordinated_observations(
+        model=model, source_revisions=[document.revision], idempotency_key="same"
     )
     alignment = await model.propose_alignment(discovery_id=result.id)
     cases = (await model.list_review_cases(reconciliation_id=alignment.id)).items
@@ -170,10 +173,9 @@ async def test_repeated_predicate_survives_into_distinct_evidence_backed_review_
     assert all(
         c.evidence[0].source == document.revision and c.status is CaseStatus.PENDING for c in cases
     )
-    same = await model.extract_proposals(
-        source_revisions=[document.revision], idempotency_key="same"
-    )
-    assert same == result
+    same = await model.discover(sources=[document.revision], idempotency_key="same")
+    assert same.discovery_id == result.id
+    assert same.reconciliation_id == alignment.id
 
 
 async def test_endpoint_check_reads_the_sentence_governing_a_fragment(tmp_path: Path) -> None:
@@ -451,7 +453,9 @@ async def test_homonyms_are_separate_pending_proposals_and_do_not_redirect_alias
             intent=StatementIntent.ASSERTION,
         ),
     )
-    run = await model.extract_proposals(source_revisions=[doc.revision], idempotency_key="scope")
+    run = await coordinated_observations(
+        model=model, source_revisions=[doc.revision], idempotency_key="scope"
+    )
     alignment = await model.propose_alignment(discovery_id=run.id)
     defs = [
         c.definitions[0]
@@ -565,8 +569,8 @@ async def test_pending_proposal_includes_cross_referenced_field_evidence(tmp_pat
     source = await project.ingest_source(
         name="policy", source=ParsedSource(origin=origin, parts=parts)
     )
-    run = await model.extract_proposals(
-        source_revisions=[source.revision], idempotency_key="stable"
+    run = await coordinated_observations(
+        model=model, source_revisions=[source.revision], idempotency_key="stable"
     )
     alignment = await model.propose_alignment(discovery_id=run.id)
     (case,) = (await model.list_review_cases(reconciliation_id=alignment.id)).items
@@ -696,8 +700,8 @@ async def test_newly_reflexive_edges_require_evidence_of_the_action(tmp_path: Pa
         kind=ModelKind.OBSERVED,
         description="Model the participants and actions at this hearing.",
     )
-    run = await model.extract_proposals(
-        source_revisions=[document.revision], idempotency_key="record"
+    run = await coordinated_observations(
+        model=model, source_revisions=[document.revision], idempotency_key="record"
     )
     alignment = await model.propose_alignment(discovery_id=run.id)
     reopened = await client.get_project(name="hearing")

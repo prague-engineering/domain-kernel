@@ -40,6 +40,7 @@ from domain_kernel import (
     StatementForm,
     StatementIntent,
 )
+from tests.support.discovery.coordinated_observations import coordinated_observations
 from tests.support.inference import fixture_gateway
 
 if TYPE_CHECKING:
@@ -69,6 +70,8 @@ _OUTPUT = (
 
 @final
 class _Gateway:
+    supports_schema_discovery: bool = True
+
     async def generate(self, *, request: ModelRequest) -> ModelResponse:
         assert request.inputs[0].text == _PASSAGE
         return ModelResponse(output_json=_OUTPUT, model_id="authored/inventory")
@@ -167,7 +170,16 @@ async def test_ontology_shortlist_keeps_source_suggestions_and_pins_policy(tmp_p
     )
     _ = await model.record_decision(case=case, decision=AcceptChanges(reason="Approve it."))
     capture = await _capture(project=project)
-    draft = await model.extract_proposals(source_revisions=[capture.revision])
+    standalone = await model.extract_proposals(
+        source_revisions=[capture.revision], idempotency_key="standalone"
+    )
+    for key in ("first", "first", "second"):
+        with pytest.raises(StaleStateError, match="coordinated admission"):
+            _ = await model.propose_alignment(discovery_id=standalone.id, idempotency_key=key)
+    assert not (await model.list_review_cases(status=CaseStatus.PENDING)).items
+    draft = await coordinated_observations(
+        model=model, source_revisions=[capture.revision], interrupt_after_admission=True
+    )
     alignment = await model.propose_alignment(discovery_id=draft.id, ontology_shortlist=True)
     (source,) = (
         item for item in alignment.suggestions if item.layer is AlignmentLayer.SOURCE_TO_MODEL
@@ -221,7 +233,7 @@ async def test_persist_both_layers_for_separate_review(
     )
     definition = await model.get_definition(name="catalog-item")
     capture = await _capture(project=project)
-    draft = await model.extract_proposals(source_revisions=[capture.revision])
+    draft = await coordinated_observations(model=model, source_revisions=[capture.revision])
     alignment = await model.propose_alignment(discovery_id=draft.id)
     assert alignment.status is AlignmentStatus.PREPARED
     assert alignment.reference_pack == pack.pin
@@ -281,7 +293,7 @@ async def test_persist_both_layers_for_separate_review(
     assert await offline.get_definition(name="catalog-item") == definition
     assert tuple(bundle.content.definitions) == (replace(definition, rationale=None),)
 
-    new_draft = await model.extract_proposals(source_revisions=[capture.revision])
+    new_draft = await coordinated_observations(model=model, source_revisions=[capture.revision])
     new_alignment = await model.propose_alignment(discovery_id=new_draft.id)
     reused = next(
         x for x in new_alignment.suggestions if x.layer is AlignmentLayer.MODEL_TO_REFERENCE
@@ -306,7 +318,8 @@ async def test_no_pack_skips_the_reference_layer(tmp_path: Path) -> None:
         kind=ModelKind.OBSERVED,
         description="Inventory without a selected pack.",
     )
-    no_pack_draft = await no_pack_model.extract_proposals(
+    no_pack_draft = await coordinated_observations(
+        model=no_pack_model,
         source_revisions=[capture.revision],
     )
     no_pack = await no_pack_model.propose_alignment(discovery_id=no_pack_draft.id)
@@ -347,7 +360,7 @@ async def test_reopen_one_occurrence_preserves_prior_and_unaffected_choices(tmp_
             decision=AcceptChanges(reason="Approve the vocabulary term."),
         )
     capture = await _capture(project=project)
-    draft = await model.extract_proposals(source_revisions=[capture.revision])
+    draft = await coordinated_observations(model=model, source_revisions=[capture.revision])
     alignment = await model.propose_alignment(discovery_id=draft.id)
     cases = (await model.list_review_cases(reconciliation_id=alignment.id)).items
     part = next(case for case in cases if case.definitions[0].name == "part")
@@ -428,7 +441,7 @@ async def test_plan_uses_the_reviewed_prospective_mapping_target(tmp_path: Path)
         description="Preserve separate meanings for catalog types and serialized items.",
     )
     capture = await _capture(project=project)
-    draft = await model.extract_proposals(source_revisions=[capture.revision])
+    draft = await coordinated_observations(model=model, source_revisions=[capture.revision])
     alignment = await model.propose_alignment(discovery_id=draft.id)
     source = next(
         item
@@ -441,13 +454,19 @@ async def test_plan_uses_the_reviewed_prospective_mapping_target(tmp_path: Path)
     )
     original = await model.get_review_case(case_id=source.id)
     before = await model.get_definition(name="part")
-    repeat = await model.extract_proposals(source_revisions=[capture.revision])
+    repeat = await coordinated_observations(model=model, source_revisions=[capture.revision])
     repeated_alignment = await model.propose_alignment(discovery_id=repeat.id)
-    reused = next(
-        item for item in repeated_alignment.suggestions if item.reused_decision_id is not None
+    suggestion = next(
+        item for item in repeated_alignment.suggestions if item.definition_id == before.id
     )
-    assert reused.definition_id == before.id
-    assert reused.evidence == source.evidence
+    assert suggestion.reused_decision_id is None
+    assert suggestion.evidence == source.evidence
+    assert suggestion.proposal_ids != source.proposal_ids
+    repeated = await model.list_review_cases(reconciliation_id=repeated_alignment.id)
+    assert any(
+        item.proposal_ids == suggestion.proposal_ids and item.status is CaseStatus.PENDING
+        for item in repeated.items
+    )
     confirmation = await model.propose_confirmation(
         subject=original,
         reason="Review proof of the original interpretation.",
@@ -508,7 +527,7 @@ async def test_two_clients_reinspect_a_mapping_after_the_target_changes(tmp_path
     approval = AcceptChanges(reason="Verified against the catalog.")
     _ = await model.record_decision(case=pending, decision=approval)
     capture = await _capture(project=project)
-    discovery = await model.extract_proposals(source_revisions=[capture.revision])
+    discovery = await coordinated_observations(model=model, source_revisions=[capture.revision])
     alignment = await model.propose_alignment(discovery_id=discovery.id)
     cases = await model.list_review_cases(reconciliation_id=alignment.id)
     case = next(item for item in cases.items if item.definitions[0].name == "part")

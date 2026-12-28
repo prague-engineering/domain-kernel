@@ -1,4 +1,10 @@
 import domain_kernel as dk
+from domain_kernel import evaluation
+
+async def invalid_case(*, case: evaluation.EvaluationCase, family: evaluation.FamilyId) -> None:
+    _ = await case.prepare({})
+    _ = evaluation.CaseQuestion(id=family, text="Unknown ID domain")
+    _ = evaluation.Parser(separator="exec")
 
 async def invalid(client: dk.Client, project: dk.Project, model: dk.Model, bundle: dk.DomainModelBundle, ident: dk.DefinitionId, source: dk.SourceId) -> None:
     _ = await client.list_projects(count=1)

@@ -544,11 +544,14 @@ class RunDiscoveryService(RunDiscovery):
         worker = _Worker(invocation=invocation, lease=lease, run=current, progress=on_progress)
 
         try:
-            if current.snapshot.status is not RunStatus.INGESTING and any(
-                task.draft_id is None for task in current.tasks
+            if current.snapshot.status is not RunStatus.INGESTING and (
+                any(task.draft_id is None for task in current.tasks)
+                or (
+                    current.sealed is not None
+                    and len(current.sealed.draft.source_revisions) < len(current.tasks)
+                )
             ):
-                # A later source may become available on this attempt. First
-                # checkpoint any alignment already committed for the old subset.
+                # Finish the old subset before newly available sources change its key.
                 await self._review_checkpoint(
                     worker=worker, extraction=extraction, recover_only=True
                 )
@@ -587,10 +590,17 @@ class RunDiscoveryService(RunDiscovery):
                 worker=worker,
                 work=extraction.extract_captured(
                     command=ExtractCapturedProposalsCommand(
-                        actor=run.actor, idempotency_key=key, request=request
+                        actor=run.actor, idempotency_key=key, request=request, owner=worker
                     )
                 ),
             )
+            if recover_only and any(
+                task.draft_id is not None and task.source not in request.revisions
+                for task in run.tasks
+            ):
+                # A previous resume already expanded the checkpoints. Retain the exact
+                # admission but only open cases for the currently available source set.
+                return
             alignment = await self._wait(
                 worker=worker,
                 work=self._align(actor=run.actor, discovery_id=draft.id, idempotency_key=key),
@@ -676,11 +686,17 @@ class RunDiscoveryService(RunDiscovery):
     ) -> tuple[str, ExtractionRequest, bool] | None:
         """Select the exact ordered drafts, repair target and remaining coverage."""
         snapshot = run.snapshot
-        identities = tuple(task.draft_id for task in run.tasks if task.draft_id is not None)
+        tasks = run.tasks
+        if recover_only and run.sealed is not None:
+            # Earlier attempts may already have checkpointed another source. Reconstruct
+            # the original request in run order and let admission verify its exact key.
+            revisions = run.sealed.draft.source_revisions
+            tasks = tuple(task for task in tasks if task.source in revisions)
+        identities = tuple(task.draft_id for task in tasks if task.draft_id is not None)
         if not identities:
             return None
 
-        revisions = tuple(task.source for task in run.tasks if task.draft_id is not None)
+        revisions = tuple(task.source for task in tasks if task.draft_id is not None)
         prior = None
 
         async with self._transaction() as transaction:
@@ -717,8 +733,11 @@ class RunDiscoveryService(RunDiscovery):
                 sources=identities,
                 prior=prior.id if prior is not None else None,
             )
-            if recover_only and not await transaction.discovery_runs.aligned(
-                scope=self._scope, key=key
+            if (
+                recover_only
+                and run.sealed is None
+                and not any(item.frame.key == key for item in run.admissions)
+                and not await transaction.discovery_runs.aligned(scope=self._scope, key=key)
             ):
                 return None
 

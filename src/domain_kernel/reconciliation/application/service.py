@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, final
 from uuid import uuid4
 
-from domain_kernel.discovery.application.protocols.discovery_transaction import DiscoveryTransaction
+from domain_kernel.discovery.application.services.admission_service import AdmissionService
 from domain_kernel.discovery.domain.identifiers.discovery_draft_id import DiscoveryDraftId
 from domain_kernel.discovery.domain.policies.schema_discovery_policy import SchemaDiscoveryPolicy
 from domain_kernel.modeling.domain.enums.definition_kind import DefinitionKind
@@ -38,8 +38,8 @@ from domain_kernel.shared.domain.entities.audit_record import AuditRecord
 from domain_kernel.shared.domain.enums.audit_action import AuditAction
 from domain_kernel.shared.domain.enums.audit_outcome import AuditOutcome
 from domain_kernel.shared.domain.enums.source_disposition import SourceDisposition
+from domain_kernel.shared.domain.policies.shape_traversal_policy import ShapeTraversalPolicy
 from domain_kernel.shared.domain.value_objects.audit_resource import AuditResource
-from domain_kernel.shared.domain.value_objects.relationship_definition import RelationshipDefinition
 from domain_kernel.shared.errors.stale_state_error import StaleStateError
 from domain_kernel.shared.hashing import Hashing
 from domain_kernel.shared.identifiers.audit_id import AuditId
@@ -48,8 +48,10 @@ from domain_kernel.shared.validators.runtime_type_validation import RuntimeTypeV
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
+    from domain_kernel.discovery.application.guidance_access import GuidanceAccess
     from domain_kernel.discovery.domain.snapshots.discovery_draft import DiscoveryDraft
     from domain_kernel.discovery.domain.snapshots.proposal import Proposal
+    from domain_kernel.discovery.domain.value_objects.proposal_admission import ProposalAdmission
     from domain_kernel.modeling.domain.models import ModelInfo
     from domain_kernel.reconciliation.application.matcher import EvidenceBasedConceptMatcher
     from domain_kernel.reconciliation.application.ports import ReconciliationTransaction
@@ -65,8 +67,8 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True, kw_only=True)
 class _Context:
+    admission: ProposalAdmission
     draft: DiscoveryDraft
-    coordinated: bool
     info: ModelInfo
     alignment_id: AlignmentId
     definitions: Sequence[Definition]
@@ -108,11 +110,13 @@ class Reconciliation:
         *,
         transaction: ReconciliationTransaction,
         matcher: EvidenceBasedConceptMatcher,
+        guidance: GuidanceAccess,
         ontology_shortlist: bool = False,
     ) -> None:
         """Bind the scoped repositories and the host's lexical scorer."""
         self._transaction = transaction
         self._matcher = matcher
+        self._guidance = guidance
         RuntimeTypeValidation.require_exact(
             value=ontology_shortlist, expected=bool, field="Ontology shortlist"
         )
@@ -143,18 +147,30 @@ class Reconciliation:
             else discovery_id.value,
         )
         async with transaction.begin():
+            draft = await transaction.extraction.draft(identifier=discovery_id, scope=scope)
+            self._guidance.require_read(prompt=draft.prompt, run_id=draft.run_id)
+            _ = await AdmissionService.require(transaction=transaction, draft=draft)
             claim = await transaction.operations.claim(invocation=invocation, owner=uuid4().hex)
             if isinstance(claim, OperationOutcome):
                 if claim.resource_kind != "alignment":
                     raise StaleStateError(message="Inspect the stored alignment outcome.")
-                return await transaction.reconciliation.get(
+                recovered = await transaction.reconciliation.get(
                     scope=scope, alignment_id=AlignmentId(value=claim.resource_id)
                 )
+                if (
+                    recovered.scope != scope
+                    or recovered.discovery_id != discovery_id
+                    or recovered.reference_shortlist_profile != self._shortlist_profile
+                ):
+                    raise StaleStateError(message="Inspect the stored alignment outcome.")
+                return recovered
             alignment = await transaction.reconciliation.for_draft(
                 scope=scope, discovery_id=discovery_id
             )
             if alignment is None:
                 alignment = await self._prepare(model=model, actor=actor, discovery_id=discovery_id)
+            elif alignment.scope != scope or alignment.discovery_id != discovery_id:
+                raise StaleStateError(message="Inspect the exact admitted alignment.")
             elif alignment.reference_shortlist_profile != self._shortlist_profile:
                 raise StaleStateError(
                     message="Use a fresh discovery draft for a different shortlist policy."
@@ -181,18 +197,10 @@ class Reconciliation:
             and current.reference_pack != draft.context.reference_pack
         ):
             raise StaleStateError(message="Review against the captured reference pack.")
-        coordinated = False
-        if isinstance(transaction, DiscoveryTransaction):
-            try:
-                _ = await transaction.discovery_runs.get(scope=scope, run_id=draft.run_id)
-            except StaleStateError:
-                # An independently extracted draft has no enclosing discovery workflow.
-                pass
-            else:
-                coordinated = True
+        admission = await AdmissionService.require(transaction=transaction, draft=draft)
         context = _Context(
+            admission=admission,
             draft=draft,
-            coordinated=coordinated,
             info=current,
             alignment_id=AlignmentId(value=uuid4().hex),
             definitions=await transaction.definitions.active(scope=scope),
@@ -302,7 +310,7 @@ class Reconciliation:
         for pending in cases:
             case = (
                 replace(pending, discovery_id=draft.id)
-                if context.coordinated and pending.run_id == draft.run_id
+                if pending.run_id == draft.run_id
                 else pending
             )
             key = Reconciliation._schema_case_key(case=case)
@@ -390,31 +398,15 @@ class Reconciliation:
         cases: list[ReviewCase] = []
         unmatched: list[ProposalId] = []
         active = {item.id: item for item in context.definitions}
-        endpoint_ids = {
-            item.relationship_id: {
-                endpoint.definition_id
-                for endpoint in (item.source, item.target)
-                if endpoint is not None
-            }
-            for item in draft.relationship_bindings
-            if item.relationship_id is not None
-        }
         approved = {item.id: item for item in draft.context.approved_definitions}
-        for proposal in draft.proposals:
-            if draft.schema_modeled and isinstance(
-                body := proposal.definition.body, RelationshipDefinition
-            ):
-                endpoint_ids[proposal.definition.id] = {
-                    item.id
-                    for item in approved.values()
-                    if item.id in (body.source_concept_id, body.target_concept_id)
-                }
+        for index, proposal in enumerate(draft.proposals):
+            targets = {
+                edge.target
+                for edge in ShapeTraversalPolicy.shape_references(body=proposal.definition.body)
+            }
             occurrence = Reconciliation._occurrence_fingerprint(context=context, proposal=proposal)
             # A resumed run owns the same occurrences. Never borrow another run's judgment.
-            if context.coordinated:
-                eligible = (previous[proposal.id],) if proposal.id in previous else ()
-            else:
-                eligible = previous.values()
+            eligible = (previous[proposal.id],) if proposal.id in previous else ()
             reviewed = tuple(
                 item
                 for item in eligible
@@ -432,7 +424,7 @@ class Reconciliation:
                 suggestions=suggestions,
             ):
                 continue
-            if context.coordinated and proposal.id in previous:
+            if proposal.id in previous:
                 # An exclusion or an outdated mapping can only change through a correction.
                 continue
             candidates = self._matcher.source(
@@ -477,11 +469,12 @@ class Reconciliation:
                     proposal_ids=(proposal.id,),
                     evidence=proposal.evidence,
                     schema_review=proposal.schema_review,
+                    proposed_support=context.admission.support[index]
+                    if context.admission.frame.submission
+                    else None,
                     context_fingerprint=occurrence,
                     relationship_endpoint_definitions=tuple(
-                        approved[identity]
-                        for identity in approved
-                        if identity in endpoint_ids.get(proposal.definition.id, ())
+                        approved[identity] for identity in approved if identity in targets
                     ),
                 )
             )

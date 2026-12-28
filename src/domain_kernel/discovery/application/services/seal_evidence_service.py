@@ -8,9 +8,6 @@ from itertools import batched
 from typing import TYPE_CHECKING
 
 from domain_kernel.discovery.application.errors.invalid_witness_error import InvalidWitnessError
-from domain_kernel.discovery.application.policies.evidence.schema_spans_policy import (
-    SchemaSpansPolicy,
-)
 from domain_kernel.discovery.application.value_objects.span import Span
 from domain_kernel.discovery.domain.enums.evidence_read_reason import EvidenceReadReason
 from domain_kernel.discovery.domain.errors.evidence_read_error import EvidenceReadError
@@ -21,7 +18,6 @@ from domain_kernel.discovery.domain.value_objects.verified_reference import Veri
 from domain_kernel.shared.canonical_json import CanonicalJson
 from domain_kernel.shared.domain.codecs.record_codec import RecordCodec
 from domain_kernel.shared.hashing import Hashing
-from domain_kernel.sources.application.file_parsing import run_parser
 from domain_kernel.sources.domain.parsed import ParsedTable, ParsedText
 from domain_kernel.sources.domain.parsed_codec import cell_value
 
@@ -114,6 +110,11 @@ class SealEvidenceService:
         *, text: str, evidence: Evidence, selectors: list[tuple[int, TextClaim]]
     ) -> dict[int, Span]:
         """Join verified ranges to structural lines in one forward scan."""
+        # Only live extraction uses provider response schemas. Reading a bundle never does.
+        from domain_kernel.discovery.application.policies.evidence.schema_spans_policy import (  # noqa: PLC0415
+            SchemaSpansPolicy,
+        )
+
         pending = sorted(selectors, key=lambda pair: pair[1].start, reverse=True)
         spans: dict[int, Span] = {}
         for start, end, scope, heading in SchemaSpansPolicy.prose_lines(text=text):
@@ -152,6 +153,11 @@ class SealEvidenceService:
     @staticmethod
     def _validate_roles(*, claims: tuple[WitnessClaim, ...], spans: dict[int, Span]) -> None:
         """Check contiguous triples in claim order, independent of passage order."""
+        # Keep these extraction-only schemas out of sealed recovery and portable reads.
+        from domain_kernel.discovery.application.policies.evidence.schema_spans_policy import (  # noqa: PLC0415
+            SchemaSpansPolicy,
+        )
+
         for indices in batched(sorted(spans), 3, strict=False):
             if [claims[i].role for i in indices] != ["anchor", "source", "target"]:
                 raise InvalidWitnessError(index=indices[0])
@@ -186,6 +192,8 @@ class SealEvidenceService:
         citations: list[Evidence] | None,
     ) -> tuple[VerifiedReference, ...]:
         """Resolve only previously issued witnesses and preserve claim order."""
+        from domain_kernel.sources.application.file_parsing import run_parser  # noqa: PLC0415 - Live parser boundary.
+
         groups: dict[EvidenceCaptureId, list[IssuedEvidence]] = {}
         for witness in issued:
             groups.setdefault(witness.capture_id, []).append(witness)
@@ -301,6 +309,8 @@ class SealEvidenceService:
         citations: list[Evidence] | None = None,
     ) -> SealedEvidence:
         """Bind the minimum referenced subset to the exact result observed by its owner."""
+        from domain_kernel.sources.application.file_parsing import run_parser  # noqa: PLC0415 - Live parser boundary.
+
         if len(claims) > MAX_REFERENCES:
             raise EvidenceReadError(reason=EvidenceReadReason.MATERIALIZATION_LIMIT)
         relevant = {claim.witness_id for claim in claims}

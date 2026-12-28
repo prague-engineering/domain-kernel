@@ -83,14 +83,36 @@ class Source:
         self.src = root / "src"
         self.entry = self.src / "domain_kernel/__init__.py"
         self._modules: dict[Path, Module] = {}
-        exports = self.module(self.entry).variables["__all__"]
+        self.names = self._exports(self.entry)
+        self.namespaces: dict[str, Path] = {}
+        if "evaluation" in self.names:
+            self.namespaces["evaluation"] = self.entry.with_name("evaluation.py")
+
+    def _exports(self, path: Path) -> list[str]:
+        exports = self.module(path).variables["__all__"]
         if not isinstance(exports, ast.List):
             raise TypeError("Expected an explicit export list")
-        self.names: list[str] = []
+        names: list[str] = []
         for item in exports.elts:
             if not isinstance(item, ast.Constant) or not isinstance(item.value, str):
                 raise TypeError("Unknown export declaration")
-            self.names.append(item.value)
+            names.append(item.value)
+        return names
+
+    def exports(self, name: str) -> dict[str, Binding]:
+        """Resolve the public declarations belonging to one package-root name."""
+        if name not in self.namespaces:
+            return {name: self.resolve(path=self.entry, name=name)}
+        path = self.namespaces[name]
+        members = self._exports(path)
+        module = self.module(path)
+        declared = module.imports.keys() | module.symbols.keys() | module.variables.keys()
+        if extra := {key for key in declared if not key.startswith("_")} - set(members):
+            message = f"Unclassified namespace member {name}.{min(extra)}"
+            raise ValueError(message)
+        if len(set(members)) != len(members):
+            raise ValueError("Duplicate namespace export")
+        return {f"{name}.{member}": self.resolve(path=path, name=member) for member in members}
 
     def module(self, path: Path) -> Module:
         """Read a module at most once per inspection."""
@@ -230,10 +252,12 @@ class Surface:
         """Bind nominal identities in the current revision, independent of file layout."""
         self.source = source
         self.returned = returned
-        self.public = {name: source.resolve(path=source.entry, name=name) for name in source.names}
+        self.public = {
+            key: value for root in source.names for key, value in source.exports(root).items()
+        }
         self.roots = {binding: name for name, binding in self.public.items()}
         for name, (_, target) in self.public.items():
-            if target != name:
+            if target != name.rpartition(".")[2]:
                 message = f"Root {name} lost its public identity to {target}"
                 raise ValueError(message)
         self.bindings: dict[str, Binding] = {}
@@ -245,7 +269,8 @@ class Surface:
     def inspect(self, *, names: set[str]) -> None:
         """Traverse only supported roots and their complete reachable type graph."""
         for name in sorted(names):
-            self._visit(binding=self.source.resolve(path=self.source.entry, name=name), origin=name)
+            for member, binding in self.source.exports(name).items():
+                self._visit(binding=binding, origin=member)
 
     @staticmethod
     def _names(annotation: ast.expr) -> Iterator[ast.Name]:

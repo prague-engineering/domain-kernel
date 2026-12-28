@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from domain_kernel.discovery.application.requests.extraction_request import ExtractionRequest
+    from domain_kernel.discovery.application.state.worker import _Worker
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -16,3 +17,4 @@ class ExtractCapturedProposalsCommand:
     actor: str
     idempotency_key: str | None
     request: ExtractionRequest
+    owner: _Worker | None = None

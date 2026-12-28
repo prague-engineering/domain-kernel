@@ -602,6 +602,7 @@ from domain_kernel.sources.domain.statements import (
 from domain_kernel.sources.domain.tables import ColumnProfile, InferredColumnType, TableProfile
 
 if TYPE_CHECKING:
+    import domain_kernel.evaluation as evaluation  # noqa: PLR0402 - avoid a package self-import.
     from domain_kernel._composition import ClientIntegrations
     from domain_kernel.authority import PublicationAuthority
     from domain_kernel.client import Client
@@ -785,6 +786,7 @@ _SOURCE_ADAPTERS = {
 
 
 _LAZY_ADAPTER_EXPORTS = {
+    "SQLite": "domain_kernel.configuration",
     "LocalProcessing": "domain_kernel.configuration",
     "RetainedData": "domain_kernel.retained_data",
     "RetainedItem": "domain_kernel.retained_data",
@@ -827,7 +829,9 @@ _LAZY_ADAPTER_EXPORTS = {
 
 
 def __getattr__(name: str) -> object:
-    """Load the configuration entry points when requested."""
+    """Load the requested SDK namespace or adapter on demand."""
+    if name == "evaluation":
+        return import_module(name="domain_kernel.evaluation")
     if name == "Client":
         from domain_kernel.client import Client  # noqa: PLC0415 - Preserve lightweight root imports.
 
@@ -840,10 +844,6 @@ def __getattr__(name: str) -> object:
         from domain_kernel.configuration import ClientConfiguration  # noqa: PLC0415
 
         return ClientConfiguration
-    if name == "SQLite":
-        from domain_kernel.configuration import SQLite  # noqa: PLC0415
-
-        return SQLite
     if name == "Project":
         from domain_kernel.project import Project  # noqa: PLC0415
 
@@ -1417,6 +1417,7 @@ __all__ = [
     "compose_models",
     "disable_notebook_display",
     "enable_notebook_display",
+    "evaluation",
     "extract_ontology_module",
     "inspect_limits",
     "load_linkml",

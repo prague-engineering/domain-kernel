@@ -161,7 +161,17 @@ def test_retired_greeting_and_only_approved_inventory_change() -> None:
         "RetentionRecord",
         "inspect_limits",
     }
-    added = handling | storage | support | evidence | strategy | review | publication | exchange
+    added = (
+        handling
+        | storage
+        | support
+        | evidence
+        | strategy
+        | review
+        | publication
+        | exchange
+        | {"evaluation"}
+    )
     assert added <= set(dk.__all__)
     original = "\n".join(sorted((set(dk.__all__) - added) | contract.removed.keys()))
     # Independent fingerprint of the 465 names at eed629ef, including the retired greeting.

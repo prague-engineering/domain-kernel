@@ -193,6 +193,16 @@ class Contract(Record):
             if not all(route.advanced.values()) or not route.lifecycle or not route.consumer:
                 msg = f"Missing evidence or advanced purpose for {task}"
                 raise ValueError(msg)
-            if set(route.errors) - self.names.keys() - {"TypeError", "ValueError"}:
+            if (
+                set(route.errors)
+                - self.names.keys()
+                - {
+                    "TypeError",
+                    "ValueError",
+                    "PermissionError",
+                    "FileExistsError",
+                    "FileNotFoundError",
+                }
+            ):
                 msg = f"Unknown public error for {task}"
                 raise ValueError(msg)

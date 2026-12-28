@@ -37,6 +37,18 @@ def copy_root(tmp_path_factory: pytest.TempPathFactory) -> Path:
     ("filename", "before", "after", "diagnostic"),
     [
         (
+            "_evaluation/application/cases.py",
+            "bindings: SourceBindings",
+            "bindings: str",
+            "evaluation.EvaluationCase.prepare",
+        ),
+        (
+            "evaluation.py",
+            '    "Expectations",',
+            "",
+            "evaluation.Expectations",
+        ),
+        (
             "__init__.py",
             "from typing import TYPE_CHECKING",
             "from typing import TYPE_CHECKING\nfrom pathlib import Path as Sneaky",

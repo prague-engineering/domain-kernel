@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import ast
 import re
+from keyword import iskeyword
 from typing import TYPE_CHECKING
 
 from domain_kernel.discovery.application.policies.proposal_schema_policy import ProposalSchemaPolicy
@@ -38,16 +38,30 @@ from domain_kernel.shared.errors.unsupported_capability_error import Unsupported
 from domain_kernel.shared.hashing import Hashing
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterator, Sequence
 
     from domain_kernel.discovery.domain.value_objects.proposal_batch import ProposalBatch
     from domain_kernel.shared.domain.types.definition_body import DefinitionBody
     from domain_kernel.shared.domain.value_objects.constraint_definition import ConstraintDefinition
+    from domain_kernel.shared.identifiers.content_hash import ContentHash
 
 type _Path = tuple[str | int, ...]
 _MAX_EXPRESSION = 65536
 _MAX_SHAPES = 8
-_CODE = re.compile(r"(?m)^\s*(?:`{3}|#!)|__\w+__|:=|\x00")
+_CODE = re.compile(
+    r"""
+    (?:^|;)[ \t]*(?:\x60{3}|\#!|@|(?:async|def|class|assert|del|from|global|
+        nonlocal|pass|continue|break|raise|try|with|while)\b)
+    | \b__\w+__ | := | \x00 | \\\n | (?<![=<>!])=(?!=)
+    | \blambda\b | \b(?i:f|fr|rf|t|tr|rt)['"]
+    | (?:^|;)[ \t]*(?:if|for|match|case)\b[^\n;]*:
+    | (?:^|;)[ \t]*[^\W\d]\w*(?:[ \t]*(?:\.[ \t]*\w+|\[[^\[\]\n]*\]))*
+        [ \t]*:[ \t]*\w+(?:\.\w+)*[ \t]*(?:$|[;#|\[])
+    """,
+    re.MULTILINE | re.VERBOSE,
+)
+_STATEMENT = re.compile(r"(?m)(?:^|;)[ \t]*(?:return|import)\b(?:[ \t]+(\w+)[ \t]+(\w+))?")
+_TEXT_TOKEN = re.compile(r"\w+|[^\s]")
 _ALLOWED = SHACL_CORE_PREDICATES | {f"{RDF}first", f"{RDF}rest", f"{RDF}type"}
 
 
@@ -55,23 +69,47 @@ class ProposalConstraintPolicy:
     """Identify pending obligations and validate only their bounded, declarative profile."""
 
     @classmethod
-    def obligations(cls, *, batch: ProposalBatch) -> tuple[Issue, ...]:
+    def obligations(
+        cls, *, batch: ProposalBatch, verified: tuple[ContentHash, ...] | None = None
+    ) -> tuple[Issue, ...]:
         """Retain obligations separately from a successful structural check."""
+        return cls.check_bodies(
+            bodies=tuple(p.content.body for p in batch.proposals), verified=verified
+        )
+
+    @classmethod
+    def shapes(cls, *, bodies: Sequence[DefinitionBody]) -> tuple[ContentHash, ...]:
+        """Identify exact shape bytes approved earlier by the isolated capture parser."""
+        return tuple(
+            Hashing.hash_bytes(content=text.encode())
+            for body in bodies
+            for _, language, text in cls._expressions(body=body)
+            if language is ConstraintLanguage.SHACL
+        )
+
+    @classmethod
+    def check_bodies(
+        cls, *, bodies: Sequence[DefinitionBody], verified: tuple[ContentHash, ...] | None
+    ) -> tuple[Issue, ...]:
+        """Check inert declarations locally. A transaction cannot invoke a parser process."""
         pending: list[Issue] = []
         shapes = 0
-        for index, proposal in enumerate(batch.proposals):
+        for index, body in enumerate(bodies):
             path = ("proposals", index, "content", "body")
-            for suffix, language, text in cls._expressions(body=proposal.content.body):
+            for suffix, language, text in cls._expressions(body=body):
                 location = (*path, *suffix)
                 shapes += int(language is ConstraintLanguage.SHACL)
                 try:
-                    cls._expression(language=language, text=text, shapes=shapes)
+                    if language is ConstraintLanguage.SHACL and verified is not None:
+                        cls._verified_shape(text=text, shapes=shapes, verified=verified)
+                    else:
+                        cls._expression(language=language, text=text, shapes=shapes)
                 except (MissingDependencyError, UnsupportedCapabilityError):
                     raise ProposalValidationError(
                         issue=Issue(
                             code="unsupported_constraint_profile",
                             path=location,
-                            message="Enable the local ontology parser to verify the SHACL profile.",
+                            message="Enable the required validator and reinspect the declaration.",
                         )
                     ) from None
                 except (ValueError, TypeError, ArithmeticError, DomainKernelError, RecursionError):
@@ -91,6 +129,12 @@ class ProposalConstraintPolicy:
                 )
         return tuple(pending)
 
+    @staticmethod
+    def _verified_shape(*, text: str, shapes: int, verified: tuple[ContentHash, ...]) -> None:
+        """Only reuse the same inert bytes checked at the original capture."""
+        if shapes > _MAX_SHAPES or Hashing.hash_bytes(content=text.encode()) not in verified:
+            raise UnsupportedCapabilityError
+
     @classmethod
     def _expression(cls, *, language: ConstraintLanguage, text: str, shapes: int) -> None:
         """Bound each expression and the number of parser calls per batch."""
@@ -105,29 +149,70 @@ class ProposalConstraintPolicy:
 
     @staticmethod
     def _text(*, text: str) -> None:
-        """Distinguish plain prose and comparisons from Python statements without execution."""
-        if _CODE.search(text):
+        """Check a bounded inert profile without compiling even malformed prose.
+
+        Reporting a parser SyntaxError can open a source filename. Use only in-memory
+        lexical checks for statements, calls and interpolation. Keep ordinary prose
+        such as 'An order (PO) needs approval' and simple comparisons available.
+        """
+        normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+        if _CODE.search(normalized):
             raise ValueError
-        try:
-            syntax = ast.parse(text.strip(), mode="exec")
-        except SyntaxError:
+        # Two adjacent ordinary names distinguish "import duties apply" from
+        # "import duties as fees" and "return rejected invoices" from "return rejected".
+        for statement in _STATEMENT.finditer(normalized):
+            if not all(
+                word.isidentifier() and not iskeyword(word) for word in statement.groups("")
+            ):
+                raise ValueError
+        ProposalConstraintPolicy._operands(text=normalized)
+
+    @staticmethod
+    def _operands(*, text: str) -> None:
+        """Track nested call and comprehension operands across physical lines."""
+        depth = 0
+        comprehension = 0
+        previous = ""
+        for line in text.splitlines():
+            # Adjacent prose words cannot straddle a statement boundary.
+            before = ""
+            previous = previous if depth else ""
+            for token in _TEXT_TOKEN.finditer(line):
+                word = token.group()
+                if word in {"await", "yield"} and (
+                    not previous.isidentifier() or iskeyword(previous)
+                ):
+                    raise ValueError
+                if word == "(" and previous:
+                    ProposalConstraintPolicy._parenthesis(
+                        previous=previous,
+                        before=before,
+                        spaced=token.start() > 0 and line[token.start() - 1].isspace(),
+                    )
+                if word in {"(", "[", "{"}:
+                    depth += 1
+                elif word in {")", "]", "}"}:
+                    depth = max(0, depth - 1)
+                    if depth < comprehension:
+                        comprehension = 0
+                elif word == "for" and depth:
+                    comprehension = depth
+                elif (comprehension and word == "in") or (depth and word == "#"):
+                    raise ValueError
+                before, previous = previous, word
+
+    @staticmethod
+    def _parenthesis(*, previous: str, before: str, spaced: bool) -> None:
+        """Allow prose abbreviations, but reject callable operands and identifier suffixes."""
+        if previous in {")", "]", "}", "'", '"', ".", "None", "True", "False"}:
+            raise ValueError
+        # A combining mark can continue an identifier without starting one.
+        if not previous.isidentifier():
+            if ("_" + previous).isidentifier():
+                raise ValueError
             return
-        if any(not isinstance(node, ast.Expr) for node in syntax.body):
-            raise ValueError
-        if any(
-            isinstance(
-                node,
-                (
-                    ast.Call,
-                    ast.Lambda,
-                    ast.Await,
-                    ast.Yield,
-                    ast.YieldFrom,
-                    ast.comprehension,
-                    ast.FormattedValue,
-                ),
-            )
-            for node in ast.walk(syntax)
+        if not iskeyword(previous) and not (
+            spaced and before.isidentifier() and not iskeyword(before)
         ):
             raise ValueError
 
