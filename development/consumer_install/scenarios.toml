@@ -329,6 +329,8 @@
     "test_one_passing_case_cannot_qualify_an_integration[inference]",
     "test_one_passing_case_cannot_qualify_an_integration[matching]",
     "test_one_passing_case_cannot_qualify_an_integration[postgres]",
+    "test_registry_failure_still_blocks_verification",
+    "test_registry_timeout_retries_the_exact_file_and_keeps_the_cooldown",
     "test_require_full_commit_even_if_the_lock_is_updated",
     "test_same_dependency_in_two_builds_needs_both_summaries",
     "test_inconsistent_measurement[resume]",

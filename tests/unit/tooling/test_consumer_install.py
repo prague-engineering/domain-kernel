@@ -169,6 +169,44 @@ def test_unrecognized_advisory_response(reply: bytes) -> None:
         _ = AdvisoryAudit.check(selections=(item,))
 
 
+def test_registry_timeout_retries_the_exact_file_and_keeps_the_cooldown() -> None:
+    item = Selection(name="sample", version="1", role="direct", filename="sample.whl")
+    reply = (
+        b'{"urls":[{"filename":"sample.whl","digests":{"sha256":"abc"},'
+        b'"upload_time_iso_8601":"2026-12-01T00:00:00Z"}]}'
+    )
+    with patch.object(audit, "fetch_metadata", side_effect=[TimeoutError(), reply]) as fetch:
+        files = AdvisoryAudit.registry((item,))
+    assert fetch.call_count == _PAIR
+    for request in fetch.call_args_list:
+        assert request.kwargs == {"host": "pypi.org", "path": "/pypi/sample/1/json"}
+    ages = AdvisoryAudit.ages(
+        selections=(item,), files=files, clock=datetime(2026, 12, 7, tzinfo=UTC)
+    )
+    assert ages[0]["eligible"] is False
+
+
+def test_registry_failure_still_blocks_verification() -> None:
+    item = Selection(name="sample", version="1", role="direct", filename="sample.whl")
+    with (
+        patch.object(audit, "fetch_metadata", side_effect=TimeoutError()) as fetch,
+        pytest.raises(TimeoutError),
+    ):
+        _ = AdvisoryAudit.registry((item,))
+    assert fetch.call_count == _PAIR
+    with (
+        patch.object(audit, "fetch_metadata", side_effect=OSError("HTTP 403")) as denied,
+        pytest.raises(OSError, match="HTTP 403"),
+    ):
+        _ = AdvisoryAudit.registry((item,))
+    assert denied.call_count == 1
+    with (
+        patch.object(audit, "fetch_metadata", side_effect=[TimeoutError(), b'{"urls":[]}']),
+        pytest.raises(ValueError, match="Unverified PyPI file"),
+    ):
+        _ = AdvisoryAudit.registry((item,))
+
+
 def _fake_suite(folder: Path, row: InstallationRow, python: str = "3.13") -> None:
     suite = ET.Element("testsuite")
     details = ET.SubElement(suite, "properties")
