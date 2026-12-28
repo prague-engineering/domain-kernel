@@ -2,11 +2,29 @@
 
 from dataclasses import replace
 
+import pytest
+
 import domain_kernel as dk
 from development.public_api.consumers import evaluation as orders
 from domain_kernel import evaluation as ev
 from tests.support.scoring import grade, ratio, revised
-from tests.unit.evaluation.test_vocabulary import model, vocabulary
+from tests.unit.evaluation.test_policy import authorized
+from tests.unit.evaluation.test_vocabulary import decision, model, vocabulary, workflow
+
+
+def test_empty_cited_lines_do_not_discard_valid_neighbors(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(orders, "PROMISE", orders.PROMISE + b"\n\nAnother record.\n")
+    task, out = orders.example(events=False)
+    first = out.citations[0].location
+    third = task.case.locate(pin=first.pin, line=3)
+    citations = (*out.citations, ev.Citation(id="third", location=third))
+    for line in (2, 4, 5):
+        with pytest.raises(ValueError, match="Missing evidence line"):
+            _ = task.case.locate(pin=first.pin, line=line)
+        invalid = ev.Citation(id="absent", location=replace(first, line=line))
+        report = grade(task, replace(out, citations=(*citations, invalid)))
+        assert report.evidence.resolution == ratio(3, 4)
+        assert report.evidence.complete == ratio(3, 3)
 
 
 def test_support_three_distinct_denominators_and_evidence_inventories() -> None:
@@ -129,6 +147,149 @@ def test_support_approved_synonym_has_same_semantics_for_every_probe() -> None:
     assert grade(revised(task, guide=guide), observed).complete
 
 
+def _typed_emissions(
+    *, bodies: dict[str, dk.DefinitionBody], claim: ev.Claim
+) -> tuple[ev.Emission, ...]:
+    return tuple(
+        ev.Emission(
+            id=name,
+            name=name,
+            kind=body.kind,
+            claims=(replace(claim, part=name),),
+            shape=ev.EmissionSlot(id=ev.SlotId(name), kind=body.kind, body=body),
+        )
+        for name, body in bodies.items()
+    )
+
+
+def _typed_answer(*, bodies: dict[str, dk.DefinitionBody]) -> tuple[ev.ScoringTask, ev.Observation]:
+    task, out = orders.example(events=False)
+    key = model(key=task.key.expectations, bodies=bodies)
+    required = replace(key.required[0], ambiguities=())
+    claim = out.emissions[0].claims[1]
+    fact = replace(claim.fact, qualifications=required.qualifications)
+    typed = revised(
+        task,
+        key=replace(key, required=(required,), probes=()),
+        guide=ev.Guide(meanings=(ev.Meaning(observable=required.id, fact=fact),)),
+        alternative="typed",
+    )
+    items = _typed_emissions(bodies=bodies, claim=replace(claim, fact=fact))
+    return typed, replace(out, emissions=items)
+
+
+def test_process_guard_uses_the_referenced_decision_copy() -> None:
+    first, last = sorted((decision(), decision()), key=lambda d: d.conditions[0].id.value)
+    for main, other in ((first, last), (last, first)):
+        task, out = _typed_answer(
+            bodies={
+                "order": dk.ConceptDefinition(),
+                "flow": workflow(exception=False, guard=main.conditions[0]),
+                "alert": main,
+                "confirm-alert": decision(),
+            }
+        )
+        order, flow, alert, confirm = out.emissions
+        assert alert.shape
+        copy = replace(alert, id="copy", shape=replace(alert.shape, body=other))
+        for items in ((*out.emissions, copy), (copy, *out.emissions)):
+            report = grade(task, replace(out, emissions=items))
+            assert report.counts(kind=dk.DefinitionKind.PROCESS).precision == ratio(1, 1)
+            assert report.counts(kind=dk.DefinitionKind.BUSINESS_DECISION).precision == ratio(2, 3)
+            assert report.recall == ratio(1, 1)
+        unbound = grade(task, replace(out, emissions=(order, flow, copy, confirm)))
+        assert unbound.counts(kind=dk.DefinitionKind.PROCESS).precision == ratio(0, 1)
+
+
+def test_rejected_decision_cannot_supply_a_guard_for_an_unrelated_copy() -> None:
+    main = decision()
+    task, out = _typed_answer(
+        bodies={
+            "order": dk.ConceptDefinition(),
+            "flow": workflow(exception=False, guard=main.conditions[0]),
+            "alert": main,
+            "confirm-alert": decision(),
+        }
+    )
+    order, flow, alert, confirm = out.emissions
+    assert alert.shape
+    copy = replace(alert, id="copy", shape=replace(alert.shape, body=decision()))
+    policy = ev.Policy(
+        version="all",
+        thresholds=(ev.Threshold(measure=ev.Measure.RECALL, minimum_bps=10000),),
+    )
+    for rejected in (
+        replace(alert, claims=(replace(alert.claims[0], citations=()),)),
+        replace(
+            alert, shape=replace(alert.shape, body=replace(main, hit_policy=dk.HitPolicy.COLLECT))
+        ),
+    ):
+        observed = replace(out, emissions=(order, flow, confirm, copy, rejected))
+        report = ev.score(
+            task=authorized(orders.reseal(task=task, observed=observed), policy),
+            observation=observed,
+            policy=policy,
+        )
+        assert report.recall == ratio(0, 1)
+        assert report.counts(kind=dk.DefinitionKind.PROCESS).precision == ratio(0, 1)
+        assert report.verdict == ev.Verdict.FAIL
+
+
+def test_uncited_order_cannot_supply_local_attributes_for_an_unrelated_copy() -> None:
+    task, out = _typed_answer(bodies=vocabulary())
+    order, *rest = out.emissions
+    assert order.shape
+    copy = replace(order, id="copy", shape=replace(order.shape, body=vocabulary()["order"]))
+    unsupported = replace(order, claims=(replace(order.claims[0], citations=()),))
+    for items in ((unsupported, *rest, copy), (copy, *rest, unsupported)):
+        report = grade(task, replace(out, emissions=items))
+        assert report.counts(kind=dk.DefinitionKind.RULE).precision == ratio(0, 1)
+        assert report.counts(kind=dk.DefinitionKind.SEMANTIC_LINK).precision == ratio(0, 1)
+        assert report.counts(kind=dk.DefinitionKind.RELATIONSHIP).precision == ratio(1, 1)
+        assert report.recall == ratio(0, 1)
+
+
+def test_shared_attribute_ids_must_mean_the_same_field_on_each_supported_copy() -> None:
+    task, out = _typed_answer(bodies=vocabulary())
+    order, *rest = out.emissions
+    assert order.shape
+    assert isinstance(order.shape.body, dk.ConceptDefinition)
+    date, number = (a.id.value.encode() for a in order.shape.body.attributes)
+    # Swap the local field IDs consistently, including the key on this copy only.
+    original = replace(out, emissions=(order,)).serialize()
+    exchanged = (
+        original.replace(date, b"temporary").replace(number, date).replace(b"temporary", number)
+    )
+    conflicting = ev.Observation.deserialize(payload=exchanged).emissions[0]
+    for duplicate, expected in ((order, ratio(1, 1)), (conflicting, ratio(0, 1))):
+        copies = replace(out, emissions=(order, *rest, replace(duplicate, id="copy")))
+        for first, last in ((b"aaa", b"zzz"), (b"zzz", b"aaa")):
+            renamed = copies.serialize().replace(date, first).replace(number, last)
+            report = grade(task, ev.Observation.deserialize(payload=renamed))
+            assert report.counts(kind=dk.DefinitionKind.CONCEPT).precision == ratio(2, 3)
+            assert report.counts(kind=dk.DefinitionKind.RULE).precision == expected
+            assert report.counts(kind=dk.DefinitionKind.SEMANTIC_LINK).precision == expected
+            assert report.recall == expected
+
+
+def test_typed_edges_require_supported_endpoints_even_without_local_ids() -> None:
+    task, out = _typed_answer(
+        bodies={
+            "order": dk.ConceptDefinition(),
+            "supplier": dk.ConceptDefinition(),
+            "supplied_by": vocabulary()["supplied_by"],
+        }
+    )
+    order, supplier, edge = out.emissions
+    unsupported = replace(supplier, claims=(replace(supplier.claims[0], citations=()),))
+    for link in (edge, replace(edge, source=order.id, target=supplier.id)):
+        good = grade(task, replace(out, emissions=(order, supplier, link)))
+        bad = grade(task, replace(out, emissions=(order, unsupported, link)))
+        assert good.counts(kind=dk.DefinitionKind.RELATIONSHIP).precision == ratio(1, 1)
+        assert bad.counts(kind=dk.DefinitionKind.RELATIONSHIP).precision == ratio(0, 1)
+        assert any(i.item == edge.id and i.error == ev.Error.WRONG_JOIN for i in bad.issues)
+
+
 def test_support_typed_graph_key_quantity_predicate_process_decision_and_ontology() -> None:
     task, out = orders.example(events=False)
     key = model(key=task.key.expectations, bodies=vocabulary())
@@ -140,16 +301,7 @@ def test_support_typed_graph_key_quantity_predicate_process_decision_and_ontolog
         prohibitions=(ev.Prohibition(probe=key.probes[0].id, fact=deadline),),
     )
     typed = revised(task, key=key, guide=guide, alternative="typed")
-    items = tuple(
-        ev.Emission(
-            id=name,
-            name=name,
-            kind=body.kind,
-            claims=(replace(claim, part=name, fact=fact),),
-            shape=ev.EmissionSlot(id=ev.SlotId(name), kind=body.kind, body=body),
-        )
-        for name, body in vocabulary().items()
-    )
+    items = _typed_emissions(bodies=vocabulary(), claim=replace(claim, fact=fact))
     report = grade(typed, replace(out, emissions=items))
     assert report.unresolved  # The independent key also requires resolving a time zone.
     assert not report.complete

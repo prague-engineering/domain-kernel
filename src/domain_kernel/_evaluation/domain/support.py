@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 
 from domain_kernel._evaluation.domain.codec import canonical
 from domain_kernel._evaluation.domain.results import EvidenceCounts, Ratio, unknown
-from domain_kernel._evaluation.domain.sources import locate_lines
+from domain_kernel._evaluation.domain.sources import resolve_lines
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -28,9 +28,7 @@ def resolve(
     valid: set[Locator] = set()
     for pin, text in zip(pins, inputs.sources, strict=True):
         if lines := requested.get(pin):
-            count = text.count(inputs.parser.separator) + 1
-            if present := {line for line in lines if line <= count}:
-                valid.update(locate_lines(pin=pin, parser=inputs.parser, text=text, lines=present))
+            valid.update(resolve_lines(pin=pin, parser=inputs.parser, text=text, lines=lines))
     return {c.id: c.location for c in observation.citations if c.location in valid}
 
 

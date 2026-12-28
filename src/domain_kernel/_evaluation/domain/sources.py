@@ -111,19 +111,27 @@ class _Capture:
     parser: Parser
 
 
-def locate_lines(*, pin: SourcePin, parser: Parser, text: str, lines: set[int]) -> set[Locator]:
-    """Scan once through the last requested record. Retain only requested spans."""
+def resolve_lines(*, pin: SourcePin, parser: Parser, text: str, lines: set[int]) -> set[Locator]:
+    """Scan once through the last requested record, skipping empty or absent spans."""
     digest = Hashing.hash_bytes(content=canonical(record=_Capture(pin=pin, parser=parser)))
     capture = EvidenceCaptureId(value=digest.value)
     resolved: set[Locator] = set()
     start = 0
-    last = max(lines)
-    for line in range(1, last + 1):
+    for line in range(1, max(lines, default=0) + 1):
         end = text.find(parser.separator, start)
-        if end == -1 and line < last:
-            raise ValueError("Missing evidence line")
-        if line in lines:
-            span = DocumentSpan(start=start, end=len(text) if end == -1 else end)
+        stop = len(text) if end == -1 else end
+        if line in lines and start < stop:
+            span = DocumentSpan(start=start, end=stop)
             resolved.add(Locator(pin=pin, capture=capture, line=line, span=span))
+        if end == -1:
+            break
         start = end + len(parser.separator)
+    return resolved
+
+
+def locate_lines(*, pin: SourcePin, parser: Parser, text: str, lines: set[int]) -> set[Locator]:
+    """Require every requested span when authoring or binding private evidence."""
+    resolved = resolve_lines(pin=pin, parser=parser, text=text, lines=lines)
+    if len(resolved) != len(lines):
+        raise ValueError("Missing evidence line")
     return resolved

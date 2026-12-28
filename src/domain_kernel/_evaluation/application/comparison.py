@@ -1,13 +1,15 @@
 """Offline comparisons of two immutable grades. Does not select, run or replay a reader."""
 
-from dataclasses import dataclass, field
+from collections import Counter
+from dataclasses import dataclass, field, replace
 from typing import Literal
 
 from domain_kernel._evaluation.application.scoring import Report
 from domain_kernel._evaluation.application.tasks import Seal
 from domain_kernel._evaluation.domain.codec import Artifact
 from domain_kernel._evaluation.domain.identifiers import ObservableId
-from domain_kernel._evaluation.domain.results import Ratio, ScoringIssue, unknown
+from domain_kernel._evaluation.domain.observations import Fact, Kind
+from domain_kernel._evaluation.domain.results import IssueOrigin, Ratio, ScoringIssue, unknown
 from domain_kernel.shared.identifiers.content_hash import ContentHash
 
 
@@ -46,6 +48,42 @@ def _eligible(*, left: Seal, right: Seal) -> bool:
     )
 
 
+type _IssueKey = tuple[Kind | None, ScoringIssue, frozenset[Fact]]
+type _Occurrences = Counter[tuple[_IssueKey, ScoringIssue]]
+
+
+def _occurrences(*, report: Report) -> _Occurrences:
+    """Keep local IDs for attribution, but compare errors by slot and affected assertion."""
+    items = {item.id: item for item in report.observation.emissions}
+    parts: dict[tuple[str, str], set[Fact]] = {}
+    for item in items.values():
+        for claim in item.claims:
+            parts.setdefault((item.id, claim.part), set()).add(claim.fact)
+    assertions = {part: frozenset(facts) for part, facts in parts.items()}
+    occurrences: _Occurrences = Counter()
+    for issue in report.issues:
+        key: _IssueKey = (None, issue, frozenset())
+        if issue.origin == IssueOrigin.EMISSION:
+            item = items[issue.item]
+            location = replace(issue, item=item.name, question=issue.question or item.question)
+            affected = assertions[item.id, issue.part] if issue.part else frozenset[Fact]()
+            key = (item.kind, location, affected)
+        occurrences[key, issue] += 1
+    return occurrences
+
+
+def _difference(*, current: _Occurrences, prior: _Occurrences) -> tuple[ScoringIssue, ...]:
+    """Cancel exact occurrences first so a surviving ID never hides a new duplicate."""
+    renamed = Counter(key for key, _ in (prior - current).elements())
+    changes: list[ScoringIssue] = []
+    for key, issue in (current - prior).elements():
+        if renamed[key]:
+            renamed[key] -= 1
+        else:
+            changes.append(issue)
+    return tuple(changes)
+
+
 def compare_reports(*, before: Report, after: Report) -> Comparison:
     """Compute Jaccard similarity over independently supported meanings only."""
     if before.question_ids != after.question_ids or not _eligible(
@@ -60,8 +98,10 @@ def compare_reports(*, before: Report, after: Report) -> Comparison:
         agreement = Ratio(numerator=len(left & right), denominator=len(left | right))
         gained = tuple(o for o in after.recovered if o not in before.recovered)
         lost = tuple(o for o in before.recovered if o not in after.recovered)
-    added = tuple(i for i in after.issues if i not in before.issues)
-    removed = tuple(i for i in before.issues if i not in after.issues)
+    earlier = _occurrences(report=before)
+    later = _occurrences(report=after)
+    added = _difference(current=later, prior=earlier)
+    removed = _difference(current=earlier, prior=later)
     return Comparison(
         before=before.seal,
         after=after.seal,

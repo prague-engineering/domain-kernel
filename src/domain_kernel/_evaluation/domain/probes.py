@@ -14,17 +14,22 @@ if TYPE_CHECKING:
     from domain_kernel._evaluation.domain.observations import Emission, Observation
 
 
+def _role_slots(*, probe: Probe, alignment: Alignment) -> set[str]:
+    """A count on a role's relationship constrains the role itself in either direction."""
+    alternative = alignment.alternative
+    if alternative is None:
+        return set()
+    slots = {a.slot.value for a in alternative.assignments if a.observable in probe.roles}
+    return slots | {
+        edge.name
+        for edge in alignment.edges.values()
+        if edge.source in slots or edge.target in slots
+    }
+
+
 def _bound(*, probe: Probe, alignment: Alignment, output: Observation) -> ProbeResult:
     example = next((b for b in alignment.guide.bounds if b.probe == probe.id), None)
-    names = (
-        {example.name}
-        if example
-        else {
-            p.assignment.slot.value
-            for p in alignment.observed
-            if p.assignment.observable in probe.roles
-        }
-    )
+    names = {example.name} if example else _role_slots(probe=probe, alignment=alignment)
     items = [i for i in output.emissions if alignment.names.get(i.id) in names]
 
     def allows(item: Emission, count: int) -> bool:

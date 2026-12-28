@@ -122,6 +122,41 @@ def test_comparison_retains_failed_drafts_damage_unobserved_stages_and_critical_
             _ = ev.compare_reports(before=review, after=other)
 
 
+def test_stage_error_deltas_ignore_local_ids_but_preserve_occurrences() -> None:
+    task, out = orders.example(events=False)
+    order = out.emissions[0]
+    number, promise, receipt = order.claims
+    wrong = replace(receipt, fact=replace(receipt.fact, value="16 May"))
+    original = replace(order, claims=(number, promise, wrong))
+    renamed = replace(original, id="alternate")
+    draft = grade(task, replace(out, emissions=(original,)))
+    repaired = replace(out, stage=ev.Stage.REPAIRED)
+    same = grade(task, replace(repaired, emissions=(renamed,)))
+    unchanged = ev.compare_reports(before=draft, after=same)
+    assert unchanged.added == unchanged.removed == ()
+    assert unchanged.critical_added == unchanged.critical_removed == ()
+    duplicate = replace(renamed, id="a-copy")
+    doubled = grade(task, replace(repaired, emissions=(renamed, duplicate)))
+    added = ev.compare_reports(before=same, after=doubled)
+    assert not added.removed
+    assert tuple(issue.error for issue in added.critical_added) == (
+        ev.Error.CONTRADICTION,
+        ev.Error.UNSUPPORTED,
+        ev.Error.WRONG_DATE,
+    )
+    assert {issue.item for issue in added.critical_added} == {duplicate.id}
+    fixed = ev.compare_reports(before=same, after=grade(task, repaired))
+    assert {i.item for i in fixed.critical_removed if i.origin == ev.IssueOrigin.EMISSION} == {
+        renamed.id
+    }
+    changed = replace(wrong, fact=replace(wrong.fact, value="17 May"))
+    reused = replace(original, claims=(number, promise, changed))
+    different = grade(task, replace(repaired, emissions=(reused,)))
+    delta = ev.compare_reports(before=draft, after=different)
+    assert delta.critical_added
+    assert delta.critical_removed
+
+
 def test_comparison_agreement_is_independent_of_correctness() -> None:
     task, out = orders.example(events=False)
     key = task.key.expectations

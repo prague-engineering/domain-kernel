@@ -358,6 +358,19 @@ def test_wrong_typed_copy_cannot_replace_the_valid_graph_owner() -> None:
             assert ev.Error.DUPLICATE not in {i.error for i in result.issues}
 
 
+def test_forbidden_receipt_bounds_include_incident_links_in_either_direction() -> None:
+    task, out = orders.example(events=True)
+    *concepts, promise, receipt = out.emissions
+    bounded = replace(receipt, minimum=1, maximum=1)
+    inverse = replace(bounded, name="has_receipt", source="o", target="r")
+    for link, allowed in ((receipt, True), (bounded, False), (inverse, False)):
+        items = (*concepts, replace(promise, minimum=1, maximum=1), link)
+        report = grade(task, replace(out, emissions=items))
+        assert report.recall == ratio(3, 3)
+        assert next(p.passed for p in report.probes if p.probe.value == "limit") is allowed
+        assert report.complete is allowed
+
+
 def test_bounds_use_the_selected_direction_and_every_copy() -> None:
     task, out = orders.example(events=True)
     check = ev.BoundCheck(probe=ev.ProbeId("limit"), name="received_for", conforming=1, near_miss=2)

@@ -9,7 +9,7 @@ subject:
   work_id: DK1-017
   base_revision: e37cec72227b5a8388a66f4800139fcec2527aa3
   workspace_state: dirty
-  change_reference: "git-tree:9e4abca0b17c1866bd5c0cf1a3782b0be7d567d1"
+  change_reference: "git-tree:9d178f2892784156cb64aa4bc26044c7a1c690d7"
 tags: [evaluation, evidence, scoring, public-api]
 references:
   - {kind: issue, ref: "https://github.com/prague-engineering/domain-kernel/issues/89"}
@@ -31,8 +31,17 @@ adjacent issue boundaries, intended results and test allocation.
 The [contract](../architecture/guarantees-and-verification.md#grading-saved-observations)
 describes the caller's responsibilities.
 
-This local implementation uses a Git tree as its revision. No commit is needed.
-The reviewed tree `9e4abca0b17c1866bd5c0cf1a3782b0be7d567d1` covers implementation, tests, consumer,
+The follow-up review covers Git tree
+`9d178f2892784156cb64aa4bc26044c7a1c690d7`. See the
+[correction results](#follow-up-review-corrections) for the later failures,
+retests and independent decisions. To reconstruct this tree, start a
+temporary index at `eff2b3596c69830f621864e32167241c97801020`, add
+`src/domain_kernel/_evaluation` and `tests/unit/evaluation` from the
+corrected branch, then run `git write-tree`. This retains the previous
+version of the evidence file so the new results do not change their own
+review subject.
+
+The original tree `9e4abca0b17c1866bd5c0cf1a3782b0be7d567d1` covers implementation, tests, consumer,
 manifest, architecture and plan. This verification record is excluded from
 that fingerprint so sign-off cannot change its own subject. It can be
 reconstructed with a temporary index based on `e37cec72227b5a8388a66f4800139fcec2527aa3`,
@@ -222,6 +231,63 @@ Earlier verdicts remain recorded above. The original workspace also keeps
 the separate reviewer logs in ignored local folders under
 `local/dk89/engineering/` and `local/dk89/acceptance/`.
 
+### Follow-up review corrections
+
+Five regression tests failed on `eff2b3596c69830f621864e32167241c97801020`.
+They passed on `4b9685e6d3d373e1285d164d74b6a7c3f6e17f18`. Independent
+acceptance **PASSED** its five controls and 240 focused tests on that tree.
+Engineering review **FAILED** a combined control. An uncited decision or
+order could supply a local ID while a different copy earned the credit.
+Even a 100% recall policy passed this answer when the missing evidence
+carried warning severity. Two further regressions reproduced that failure.
+
+On `bb841fa589b0b0152c76dd423116db3c4299c543`, independent acceptance
+**PASSED** with 242 focused tests. Replaying 28 cases per interpreter
+confirmed the correction of eight false passes. Engineering review
+**FAILED** a further control.
+Two supported copies assigned the same attribute ID to different fields.
+Renaming the IDs or reordering the declarations changed the verdict.
+The new [collision regression](../../tests/unit/evaluation/test_support.py)
+failed on this tree.
+
+On `9d178f2892784156cb64aa4bc26044c7a1c690d7`, conflicting uses of a
+referenced ID invalidate the affected bindings. Consistent copies retain credit.
+[Alignment](../../src/domain_kernel/_evaluation/domain/alignment.py) checks
+each owner once and gives the dependent checks its supported copies.
+The [binding checks](../../src/domain_kernel/_evaluation/domain/structures.py)
+resolve exact guards and attributes before normalizing local IDs.
+
+| Control | Observed outcome |
+| --- | --- |
+| [Decision copies and local fields](../../tests/unit/evaluation/test_support.py) · REQ-01, REQ-02, REQ-09 | Either copy order keeps 1/1 process precision and 2/3 decision precision. A missing, unsupported or incompatible guard owner yields 0/1 and fails. An uncited order cannot supply a rule trigger or semantic link for a fresh copy. |
+| [Typed endpoints](../../tests/unit/evaluation/test_support.py) · REQ-01, REQ-02 | The two purchase-order relationships score 2/2 with both endpoints supported and 1/2 without receipt evidence. Explicit and implicit references agree. |
+| [Receipt limits](../../tests/unit/evaluation/test_boundaries.py) · REQ-01, REQ-04, REQ-09 | Requiring exactly one receipt fails the probe and policy in either direction despite 3/3 recall. A bound on the promise leaves the receipt probe unchanged. |
+| [Empty lines](../../tests/unit/evaluation/test_support.py) · REQ-03 | With three valid locations and one empty, trailing or absent line, 3/4 resolve. The private key still requires every location to exist. |
+| [Error changes](../../tests/unit/evaluation/test_comparison.py) · REQ-06 | Renaming an occurrence adds and removes zero errors. An extra wrong date adds three critical errors on the new copy. Correcting it retains the earlier IDs in the removal record. |
+
+Independent engineering review **PASSED** for this tree. The reviewer
+verified all 37 changed files against Git and ran 121 evaluation and
+procurement tests. All five original controls, both unsupported-owner
+reproductions and 115 additional synthetic cases passed. The latter
+included 28 two-guard, 36 field and 51 partial-owner and reference cases.
+
+Independent acceptance **PASSED** on clean Python 3.13.12 and 3.14.3
+installations. Each ran 128 new field identity controls and exact replays.
+All 16 conflicting variants now fail with 0/1 shared recall. The earlier
+tree passed eight of them. Unrelated relationships retain 1/1 precision
+and concepts retain 2/3. The reviewer reran prior controls, passed 243
+focused tests and detected the deliberate dependency addition.
+
+Local reruns passed Ruff, strict BasedPyright, 1,253 fast tests, 121
+evaluation and procurement tests with networking denied, 100 generated
+examples with seed 891728 and 173 SDK, architecture and tooling tests.
+The selections overlap. The original two reference reports retained their
+SHA-256 digests. Wheel and source checks passed on both interpreters with
+only the core dependencies. The independent build reproduced wheel SHA-256
+`440b35e4f8025b5f0d6430f2d6f79f5e38769107a22f5d93eb4e80c535fd6d72`.
+The [original runs](#verification-runs) below remain specific to the
+initial implementation.
+
 ## Acceptance controls
 
 The [design](dk1-017-scoring-design.md#verification-and-traceability)
@@ -242,8 +308,8 @@ prepared inputs and counts.
 
 ## Verification runs
 
-All rows concern the reviewed candidate. Test selections overlap and their
-counts should be read separately.
+All rows concern the original tree `9e4abca0b17c1866bd5c0cf1a3782b0be7d567d1`.
+Test selections overlap and their counts should be read separately.
 
 | Surface | Observed result | GE-117 |
 | --- | --- | --- |

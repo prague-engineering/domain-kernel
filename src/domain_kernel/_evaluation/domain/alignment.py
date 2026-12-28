@@ -17,7 +17,7 @@ from domain_kernel._evaluation.domain.results import (
     unknown,
 )
 from domain_kernel._evaluation.domain.shapes import normalized_owner
-from domain_kernel._evaluation.domain.structures import directions, mismatches
+from domain_kernel._evaluation.domain.structures import binds_local_parts, directions, mismatches
 from domain_kernel.modeling.domain.enums.definition_kind import DefinitionKind
 
 if TYPE_CHECKING:
@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from domain_kernel._evaluation.domain.identifiers import ObservableId, WitnessGroupId
     from domain_kernel._evaluation.domain.observables import Observable
     from domain_kernel._evaluation.domain.observations import Claim, Emission, Fact, Kind
+    from domain_kernel._evaluation.domain.structures import Direction
     from domain_kernel._evaluation.domain.support import Proof
     from domain_kernel.discovery.domain.identifiers.question_id import QuestionId
 
@@ -78,6 +79,7 @@ class Alignment:
     correct: Counter[Kind] = field(default_factory=Counter, init=False)
     excluded: list[str] = field(default_factory=list, init=False)
     names: dict[str, str] = field(default_factory=dict, init=False)
+    edges: dict[str, Direction] = field(init=False)
     classified: dict[tuple[str, Claim], tuple[QuestionId, Fact]] = field(
         default_factory=dict, init=False
     )
@@ -86,19 +88,51 @@ class Alignment:
     _detached: set[str] = field(default_factory=set, init=False)
     _seen: set[bytes] = field(default_factory=set, init=False)
 
+    def __post_init__(self) -> None:
+        self.edges = directions(alternative=self.alternative, guide=self.guide)
+
     def evaluate(self, *, items: Sequence[Emission]) -> None:
         """Check endpoints by observed IDs. Only an approved inverse exchanges roles."""
         alt = self.alternative
         slots = {s.id.value: s for s in alt.slots} if alt else {}
-        edges = directions(alternative=alt, guide=self.guide)
-        invalid = mismatches(items=items, slots=slots)
         concepts: dict[str, str] = {}
+        owners: list[Emission] = []
+        dependent: list[Emission] = []
         for item in sorted(items, key=lambda i: (i.kind == DefinitionKind.RELATIONSHIP, i.id)):
             if item.name in self.guide.out_of_profile:
                 self.excluded.append(item.id)
-                continue
+            elif binds_local_parts(item=item):
+                dependent.append(item)
+            else:
+                owners.append(item)
+
+        # A rejected copy cannot lend local IDs to a different, supported occurrence.
+        supported = self._batch(roots=owners, context=dependent, slots=slots, concepts=concepts)
+        if dependent:
+            _ = self._batch(roots=dependent, context=supported, slots=slots, concepts=concepts)
+        self._resolve_slots()
+        self._detached = {
+            name
+            for edge in self.edges.values()
+            if edge.name in slots and edge.name not in self.good
+            for name in (edge.source, edge.target)
+            if name is not None
+        }
+
+    def _batch(
+        self,
+        *,
+        roots: Sequence[Emission],
+        context: Sequence[Emission],
+        slots: dict[str, EmissionSlot],
+        concepts: dict[str, str],
+    ) -> list[Emission]:
+        """Check each occurrence once, retaining complete supported copies for later bindings."""
+        invalid = mismatches(roots=roots, context=context, slots=slots)
+        supported: list[Emission] = []
+        for item in roots:
             self.emitted[item.kind] += 1
-            edge = edges.get(item.name)
+            edge = self.edges.get(item.name)
             name = edge.name if edge else item.name
             self.names[item.id] = name
             slot = slots.get(name)
@@ -113,17 +147,12 @@ class Alignment:
                 if slot
                 else self._extra(item=item, valid=valid)
             )
-            if accepted and item.kind == DefinitionKind.CONCEPT:
-                concepts[item.id] = name
+            if accepted:
+                supported.append(item)
+                if item.kind == DefinitionKind.CONCEPT:
+                    concepts[item.id] = name
             self._record(item=item, name=name, accepted=accepted, joined=valid)
-        self._resolve_slots()
-        self._detached = {
-            name
-            for edge in edges.values()
-            if edge.name in slots and edge.name not in self.good
-            for name in (edge.source, edge.target)
-            if name is not None
-        }
+        return supported
 
     def _resolve_slots(self) -> None:
         """Never synthesize one role assignment out of incompatible partial copies."""
