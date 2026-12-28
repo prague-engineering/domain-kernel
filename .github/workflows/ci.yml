@@ -198,8 +198,8 @@ jobs:
     name: Locked quality (Python ${{ matrix.python }})
     needs: candidate
     runs-on: ubuntu-latest
-    # Allow for the longer 3.13 coverage run and its extra tour and SBOM checks.
-    timeout-minutes: ${{ matrix.python == '3.13' && 75 || 60 }}
+    # Both versions run the full SDK suite and isolated package checks.
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:

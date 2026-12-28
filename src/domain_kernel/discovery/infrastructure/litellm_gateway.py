@@ -25,6 +25,7 @@ from domain_kernel.discovery.application.errors.dispatch_uncertain_error import 
 from domain_kernel.discovery.application.errors.inference_error import InferenceError
 from domain_kernel.discovery.application.errors.inference_timeout_error import InferenceTimeoutError
 from domain_kernel.discovery.application.protocols.model_gateway import ModelGateway
+from domain_kernel.discovery.infrastructure.gateway_options import GatewayOptions
 from domain_kernel.discovery.infrastructure.inference_access import InferenceAccess
 from domain_kernel.discovery.infrastructure.litellm.http_failure import _HttpFailure
 from domain_kernel.discovery.infrastructure.litellm.lite_llm import _LiteLLM
@@ -61,7 +62,7 @@ _TIMEOUT_STATUSES = frozenset({408, 504})
 
 @final
 @dataclass(frozen=True, kw_only=True)
-class LiteLLMGateway(ModelGateway):
+class LiteLLMGateway(GatewayOptions, ModelGateway):
     """Route structured requests to the explicitly selected compatible provider."""
 
     api_key: str = field(repr=False)
@@ -244,17 +245,15 @@ class LiteLLMGateway(ModelGateway):
     ) -> ModelResponse:
         """Report provider usage before releasing the normalized response."""
         completion = LiteLLMResponseMapper.parse(raw=raw)
-        choice = completion.choices[0]
         usage = completion.usage
 
         if stage is not None and usage is not None:
-            prefix = "Inference usage stage=%s request=%s stop=%s input=%s output=%s"
+            prefix = "Inference usage stage=%s request=%s input=%s output=%s"
             message = f"{prefix} reasoning=%s cache_read=%s cache_write=%s"
             _LOGGER.info(
                 message,
                 "managed",
                 client_request_id,
-                choice.finish_reason,
                 usage.prompt_tokens,
                 usage.completion_tokens,
                 usage.completion_tokens_details.reasoning_tokens

@@ -33,7 +33,7 @@ from domain_kernel.modeling.domain.identifiers.definition_id import DefinitionId
 from domain_kernel.shared.domain.codecs.record_codec import RecordCodec
 from domain_kernel.shared.errors.unsupported_capability_error import UnsupportedCapabilityError
 from domain_kernel.sources.application.service import Sources
-from tests.integration.discovery.test_connected_admission import snapshot_rows, stored_run
+from tests.support.discovery.admission import snapshot_rows, stored_run
 from tests.support.discovery.pipeline import conformance
 from tests.support.discovery.pipeline.fixtures import QUALIFICATION, batch, propose
 from tests.support.discovery.v23_gateway import V23Gateway

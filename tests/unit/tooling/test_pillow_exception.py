@@ -20,7 +20,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 _ADVISORY = "GHSA-rr9w-vmjp-9cg9"
-_BASE = "def942e850798c9266359a6f4f7721b4636cd1d7"
+_BASE = "4c8f5112cdccfe96e25c6956ba5f0b7cd11a699e"
 _REPO = "prague-engineering/domain-kernel"
 _BRANCH = "feat/107-connected-proposal-admission"
 _SHA = "c" * 40
@@ -74,7 +74,7 @@ def test_pillow_disposition(monkeypatch: pytest.MonkeyPatch, case: str) -> None:
         monkeypatch.delenv("GITHUB_ACTIONS")
     if case == "no-permission":
         monkeypatch.delenv("DK107_PILLOW")
-        monkeypatch.setenv("DK89_PILLOW", _ADVISORY)
+        monkeypatch.setenv("DK76_PR161_PILLOW", _ADVISORY)
 
     version = "12.0.0" if case == "other-version" else "13.0.0"
     item = Selection(
@@ -141,15 +141,17 @@ uv() {
     ("change", "accepted"),
     [
         pytest.param({}, True, id="pr"),
-        pytest.param({"GITHUB_REF": "refs/pull/159/merge"}, False, id="other-pr"),
+        pytest.param({"GITHUB_REF": "refs/pull/161/merge"}, False, id="other-pr"),
         pytest.param({"HEAD_REPOSITORY": "other/repo"}, False, id="fork"),
         pytest.param({"GITHUB_HEAD_REF": "other"}, False, id="other-branch"),
-        pytest.param({"BASE_SHA": "a" * 40}, False, id="other-base"),
+        pytest.param(
+            {"BASE_SHA": "def942e850798c9266359a6f4f7721b4636cd1d7"}, False, id="other-base"
+        ),
         pytest.param({"GITHUB_EVENT_NAME": "schedule"}, False, id="schedule"),
         pytest.param({"GITHUB_EVENT_NAME": "workflow_dispatch"}, False, id="manual"),
         pytest.param({**_MERGE, "GITHUB_REF": "refs/tags/v0.1.0a1"}, False, id="tag"),
         pytest.param(_MERGE, True, id="merge"),
-        pytest.param({**_MERGE, "MERGED_PR": "159"}, False, id="other-merge"),
+        pytest.param({**_MERGE, "MERGED_PR": "161"}, False, id="other-merge"),
         pytest.param({**_MERGE, "MERGED_SHA": "d" * 40}, False, id="unconfirmed"),
         pytest.param({**_MERGE, "GITHUB_RUN_ATTEMPT": "2"}, False, id="rerun"),
         pytest.param({"TODAY": "2027-01-07"}, False, id="expired"),

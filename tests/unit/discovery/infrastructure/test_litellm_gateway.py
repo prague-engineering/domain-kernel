@@ -332,3 +332,32 @@ async def test_default_response_storage_contains_only_structural_records(tmp_pat
     assert b"never-store-this-marker" not in path.read_bytes()
     with pytest.raises(dk.ReplayUnavailableError):
         _ = await journal.generate(request=_request())
+
+
+@pytest.mark.asyncio
+async def test_usage_log_excludes_provider_text_on_success_and_failure(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    private = "synthetic-freight-quotation"
+    reasons = iter(("stop", private))
+
+    async def completion(**_kwargs: object) -> object:
+        return {
+            "model": "fixture",
+            "choices": [{"finish_reason": next(reasons), "message": {"content": private}}],
+            "usage": {"prompt_tokens": 42, "completion_tokens": 16},
+        }
+
+    monkeypatch.setattr(LiteLLMGateway, "_completion", staticmethod(select_transport(completion)))
+    gateway = LiteLLMGateway(access=SYNTHETIC_LUNA, api_key="fixture")
+    request = replace(_request(), provider_stage="extract")
+    with caplog.at_level("INFO"):
+        response = await gateway.generate(request=request)
+        assert response.output_json == private
+        assert "input=42 output=16" in caplog.text
+        assert private not in caplog.text
+        caplog.clear()
+        with pytest.raises(InferenceError, match="incomplete") as refused:
+            _ = await gateway.generate(request=request)
+    assert private not in str(refused.value)
+    assert private not in caplog.text

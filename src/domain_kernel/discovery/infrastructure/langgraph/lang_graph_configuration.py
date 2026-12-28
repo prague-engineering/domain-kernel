@@ -30,6 +30,7 @@ from domain_kernel.discovery.application.protocols.schema_discovery_gateway impo
 )
 from domain_kernel.discovery.domain.policies.schema_discovery_policy import SchemaDiscoveryPolicy
 from domain_kernel.discovery.infrastructure import openai_decisions
+from domain_kernel.discovery.infrastructure.gateway_options import GatewayOptions
 from domain_kernel.discovery.infrastructure.inference_access import InferenceAccess
 from domain_kernel.discovery.infrastructure.langgraph.discovery_stage import DiscoveryStage
 from domain_kernel.discovery.infrastructure.langgraph.discovery_stage_route import (
@@ -51,7 +52,7 @@ _MAX_ENDPOINT_CONCURRENCY = 3
 
 
 @dataclass(frozen=True, kw_only=True)
-class LangGraphConfiguration:
+class LangGraphConfiguration(GatewayOptions):
     """Capture the provider routes, stage budgets, and durable workflow identity."""
 
     gateway: ModelGateway | None

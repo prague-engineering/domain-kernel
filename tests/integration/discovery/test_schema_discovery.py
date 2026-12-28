@@ -59,7 +59,7 @@ from domain_kernel.discovery.infrastructure.persistence.repositories import (
 from domain_kernel.reconciliation.application.service import Reconciliation
 from domain_kernel.shared.domain.codecs.record_codec import RecordCodec
 from domain_kernel.shared.hashing import Hashing
-from tests.integration.discovery.test_connected_admission import confirm_after_takeover, stored_run
+from tests.support.discovery.admission import confirm_after_takeover, stored_run
 from tests.support.inference import CAPTURE_RESPONSES, fixture_gateway
 
 if TYPE_CHECKING:

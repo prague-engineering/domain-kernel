@@ -11,9 +11,13 @@ matched the reviewed revision of 22 December and listed no fix. An ImageMath
 operation can still terminate a process. The exception permits verification
 with controlled CI inputs while this risk remains.
 
+After [#161](https://github.com/prague-engineering/domain-kernel/pull/161)
+merged, we rechecked the same PyPI release and OSV record and replaced the
+old base with the merged revision. The original base no longer qualifies.
+
 The [locked audit](../../development/audit_locked.sh) requires SDK 0.1.0a1,
 the same repository, branch `feat/107-connected-proposal-admission` and
-`main` at `def942e850798c9266359a6f4f7721b4636cd1d7`. It covers this PR and
+`main` at `4c8f5112cdccfe96e25c6956ba5f0b7cd11a699e`. It covers this PR and
 the first CI attempt on a GitHub-confirmed merge from that base. Local
 audits, other PRs, unrelated pushes, tags, schedules and manual runs remain
 strict.

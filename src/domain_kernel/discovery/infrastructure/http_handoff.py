@@ -10,6 +10,7 @@ from domain_kernel.discovery.application.errors.dispatch_denied_error import Dis
 from domain_kernel.discovery.application.errors.dispatch_uncertain_error import (
     DispatchUncertainError,
 )
+from domain_kernel.discovery.infrastructure.litellm.completion import _Completion
 
 if TYPE_CHECKING:
     from domain_kernel.discovery.infrastructure.litellm.call import _Call
@@ -68,6 +69,18 @@ class BoundTransport(httpx.AsyncBaseTransport):
         await self._transport.aclose()
 
     @staticmethod
+    async def _check_completion(response: httpx.Response) -> None:
+        """Reject unknown stop reasons before LiteLLM can log or normalize them."""
+        completion = _Completion.model_validate_json(await response.aread())
+        if len(completion.choices) != 1 or completion.choices[0].finish_reason not in (
+            "stop",
+            "length",
+        ):
+            raise DispatchUncertainError(
+                message="Check the provider completion before repeating this request."
+            )
+
+    @staticmethod
     async def vendor_completion(
         *, transport: CompletionTransport, release: ReleaseBoundary, call: _Call
     ) -> object:
@@ -80,7 +93,10 @@ class BoundTransport(httpx.AsyncBaseTransport):
             request_id=call["extra_headers"]["X-Client-Request-Id"],
         )
         async with httpx.AsyncClient(
-            transport=boundary, trust_env=False, follow_redirects=False
+            transport=boundary,
+            trust_env=False,
+            follow_redirects=False,
+            event_hooks={"response": [BoundTransport._check_completion]},
         ) as http:
             call["client"] = AsyncOpenAI(
                 api_key=call["api_key"], base_url=call["api_base"], max_retries=0, http_client=http
