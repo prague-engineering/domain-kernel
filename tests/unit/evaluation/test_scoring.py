@@ -4,7 +4,7 @@ from collections import Counter
 from dataclasses import replace
 
 import pytest
-from hypothesis import given
+from hypothesis import example, given
 from hypothesis import strategies as st
 
 import domain_kernel as dk
@@ -51,15 +51,28 @@ def test_scoring_uses_one_alternative(*, events: bool) -> None:
     assert ev.Report.deserialize(payload=report.serialize(), expected_hash=report.digest) == report
 
 
+@pytest.fixture(scope="module")
+def scoring_inputs() -> tuple[ev.ScoringTask, ev.Observation, ev.Report]:
+    """Prepare the frozen inputs once. Each example builds and seals its own observation."""
+    task, observed = orders.example(events=True)
+    other, attributes = orders.example(events=False)
+    return task, observed, ev.score(task=other, observation=attributes)
+
+
+@example(permutation=[2, 0, 3, 1, 4], copies=0, inverse=True)
 @given(
     permutation=st.permutations((0, 1, 2, 3, 4)),
     copies=st.integers(min_value=0, max_value=5),
     inverse=st.booleans(),
 )
 def test_scoring_order_duplicate_and_approved_inverse(
-    *, permutation: list[int], copies: int, inverse: bool
+    scoring_inputs: tuple[ev.ScoringTask, ev.Observation, ev.Report],
+    *,
+    permutation: list[int],
+    copies: int,
+    inverse: bool,
 ) -> None:
-    task, observed = orders.example(events=True)
+    task, observed, reference = scoring_inputs
     items = list(observed.emissions)
     if inverse:
         items[-1] = replace(items[-1], name="has_receipt", source="o", target="r")
@@ -71,8 +84,6 @@ def test_scoring_order_duplicate_and_approved_inverse(
     report = ev.score(task=sealed, observation=changed)
     restored = ev.Observation.deserialize(payload=changed.serialize(), expected_hash=changed.digest)
     assert ev.score(task=sealed, observation=restored).serialize() == report.serialize()
-    other, attributes = orders.example(events=False)
-    reference = ev.score(task=other, observation=attributes)
     assert ev.compare_reports(before=reference, after=report).agreement == ev.Ratio(
         numerator=3, denominator=3
     )
