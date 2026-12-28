@@ -5,11 +5,16 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
+from domain_kernel.discovery.application.policies.proposal_constraint_policy import (
+    ProposalConstraintPolicy,
+)
 from domain_kernel.discovery.application.protocols.discovery_transaction import DiscoveryTransaction
 from domain_kernel.discovery.application.protocols.extraction_transaction import (
     ExtractionTransaction,
 )
+from domain_kernel.discovery.application.services.admission_service import AdmissionService
 from domain_kernel.discovery.domain.enums.run_status import RunStatus
+from domain_kernel.discovery.domain.errors.proposal_validation_error import ProposalValidationError
 from domain_kernel.modeling.application.dependencies import DependencyTransaction
 from domain_kernel.review.application.source_review import source_decisions
 from domain_kernel.review.domain.decisions import (
@@ -132,7 +137,17 @@ class ScopeReview:
         missing, pins = DependencyClosure.references(required)
         open_cases = await self._unresolved(case, missing)
         facts: list[object] = list(required[1:])
-        facts.extend((item.id, item.version, item.status, item.question) for item in open_cases)
+        facts.extend(
+            (
+                item.id,
+                item.version,
+                item.status,
+                item.question,
+                item.definitions[:1],
+                item.proposed_support,
+            )
+            for item in open_cases
+        )
         if pins and isinstance(self.transaction, DependencyTransaction):
             selected = await self.transaction.dependencies.selected(scope=case.scope)
             facts.append(tuple(pin for pin in pins if pin.model in selected))
@@ -175,6 +190,36 @@ class ScopeReview:
             )
         return stored
 
+    @staticmethod
+    def _obligations(
+        *, subjects: tuple[ReviewSubject, ...], blockers: list[Issue]
+    ) -> tuple[Issue, ...]:
+        """Recheck edited content and keep the distinction between validation and review."""
+        pending: list[Issue] = []
+        for subject in subjects:
+            case = subject.case
+            if (
+                case.kind is not CaseKind.SOURCE_ALIGNMENT
+                or not subject.retains
+                or subject.definition is None
+                or isinstance(subject.action, MapToDefinition)
+            ):
+                continue
+            checked = ProposalConstraintPolicy.shapes(bodies=(case.definitions[0].body,))
+            try:
+                issues = ProposalConstraintPolicy.check_bodies(
+                    bodies=(subject.definition.body,), verified=checked
+                )
+            except ProposalValidationError as failure:
+                blockers.append(
+                    replace(failure.issue, path=("review", case.id.value, *failure.issue.path[2:]))
+                )
+            else:
+                pending.extend(
+                    replace(item, path=("review", case.id.value, *item.path[2:])) for item in issues
+                )
+        return tuple(pending)
+
     async def evaluate(
         self,
         *,
@@ -207,6 +252,7 @@ class ScopeReview:
             if subject.retains and subject.support is not None
         )
         blockers = list(impact.blockers)
+        obligations = self._obligations(subjects=selected, blockers=blockers)
         blockers.extend(
             Issue(
                 code="unresolved_support",
@@ -292,6 +338,7 @@ class ScopeReview:
             closure=closure,
             runs=tuple(runs),
             blockers=blockers,
+            obligations=obligations,
         )
         return replace(inspected, binding=digest(inspected))
 
@@ -478,6 +525,13 @@ class ScopeReview:
                     run_id=run.outcome.run_id,
                     version=head.snapshot.version,
                 )
+                if run.outcome.discovery_id is not None:
+                    if not isinstance(self.transaction, ExtractionTransaction):
+                        raise AdmissionService.refusal()
+                    draft = await self.transaction.extraction.draft(
+                        identifier=run.outcome.discovery_id, scope=impact.case.scope
+                    )
+                    _ = AdmissionService.proof(run=head, draft=draft)
         stored = await self.current(impact.case)
         # Replay needs the inspected value even when the last dependency disappeared.
         if not (

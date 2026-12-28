@@ -43,6 +43,7 @@ from domain_kernel import (
 from domain_kernel.discovery.application.schemas.claims.batch_result import BatchResult
 from domain_kernel.discovery.application.schemas.claims.bound_claim import BoundClaim
 from domain_kernel.discovery.application.schemas.endpoints.binding_envelope import BindingEnvelope
+from tests.support.discovery.coordinated_observations import coordinated_observations
 from tests.support.discovery.make_request import make_request
 from tests.support.inference import CAPTURE_RESPONSES, fixture_gateway
 
@@ -100,6 +101,8 @@ def _claim(
 
 
 class _RecordedGateway(ModelGateway):
+    supports_schema_discovery: bool = True
+
     def __init__(self, *, extraction: dict[str, object]) -> None:
         self.extraction: dict[str, object] = extraction
 
@@ -228,7 +231,7 @@ async def test_relationship_reopens_with_the_intended_homonym(tmp_path: Path) ->
         kind=ModelKind.OBSERVED,
         description="Recruitment and selection",
     )
-    draft = await model.extract_proposals(source_revisions=[source.revision])
+    draft = await coordinated_observations(model=model, source_revisions=[source.revision])
     alignment = await model.propose_alignment(discovery_id=draft.id)
     cases = (await model.list_review_cases(reconciliation_id=alignment.id)).items
     definitions = {d.id: d for c in cases for d in c.definitions}
@@ -314,8 +317,8 @@ async def test_stable_binding_reopens_directed_roles_and_holds_stale_verdicts(
     model = await project.create_model(
         name="recruitment", kind=ModelKind.OBSERVED, description="Recruitment"
     )
-    draft = await model.extract_proposals(
-        source_revisions=[source.revision], idempotency_key="once"
+    draft = await coordinated_observations(
+        model=model, source_revisions=[source.revision], idempotency_key="once"
     )
     alignment = await model.propose_alignment(discovery_id=draft.id)
     reopened = await Client(
@@ -592,7 +595,7 @@ async def _discover_applicant(
             intent=StatementIntent.ASSERTION,
         ),
     )
-    draft = await current.extract_proposals(source_revisions=[source.revision])
+    draft = await coordinated_observations(model=current, source_revisions=[source.revision])
     alignment = await current.propose_alignment(discovery_id=draft.id)
     (binding,) = draft.relationship_bindings
     if not explicit:
@@ -811,7 +814,7 @@ async def test_both_recipients_and_nested_exception_reopen(tmp_path: Path) -> No
         name="act",
         source=ParsedSource(origin=origin, parts=parts),
     )
-    draft = await model.extract_proposals(source_revisions=[source.revision])
+    draft = await coordinated_observations(model=model, source_revisions=[source.revision])
     alignment = await model.propose_alignment(discovery_id=draft.id)
     cases = [case async for case in model.iter_review_cases(reconciliation_id=alignment.id)]
     definitions = {d.id: d for case in cases for d in case.definitions}

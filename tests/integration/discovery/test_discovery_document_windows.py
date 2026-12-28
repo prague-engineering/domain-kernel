@@ -26,12 +26,14 @@ from domain_kernel import (
     ModelResponse,
     ParsedTable,
     RelationshipDefinition,
+    StaleStateError,
 )
 from domain_kernel.configuration import DoclingParser, FilesystemReader, Parsers, Retention
 from domain_kernel.discovery.application.errors.truncated_response_error import (
     TruncatedResponseError,
 )
 from domain_kernel.discovery.application.results.truncated_response import TruncatedResponse
+from tests.support.discovery.coordinated_observations import coordinated_observations
 from tests.support.inference import fixture_gateway
 from tests.support.xlsx import ExcelWriter
 
@@ -135,6 +137,8 @@ def _cutoff() -> TruncatedResponseError:
 
 
 class _DocumentFixture(ModelGateway):
+    supports_schema_discovery: bool = True
+
     def __init__(self, *, table: bool) -> None:
         self.table: bool = table
         self.checked_context: bool = False
@@ -225,15 +229,7 @@ async def test_docling_windows_reopen_gold_endpoints(tmp_path: Path, *, table: b
     artifacts = os.environ.get("DK_TEST_DOCLING_ARTIFACTS")
     if not table and artifacts is None:
         pytest.skip("Provide pinned local Docling layout and OCR assets.")
-    source: PDF | Excel
-    inputs = tmp_path / "inputs"
-    inputs.mkdir()
-    if table:
-        _workbook(inputs / "orders.xlsx")
-        source = Excel(path="orders.xlsx", sheets=["Orders"])
-    else:
-        _ = (inputs / "manual.pdf").write_bytes(_mixed_pdf())
-        source = PDF(path="manual.pdf")
+    source = _document_source(tmp_path=tmp_path, table=table)
     provider = _DocumentFixture(table=table)
     graph = LangGraphDiscoveryGateway(
         retain_responses=True,
@@ -260,8 +256,19 @@ async def test_docling_windows_reopen_gold_endpoints(tmp_path: Path, *, table: b
         kind=ModelKind.OBSERVED,
         description="Review the direction of equipment relationships.",
     )
-    draft = await model.extract_proposals(source_revisions=[captured.revision])
-    alignment = await model.propose_alignment(discovery_id=draft.id)
+    if table:
+        # A structured excerpt has no issued RecordClaim for the two endpoint roles.
+        # It stays inspectable and cannot open cases based on an inferred column order.
+        draft = await model.extract_proposals(source_revisions=[captured.revision])
+        with pytest.raises(StaleStateError, match="coordinated admission"):
+            _ = await model.propose_alignment(discovery_id=draft.id)
+        assert not (await model.list_review_cases()).items
+        definitions = {p.definition.name: p.definition for p in draft.proposals}
+    else:
+        draft = await coordinated_observations(model=model, source_revisions=[captured.revision])
+        alignment = await model.propose_alignment(discovery_id=draft.id)
+        cases = (await model.list_review_cases(reconciliation_id=alignment.id)).items
+        definitions = {d.name: d for case in cases for d in case.definitions}
     assert provider.checked_context
     (manifest,) = draft.coverage
     expected = CellRange(sheet="Orders", cells="A23:E23") if table else None
@@ -276,8 +283,6 @@ async def test_docling_windows_reopen_gold_endpoints(tmp_path: Path, *, table: b
             if isinstance(w.evidence.locator, DocumentSpan)
         }
         assert pages == {1, 2}
-    cases = (await model.list_review_cases(reconciliation_id=alignment.id)).items
-    definitions = {d.name: d for case in cases for d in case.definitions}
     edge = definitions["powers"]
     assert isinstance(edge.body, RelationshipDefinition)
     assert edge.body.source_concept_id == definitions["panel"].id
@@ -293,3 +298,16 @@ async def test_docling_windows_reopen_gold_endpoints(tmp_path: Path, *, table: b
         assert _ASSERTION in excerpt.excerpt
         assert isinstance(witness.locator, DocumentSpan)
         assert witness.locator.page == 2  # noqa: PLR2004 - The raster page is the second page.
+
+
+def _document_source(*, tmp_path: Path, table: bool) -> PDF | Excel:
+    source: PDF | Excel
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    if table:
+        _workbook(inputs / "orders.xlsx")
+        source = Excel(path="orders.xlsx", sheets=["Orders"])
+    else:
+        _ = (inputs / "manual.pdf").write_bytes(_mixed_pdf())
+        source = PDF(path="manual.pdf")
+    return source

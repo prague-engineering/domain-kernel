@@ -29,6 +29,9 @@ from domain_kernel.discovery.application.errors.replay_unavailable_error import 
 )
 from domain_kernel.discovery.application.factories.prompts import Prompts
 from domain_kernel.discovery.application.guidance_access import GuidanceAccess
+from domain_kernel.discovery.application.policies.coordinated_batch_policy import (
+    CoordinatedBatchPolicy,
+)
 from domain_kernel.discovery.application.policies.coverage import (
     continuation_policy as continuation,
 )
@@ -58,6 +61,8 @@ from domain_kernel.discovery.application.requests.extraction_request import Extr
 from domain_kernel.discovery.application.requests.inference_input import InferenceInput
 from domain_kernel.discovery.application.requests.model_request import ModelRequest
 from domain_kernel.discovery.application.results.model_response import ModelResponse
+from domain_kernel.discovery.application.services.admission_service import AdmissionService
+from domain_kernel.discovery.application.services.submission_service import SubmissionService
 from domain_kernel.discovery.application.state.leased_extraction import _LeasedExtraction
 from domain_kernel.discovery.application.workflows import schema_mapping
 from domain_kernel.discovery.application.workflows.compact_discovery import CompactDiscovery
@@ -69,6 +74,7 @@ from domain_kernel.discovery.domain.snapshots.discovery_draft import DiscoveryDr
 from domain_kernel.discovery.domain.snapshots.extraction_intent import ExtractionIntent
 from domain_kernel.discovery.domain.value_objects.discovery_progress import DiscoveryProgress
 from domain_kernel.discovery.domain.value_objects.extraction_provenance import ExtractionProvenance
+from domain_kernel.discovery.domain.value_objects.proposal_submission import ProposalSubmission
 from domain_kernel.reference_packs.application.selection_ports import PackSelectionTransaction
 from domain_kernel.shared.application.idempotency.invocation import Invocation
 from domain_kernel.shared.application.idempotency.lease_renewal import LeaseRenewal
@@ -285,9 +291,15 @@ class ExtractProposalsService(ExtractProposals):
         leased = _LeasedExtraction(invocation=invocation, lease=lease)
 
         try:
-            draft = await self._with_lease(request=request, leased=leased)
+            owner = command.owner
+            draft = await self._captured_result(command=command, leased=leased)
 
+            admitted = None
             async with self._transaction() as transaction:
+                if owner is not None:
+                    admitted, draft = await AdmissionService.admit(
+                        transaction=transaction, owner=owner, draft=draft, invocation=invocation
+                    )
                 batch_size = (
                     self._proposal_batch_size
                     if not (draft.relationship_bindings or draft.schema_mappings)
@@ -312,6 +324,10 @@ class ExtractProposalsService(ExtractProposals):
                         else None,
                     ),
                 )
+                if owner is not None:
+                    await AdmissionService.fence(transaction=transaction, owner=owner)
+            if owner is not None and admitted is not None:
+                owner.run = admitted
         except BaseException:
             with suppress(StaleStateError):
                 async with self._transaction() as transaction:
@@ -332,6 +348,29 @@ class ExtractProposalsService(ExtractProposals):
 
         return draft
 
+    async def _captured_result(
+        self, *, command: ExtractCapturedProposalsCommand, leased: _LeasedExtraction
+    ) -> DiscoveryDraft:
+        """Recover a sealed response or checkpoint one complete coordinated capture."""
+        owner = command.owner
+        if owner is not None:
+            recovered = AdmissionService.recover(run=owner.run, invocation=leased.invocation)
+            if recovered is not None:
+                self._guidance.require_read(prompt=recovered.prompt, run_id=recovered.run_id)
+                return recovered
+        draft = await self._with_lease(request=command.request, leased=leased)
+        if owner is not None:
+            async with self._transaction() as transaction:
+                sealed = await AdmissionService.seal(
+                    transaction=transaction,
+                    owner=owner,
+                    draft=draft,
+                    leased=leased,
+                    prior=command.request.schema_prior,
+                )
+            owner.run = sealed
+        return draft
+
     async def _with_lease(
         self,
         *,
@@ -350,7 +389,7 @@ class ExtractProposalsService(ExtractProposals):
             leased.lease = updated
 
         return await LeaseRenewal.run(
-            work=self._execute(request=request, invocation=leased.invocation),
+            work=self._execute(request=request, leased=leased),
             renew=renew,
             interval=_LEASE_RENEW_INTERVAL,
         )
@@ -396,9 +435,10 @@ class ExtractProposalsService(ExtractProposals):
         return tuple(inputs)
 
     async def _execute(
-        self, *, request: ExtractionRequest, invocation: Invocation
+        self, *, request: ExtractionRequest, leased: _LeasedExtraction
     ) -> DiscoveryDraft:
         """Reserve and extract the captured source frame into a validated draft."""
+        invocation = leased.invocation
         context = request.context
         inputs = await self._inputs(
             revisions=request.revisions, parent=request.ancestry[0] if request.ancestry else None
@@ -432,19 +472,27 @@ class ExtractProposalsService(ExtractProposals):
             await transaction.extraction.reserve(intent=intent)
 
         if request.schema_version == SchemaDiscoveryPolicy.SCHEMA_V23:
-            return await self._discover_schema(request=request, intent=intent, inputs=inputs)
+            if request.schema_sources is not None:
+                leased.issued = CoordinatedBatchPolicy.issue(intent=intent, inputs=inputs)
+            result = await self.discover_schema(request=request, intent=intent, inputs=inputs)
+            if isinstance(result, ProposalSubmission):
+                if request.schema_sources is None:
+                    raise AdmissionService.refusal()
+                leased.submission = result
+                return SubmissionService.template(intent=intent, submission=result)
+            return result
 
-        return await self._capture_observations(
+        return await self.capture_observations(
             request=request, intent=intent, inputs=inputs, corpus=corpus
         )
 
-    async def _discover_schema(
+    async def discover_schema(
         self,
         *,
         request: ExtractionRequest,
         intent: ExtractionIntent,
         inputs: tuple[InferenceInput, ...],
-    ) -> DiscoveryDraft:
+    ) -> DiscoveryDraft | ProposalSubmission:
         """Draft and review the whole question set using its exact source inputs."""
         self.require_discovery()
         draft = DiscoveryDraft(
@@ -520,7 +568,7 @@ class ExtractProposalsService(ExtractProposals):
 
         return compared
 
-    async def _capture_observations(
+    async def capture_observations(
         self,
         *,
         request: ExtractionRequest,

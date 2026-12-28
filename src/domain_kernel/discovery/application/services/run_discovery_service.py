@@ -587,7 +587,7 @@ class RunDiscoveryService(RunDiscovery):
                 worker=worker,
                 work=extraction.extract_captured(
                     command=ExtractCapturedProposalsCommand(
-                        actor=run.actor, idempotency_key=key, request=request
+                        actor=run.actor, idempotency_key=key, request=request, owner=worker
                     )
                 ),
             )

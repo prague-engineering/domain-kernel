@@ -52,7 +52,7 @@ async def test_explicit_database_is_inspected_initialized_and_reopened(tmp_path:
     assert report.status == "ready"
     assert report.generation == "WS-1"
     assert report.schema_version == "16"
-    assert ("discovery_run", 3) in report.record_versions
+    assert ("discovery_run", 4) in report.record_versions
     assert ("source_ingestion", 2) in report.record_versions
     assert ("copy_intent", 2) in report.record_versions
     assert _snapshot(path) == before
@@ -138,7 +138,7 @@ async def test_obsolete_discovery_option_stops_reads_and_unrelated_writes(
         assert report.schema_version == ("14" if legacy else "16")
         assert report.record_id == run.id.value
         assert report.codec_version == 1
-        assert report.record_version == (None if legacy else 3)
+        assert report.record_version == (None if legacy else 4)
         if not legacy:
             # An unrelated read only needs metadata and its own rows.
             assert (await client.get_project(name="recruitment")).name == "recruitment"

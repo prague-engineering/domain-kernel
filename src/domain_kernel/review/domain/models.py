@@ -39,6 +39,7 @@ from domain_kernel.review.domain.questions import Question, QuestionDisposition,
 from domain_kernel.review.domain.scope import DiscoveryScope, ReviewClosure, ScopedReview
 from domain_kernel.shared.diagnostics.issue import Issue
 from domain_kernel.shared.domain.entities.definition import Definition
+from domain_kernel.shared.domain.policies.shape_traversal_policy import ShapeTraversalPolicy
 from domain_kernel.shared.domain.validators.definition_support_validation import (
     check_inventory,
     support_basis,
@@ -254,26 +255,29 @@ class ReviewCase:
             if self.kind is not CaseKind.SOURCE_ALIGNMENT or not self.definitions:
                 raise ValueError("Pin approved endpoints on a sourced relationship case.")
             body = self.definitions[0].body
-            if not isinstance(body, RelationshipDefinition) or any(
+            targets = {edge.target for edge in ShapeTraversalPolicy.shape_references(body=body)}
+            if len({item.id for item in pins}) != len(pins) or any(
                 pin.scope != self.scope
-                or not isinstance(pin.body, ConceptDefinition)
-                or pin.id not in (body.source_concept_id, body.target_concept_id)
+                or pin.id not in targets
+                or (
+                    isinstance(body, RelationshipDefinition)
+                    and not isinstance(pin.body, ConceptDefinition)
+                )
                 for pin in pins
             ):
-                raise ValueError("Pin the exact approved concepts referenced by the relationship.")
+                raise ValueError("Pin each exact approved definition referenced by this proposal.")
         object.__setattr__(self, "relationship_endpoint_definitions", pins)
 
     def require_current_endpoints(
         self, *, active: Sequence[Definition], proposed: Sequence[Definition]
     ) -> None:
-        """Guard a relationship approval against changes to its approved participants."""
+        """Guard sourced approval against changes to referenced definitions and children."""
         if not self.relationship_endpoint_definitions:
             return
         referenced = {
-            endpoint
+            edge.target
             for item in proposed
-            if isinstance(item.body, RelationshipDefinition)
-            for endpoint in (item.body.source_concept_id, item.body.target_concept_id)
+            for edge in ShapeTraversalPolicy.shape_references(body=item.body)
         }
         definitions = {item.id: item for item in active}
         if any(
@@ -282,6 +286,8 @@ class ReviewCase:
         ):
             raise StaleStateError(
                 message="Reinspect the relationship against its revised endpoints."
+                if isinstance(self.definitions[0].body, RelationshipDefinition)
+                else "Reinspect the proposal against its revised dependencies."
             )
 
     def _capture_pack_change(self) -> None:
@@ -822,8 +828,10 @@ def corrected_case(*, case: ReviewCase, decision: ReviewAction | None) -> Review
     ):
         raise InvalidDecisionError(message="Propose the corrected meaning and support together.")
     pins = case.relationship_endpoint_definitions
-    if isinstance(edited.body, RelationshipDefinition):
-        endpoints = (edited.body.source_concept_id, edited.body.target_concept_id)
+    if pins:
+        endpoints = {
+            edge.target for edge in ShapeTraversalPolicy.shape_references(body=edited.body)
+        }
         pins = tuple(pin for pin in pins if pin.id in endpoints)
     return replace(
         case,
@@ -871,11 +879,19 @@ class ReviewImpact:
     affected_case_ids: Sequence[ReviewCaseId]
     invalidated_decision_ids: Sequence[DecisionId] = ()
     blockers: Sequence[Issue] = ()
+    obligations: tuple[Issue, ...] = ()
     dependency_change: DependencyChange | None = None
     reference_pack_change: ReferencePackChange | None = None
 
     def __post_init__(self) -> None:
         """Detach prospective changes and diagnostic sequences."""
+        object.__setattr__(
+            self,
+            "obligations",
+            SequenceValidation.snapshot_sequence(
+                items=self.obligations, item_type=Issue, field="Outstanding validation obligations"
+            ),
+        )
         object.__setattr__(
             self,
             "affected_case_ids",

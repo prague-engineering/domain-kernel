@@ -1,0 +1,462 @@
+"""Capture the #86 inventory through the real reader, lease, writer and reviewer."""
+
+from __future__ import annotations
+
+import asyncio
+import sqlite3
+from contextlib import closing
+from dataclasses import replace
+from typing import TYPE_CHECKING
+
+import pytest
+from sqlalchemy import event
+from sqlalchemy.engine import Engine
+
+import domain_kernel as dk
+from domain_kernel._composition import source_runtime
+from domain_kernel._database import SQLiteSettings, SQLiteUnitOfWorkFactory
+from domain_kernel._settings import load_settings
+from domain_kernel.discovery.api.proposal_invocation import ProposalInvocation
+from domain_kernel.discovery.application.policies.proposal_constraint_policy import (
+    ProposalConstraintPolicy,
+)
+from domain_kernel.discovery.application.services.extract_proposals_service import (
+    ExtractProposalsService,
+)
+from domain_kernel.discovery.application.services.proposal_service import ProposalService
+from domain_kernel.discovery.application.services.read_evidence_service import ReadEvidenceService
+from domain_kernel.discovery.application.services.submission_service import SubmissionService
+from domain_kernel.discovery.application.state.evidence_lease import EvidenceLease
+from domain_kernel.discovery.application.value_objects.capture_selection import CaptureSelection
+from domain_kernel.modeling.domain.identifiers.definition_id import DefinitionId
+from domain_kernel.shared.domain.codecs.record_codec import RecordCodec
+from domain_kernel.shared.errors.unsupported_capability_error import UnsupportedCapabilityError
+from domain_kernel.sources.application.service import Sources
+from tests.integration.discovery.test_connected_admission import snapshot_rows, stored_run
+from tests.support.discovery.pipeline import conformance
+from tests.support.discovery.pipeline.fixtures import QUALIFICATION, batch, propose
+from tests.support.discovery.v23_gateway import V23Gateway
+from tests.support.evidence_reader import LIMITS, OfflineResolver, ingest, prose
+from tests.support.inference import fixture_gateway
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from domain_kernel.discovery.application.commands.extract_captured_proposals_command import (
+        ExtractCapturedProposalsCommand,
+    )
+    from domain_kernel.discovery.application.requests.extraction_request import ExtractionRequest
+    from domain_kernel.discovery.application.requests.inference_input import InferenceInput
+    from domain_kernel.discovery.application.state.worker import _Worker
+    from domain_kernel.discovery.domain.snapshots.extraction_intent import ExtractionIntent
+    from domain_kernel.discovery.domain.value_objects.proposal_submission import ProposalSubmission
+
+pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
+
+
+async def _connected(tmp_path: Path) -> tuple[dk.Model, dk.DiscoveryResult]:
+    config = dk.ClientConfiguration(
+        base_dir=tmp_path,
+        retention=dk.DataRetentionPolicy(extracted_text=True),
+        model_gateway=fixture_gateway(V23Gateway()),
+    )
+    integrations = dk.ClientIntegrations(
+        parsed_source_providers=[dk.ParsedSourceProvider(name="test", resolver=OfflineResolver())]
+    )
+    project = await dk.Client(
+        config=config, integrations=integrations, actor="reviewer"
+    ).create_project(name="depot")
+    original = await ingest(
+        project=project,
+        name="receiving",
+        parts=prose("Weigh the received order in kilograms. Domestic only."),
+    )
+    model = await project.create_model(
+        name="receiving", kind=dk.ModelKind.OBSERVED, description="Describe purchasing."
+    )
+    path = tmp_path / ".domain-kernel/state.sqlite3"
+    resources = SQLiteUnitOfWorkFactory(settings=SQLiteSettings(path=path))
+    sources = Sources(
+        project_id=model.scope.project_id,
+        resources=resources,
+        runtime=source_runtime(settings=load_settings(config=config), integrations=integrations),
+    )
+    workers: list[_Worker] = []
+    extract = ExtractProposalsService.extract_captured
+    schema = ExtractProposalsService.discover_schema
+
+    async def observe(
+        self: ExtractProposalsService, *, command: ExtractCapturedProposalsCommand
+    ) -> dk.DiscoveryDraft:
+        if command.owner:
+            workers.append(command.owner)
+        return await extract(self, command=command)
+
+    async def capture(
+        self: ExtractProposalsService,
+        *,
+        request: ExtractionRequest,
+        intent: ExtractionIntent,
+        inputs: tuple[InferenceInput, ...],
+    ) -> dk.DiscoveryDraft | ProposalSubmission:
+        if request.schema_sources is None:
+            return await schema(self, request=request, intent=intent, inputs=inputs)
+        (worker,) = workers
+        lease = EvidenceLease(resources=resources, operation=worker.invocation, lease=worker.lease)
+        template, _ = conformance.inventory()
+        context = SubmissionService.context(
+            run=worker.run, descriptor=template.descriptor, approved=template.context
+        )
+        async with ReadEvidenceService.open_evidence(
+            lease=lease,
+            sources=sources,
+            selections=(CaptureSelection(inspected=original, role="policy"),),
+            limits=LIMITS,
+            context=context,
+        ) as service:
+            scope = replace(template, manifest=service.manifest)
+            owner = ProposalService(scope=scope, reader=service)
+            strategy = ProposalInvocation.request(owner=owner)
+            token = (await strategy.reader.page(byte_limit=4096)).entries[0].witness_id
+
+            def local(key: str) -> dk.DefinitionId:
+                return strategy.local(key=key)
+
+            with pytest.MonkeyPatch.context() as symbols:
+                symbols.setattr(conformance, "local", local)
+                _, rows = conformance.inventory()
+            response = batch(
+                *(propose(row.key, row.valid, witness=token) for row in reversed(rows)), scope=scope
+            )
+            _ = await owner.capture(batch=response)
+            with pytest.raises(dk.EvidenceReadError):
+                _ = await strategy.reader.page(byte_limit=4096)
+            return SubmissionService.sealed(owner=owner)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(ExtractProposalsService, "extract_captured", observe)
+        patch.setattr(ExtractProposalsService, "discover_schema", capture)
+        result = await model.discover(sources=[original.revision], idempotency_key="connected")
+    assert result.discovery_id is not None, result.failures
+    assert result.reconciliation_id is not None, result.failures
+    return model, result
+
+
+async def test_connected_source_cases(tmp_path: Path) -> None:
+    model, result = await _connected(tmp_path)
+    assert result.discovery_id
+    assert result.reconciliation_id
+    before = stored_run(tmp_path / ".domain-kernel/state.sqlite3", result)
+    (admission,) = before.admissions
+    assert admission.frame.submission is not None
+    ids = dict(admission.identity.definitions)
+    _, rows = conformance.inventory()
+    assert set(ids) == {row.key for row in rows}
+    cases = (await model.list_review_cases(reconciliation_id=result.reconciliation_id)).items
+    assert {case.definitions[0].id for case in cases} == set(ids.values())
+    for case in cases:
+        assert case.status is dk.CaseStatus.PENDING
+        assert case.proposed_support
+        assert case.proposed_support.qualifications == (QUALIFICATION,)
+        assert case.evidence == case.definitions[0].evidence
+    offline = await dk.Client(
+        config=dk.ClientConfiguration(base_dir=tmp_path), actor="reviewer"
+    ).get_project(name="depot")
+    reopened = await offline.get_model(name="receiving")
+    assert (
+        await reopened.propose_alignment(discovery_id=result.discovery_id)
+    ).id == result.reconciliation_id
+    assert stored_run(tmp_path / ".domain-kernel/state.sqlite3", result) == before
+
+
+_APPROVE = dk.AcceptChanges(
+    reason="Verified the receiving procedure and every inspected reference."
+)
+
+
+async def _reopen(path: Path) -> dk.Model:
+    project = await dk.Client(
+        config=dk.ClientConfiguration(base_dir=path), actor="reviewer"
+    ).get_project(name="depot")
+    return await project.get_model(name="receiving")
+
+
+async def _group(
+    *, model: dk.Model, cases: tuple[dk.ReviewCase, ...], mapping: dk.Definition | None = None
+) -> dk.ReviewCase:
+    return await model.propose_change_set(
+        expected_workspace_revision=model.info.revision,
+        decisions=tuple(
+            dk.CaseDecision(
+                case_id=case.id,
+                expected_version=case.version,
+                decision=case.same_as(definition=mapping, reason="This is our inspected kilogram.")
+                if mapping and case.definitions[0].name == "kilo"
+                else _APPROVE,
+            )
+            for case in cases
+        ),
+        reason="Review the receiving procedure, its decisions and units together.",
+    )
+
+
+async def test_whole_review(tmp_path: Path) -> None:
+    _, result = await _connected(tmp_path)
+    model = await _reopen(tmp_path)
+    cases = tuple((await model.list_review_cases(reconciliation_id=result.reconciliation_id)).items)
+    parent = await _group(model=model, cases=cases)
+    preview = await model.preview_decision(case=parent, decision=_APPROVE)
+    assert not preview.blockers
+    assert preview.closure
+    assert {d.id for d in preview.closure.definitions} == {c.definitions[0].id for c in cases}
+    receipt = await model.record_decision(preview=preview, idempotency_key="all")
+    assert len(receipt.member_decision_ids) == len(cases)
+    assert (
+        await (await _reopen(tmp_path)).record_decision(preview=preview, idempotency_key="all")
+        == receipt
+    )
+    for case in cases:
+        proposed = case.definitions[0]
+        approved = await model.get_definition(name=proposed.name)
+        assert approved.id == proposed.id
+        assert approved.body == proposed.body
+        assert approved.evidence == proposed.evidence
+        assert approved.support
+        assert approved.support.qualifications == (QUALIFICATION,)
+
+    prepared = await model.prepare_publication()
+    release = await model.publish(
+        publication=prepared,
+        version="1",
+        reason="Independently publish the approved receiving model.",
+    )
+    payload = release.serialize()
+    reopened = dk.DomainModelBundle.deserialize(payload=payload)
+    assert reopened.serialize() == payload
+    assert len(reopened.content.definitions) == len(cases)
+    for definition in reopened.content.definitions:
+        approved = await model.get_definition(name=definition.name)
+        assert definition.body == approved.body
+        assert definition.id == approved.id
+        assert definition.support == approved.support
+
+
+async def _kilogram(model: dk.Model) -> dk.Definition:
+    case = await model.propose_definition(
+        name="kilogram",
+        display_name="Kilogram",
+        meaning="The approved receiving unit.",
+        body=dk.UnitDefinition(symbol="kg"),
+        reason="Approve before aligning the observed unit.",
+    )
+    _ = await model.record_decision(case=case, decision=_APPROVE)
+    return await model.get_definition(name="kilogram")
+
+
+async def test_map_unit_across_reviewed_closure(tmp_path: Path) -> None:
+    current, result = await _connected(tmp_path)
+    target = await _kilogram(current)
+    model = await _reopen(tmp_path)
+    cases = tuple((await model.list_review_cases(reconciliation_id=result.reconciliation_id)).items)
+    pending = next(c for c in cases if c.definitions[0].name == "kilo")
+    parent = await _group(model=model, cases=cases, mapping=target)
+    preview = await model.preview_decision(case=parent, decision=_APPROVE)
+    assert not preview.blockers
+    assert preview.closure
+    inspected = {d.name: d for d in preview.closure.definitions}
+    assert inspected["kilogram"] == target
+    assert pending.definitions[0].id not in {d.id for d in inspected.values()}
+    body = inspected["units"].body
+    assert isinstance(body, dk.ValueSetDefinition)
+    assert body.members[0].unit == target.id
+    receipt = await model.record_decision(preview=preview, idempotency_key="mapped")
+    assert len(receipt.member_decision_ids) == len(cases)
+    reopened = await _reopen(tmp_path)
+    approved = await reopened.get_definition(name="units")
+    assert approved.body == body
+    assert approved.support
+    assert approved.support.qualifications == (QUALIFICATION,)
+    assert await reopened.get_definition(name="kilogram") == target
+
+
+async def test_unit_revision_after_preview(tmp_path: Path) -> None:
+    current, result = await _connected(tmp_path)
+    target = await _kilogram(current)
+    model = await _reopen(tmp_path)
+    cases = tuple((await model.list_review_cases(reconciliation_id=result.reconciliation_id)).items)
+    parent = await _group(model=model, cases=cases, mapping=target)
+    preview = await model.preview_decision(case=parent, decision=_APPROVE)
+    other = await _reopen(tmp_path)
+    revision = await other.propose_definition_revision(
+        definition_id=target.id,
+        expected_revision=target.revision,
+        display_name=target.display_name,
+        meaning="Net mass at receiving.",
+        body=target.body,
+        reason="Exclude packaging from the accepted weight.",
+    )
+    _ = await other.record_decision(case=revision, decision=_APPROVE)
+    with pytest.raises(dk.StaleStateError):
+        _ = await model.record_decision(preview=preview, idempotency_key="stale")
+    assert (await other.get_review_case(case_id=parent.id)).status is dk.CaseStatus.PENDING
+    assert (await other.get_definition(name="kilogram")).revision == target.revision + 1
+    assert len((await other.list_definitions()).items) == 1
+
+
+async def test_missing_validator_then_recovered_review(tmp_path: Path) -> None:
+    _, result = await _connected(tmp_path)
+    model = await _reopen(tmp_path)
+    cases = tuple((await model.list_review_cases(reconciliation_id=result.reconciliation_id)).items)
+    parent = await _group(model=model, cases=cases)
+    preview = await model.preview_decision(case=parent, decision=_APPROVE)
+    assert preview.obligations
+    assert all(item.code == "unqualified_obligation" for item in preview.obligations)
+
+    def unavailable(**_params: object) -> None:
+        raise UnsupportedCapabilityError
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(ProposalConstraintPolicy, "_expression", staticmethod(unavailable))
+        blocked = await model.preview_decision(case=parent, decision=_APPROVE)
+        assert any(issue.code == "unsupported_constraint_profile" for issue in blocked.blockers)
+        with pytest.raises(dk.StaleStateError):
+            _ = await model.record_decision(preview=preview, idempotency_key="validator")
+        with pytest.raises(dk.InvalidDecisionError):
+            _ = await model.record_decision(preview=blocked, idempotency_key="validator")
+        assert not (await model.list_definitions()).items
+    refreshed = await model.preview_decision(case=parent, decision=_APPROVE)
+    assert not refreshed.blockers
+    _ = await model.record_decision(preview=refreshed, idempotency_key="validator")
+
+
+async def test_cancel_group_after_second_insert(tmp_path: Path) -> None:
+    _, result = await _connected(tmp_path)
+    model = await _reopen(tmp_path)
+    cases = tuple((await model.list_review_cases(reconciliation_id=result.reconciliation_id)).items)
+    parent = await _group(model=model, cases=cases)
+    preview = await model.preview_decision(case=parent, decision=_APPROVE)
+    path = tmp_path / ".domain-kernel/state.sqlite3"
+    baseline = snapshot_rows(path)
+    decisions: list[str] = []
+    interrupt_after = 2
+
+    def interrupt(_connection: object, _cursor: object, statement: str, *_args: object) -> None:
+        if statement.startswith("INSERT INTO dk_decision "):
+            decisions.append(statement)
+            if len(decisions) == interrupt_after:
+                raise asyncio.CancelledError
+
+    event.listen(Engine, "after_cursor_execute", interrupt)
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            _ = await model.record_decision(preview=preview, idempotency_key="group")
+    finally:
+        event.remove(Engine, "after_cursor_execute", interrupt)
+    assert len(decisions) == interrupt_after
+    assert snapshot_rows(path) == baseline
+    recovered = await _reopen(tmp_path)
+    accepted = await recovered.record_decision(preview=preview, idempotency_key="group")
+    final = snapshot_rows(path)
+    assert await model.record_decision(preview=preview, idempotency_key="group") == accepted
+    assert snapshot_rows(path) == final
+    for case in cases:
+        (history,) = (await model.get_review_history(case_id=case.id)).items
+        assert history.action.reason == _APPROVE.reason
+        assert history.actor == "reviewer"
+        assert history.id in accepted.member_decision_ids
+    with closing(sqlite3.connect(database=path)) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM dk_bundle").fetchone() == (0,)
+
+
+async def test_one_stale_mapping_at_a_time(tmp_path: Path) -> None:
+    model, result = await _connected(tmp_path)
+    assert result.discovery_id
+    path = tmp_path / ".domain-kernel/state.sqlite3"
+    original = stored_run(path, result)
+    (admission,) = original.admissions
+    expected = await model.propose_alignment(
+        discovery_id=result.discovery_id, idempotency_key="eligible"
+    )
+    support = admission.support
+    for key, source in admission.identity.definitions:
+        substituted = tuple(
+            (name, DefinitionId(value="substituted") if name == key else target)
+            for name, target in admission.identity.definitions
+        )
+        position = (
+            next(
+                i
+                for i, proposal in enumerate(admission.frame.submission.batch.proposals)
+                if proposal.key == key
+            )
+            if admission.frame.submission
+            else -1
+        )
+        assert position >= 0
+        assert support[position].qualifications
+        assert source != DefinitionId(value="substituted")
+        for changed in (
+            replace(admission, identity=replace(admission.identity, definitions=substituted)),
+            replace(
+                admission,
+                support=(
+                    *support[:position],
+                    replace(support[position], qualifications=()),
+                    *support[position + 1 :],
+                ),
+            ),
+        ):
+            with closing(sqlite3.connect(database=path)) as conn, conn:
+                _ = conn.execute(
+                    "UPDATE dk_discovery_run SET content=? WHERE id=?",
+                    (
+                        RecordCodec.encode(value=replace(original, admissions=(changed,))),
+                        result.id.value,
+                    ),
+                )
+            baseline = snapshot_rows(path)
+            with pytest.raises(dk.StaleStateError, match="admission"):
+                _ = await model.propose_alignment(
+                    discovery_id=result.discovery_id, idempotency_key="eligible"
+                )
+            assert snapshot_rows(path) == baseline
+    with closing(sqlite3.connect(database=path)) as conn, conn:
+        _ = conn.execute(
+            "UPDATE dk_discovery_run SET content=? WHERE id=?",
+            (RecordCodec.encode(value=original), result.id.value),
+        )
+    assert (
+        await model.propose_alignment(discovery_id=result.discovery_id, idempotency_key="eligible")
+        == expected
+    )
+
+
+async def test_missing_admission_cannot_commit_preview(tmp_path: Path) -> None:
+    _, result = await _connected(tmp_path)
+    model = await _reopen(tmp_path)
+    cases = tuple((await model.list_review_cases(reconciliation_id=result.reconciliation_id)).items)
+    parent = await _group(model=model, cases=cases)
+    preview = await model.preview_decision(case=parent, decision=_APPROVE)
+    path = tmp_path / ".domain-kernel/state.sqlite3"
+    original = stored_run(path, result)
+    (admission,) = original.admissions
+    for changed in (
+        replace(original, admissions=()),
+        replace(original, admissions=(replace(admission, binding=admission.batch_digest),)),
+        replace(original, execution=()),
+    ):
+        with closing(sqlite3.connect(database=path)) as conn, conn:
+            _ = conn.execute(
+                "UPDATE dk_discovery_run SET content=? WHERE id=?",
+                (RecordCodec.encode(value=changed), result.id.value),
+            )
+        before = snapshot_rows(path)
+        with pytest.raises(dk.StaleStateError):
+            _ = await model.record_decision(preview=preview, idempotency_key="held")
+        assert snapshot_rows(path) == before
+    with closing(sqlite3.connect(database=path)) as conn, conn:
+        _ = conn.execute(
+            "UPDATE dk_discovery_run SET content=? WHERE id=?",
+            (RecordCodec.encode(value=original), result.id.value),
+        )
+    _ = await model.record_decision(preview=preview, idempotency_key="held")

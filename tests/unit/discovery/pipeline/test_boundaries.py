@@ -9,6 +9,8 @@ from math import inf, nan
 from typing import TYPE_CHECKING
 
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 import domain_kernel as dk
 from domain_kernel.discovery.application.policies.proposal_policy import ProposalPolicy
@@ -287,6 +289,27 @@ def test_descriptive_rule_text_is_inert(statement: str) -> None:
         "import orders",
         "approved := True",
         "lambda x: x",
+        "handle (order)",
+        "amount\ncalculate (amount)",
+        "cafe\u0301(amount)",
+        "find\u0301 (amount)",
+        "[(x, y) for x, y in items]",
+        "{item for (item, _) in pairs}",
+        "(i for i,\n j in things)",
+        "charge: int",
+        "None()",
+        "(amount # Total\n (other))",
+        "(amount #\n (other))",
+        "amount\rimport item",
+        "...()",
+        "order.process()",
+        "outputs[0](order)",
+        "raise RuntimeError",
+        "charge = order.price",
+        "[o for o in orders]",
+        "f'{amount}'",
+        "return order",
+        "await action",
         "\nimport os\nprint(0)",
     ],
 )
@@ -294,6 +317,28 @@ def test_python_statements_are_refused(statement: str) -> None:
     rule = dk.RuleDefinition(statement=statement)
     with pytest.raises(dk.ProposalValidationError, match="unsafe_constraint"):
         _ = validate(batch(propose("rule", rule)))
+
+
+@given(
+    name=st.sampled_from(("amount", "café", "cafe\u0301", "\u03b1", "計量", "a\u0327\u0301")),
+    prefix=st.sampled_from(("", "total; ", "cost\n", "value\r\n", "x and ")),
+    separator=st.sampled_from(("", " ", "\t", "    ")),
+    target=st.sampled_from(("item", "a, b", "(a, b)", "a, *rest", "[first, last]")),
+)
+@settings(max_examples=64, deadline=None)
+def test_executable_forms_remain_inert(name: str, prefix: str, separator: str, target: str) -> None:
+    """Contrast generated calls and comprehensions with an ordinary comparison."""
+    for text in (
+        f"{prefix}{name}{separator}(item)",
+        f"records.{name}{separator}(price)",
+        f"[{name} for {target} in orders]",
+    ):
+        with pytest.raises(dk.ProposalValidationError, match="unsafe_constraint"):
+            _ = validate(batch(propose("rule", dk.RuleDefinition(statement=text))))
+    comparison = dk.RuleDefinition(statement=f"{name}{separator}>= 5 and approved")
+    assert (
+        validate(batch(propose("rule", comparison))).batch.proposals[0].content.body == comparison
+    )
 
 
 @pytest.mark.parametrize(

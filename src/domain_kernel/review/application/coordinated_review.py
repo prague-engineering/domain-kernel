@@ -717,7 +717,7 @@ class CoordinatedReview:
         proofs = await self._support.confirmations(
             scope=self._scope,
             cases=(
-                corrected_case(case=effect.before, decision=effect.action)
+                corrected_case(case=effect.rebound or effect.before, decision=effect.action)
                 for effect in effects
                 if effect.definitions
             ),
@@ -726,7 +726,7 @@ class CoordinatedReview:
         for effect in effects:
             proof = proofs.get(effect.before.id)
             definitions = await self._support.inspect(
-                case=corrected_case(case=effect.before, decision=effect.action),
+                case=corrected_case(case=effect.rebound or effect.before, decision=effect.action),
                 definitions=effect.definitions,
                 proof=proof,
             )
@@ -861,7 +861,9 @@ class CoordinatedReview:
                     item.confirmation for item in effects if item.confirmation is not None
                 ),
                 subjects=tuple(
-                    (item.before, item.action) for item in effects if item.action is not None
+                    (item.rebound or item.before, item.action)
+                    for item in effects
+                    if item.action is not None
                 ),
             )
 
@@ -934,7 +936,9 @@ class CoordinatedReview:
             impact=impact,
             proofs=tuple(item.confirmation for item in effects if item.confirmation is not None),
             subjects=tuple(
-                (item.before, item.action) for item in effects if item.action is not None
+                (item.rebound or item.before, item.action)
+                for item in effects
+                if item.action is not None
             ),
         )
         identity = DecisionId(value=uuid4().hex)
@@ -1055,7 +1059,7 @@ class CoordinatedReview:
             await self._definitions.release(definition=effect.before.definitions[0])
         for definition in effect.definitions:
             committed = self._support.bind(
-                case=corrected_case(case=effect.before, decision=action),
+                case=corrected_case(case=effect.rebound or effect.before, decision=action),
                 definition=definition,
                 proof=effect.confirmation,
                 action=action,

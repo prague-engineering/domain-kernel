@@ -30,6 +30,7 @@ if TYPE_CHECKING:
     from domain_kernel.discovery.domain.value_objects.discovery_context import DiscoveryContext
     from domain_kernel.discovery.domain.value_objects.proposal_batch import ProposalBatch
     from domain_kernel.discovery.domain.value_objects.proposal_member import ProposalMember
+    from domain_kernel.modeling.domain.identifiers.definition_id import DefinitionId
     from domain_kernel.shared.domain.types.definition_body import DefinitionBody
     from domain_kernel.shared.domain.types.definition_reference import DefinitionReference
     from domain_kernel.shared.identifiers.content_hash import ContentHash
@@ -49,6 +50,17 @@ class ProposalGraphPolicy:
             for p in batch.proposals
         }
         members = ProposalMemberPolicy.inventory(bodies=local)
+        structure = ProposalGraphPolicy.check_bodies(local=local, context=context, scope=scope)
+        return members, structure
+
+    @staticmethod
+    def check_bodies(
+        *,
+        local: dict[DefinitionId, DefinitionBody],
+        context: DiscoveryContext,
+        scope: ProposalScope,
+    ) -> ContentHash:
+        """Run the same graph checks on submitted aliases and on restored durable IDs."""
         bodies: dict[DefinitionReference, DefinitionBody] = {
             item.reference: item.content.body for item in context.definitions
         }
@@ -77,7 +89,7 @@ class ProposalGraphPolicy:
             (key, ProposalMemberPolicy.normalized(body=local[key]))
             for key in sorted(local, key=lambda item: item.value)
         )
-        return members, digest((scope.manifest.invocation_id, context.reference_pack, normalized))
+        return digest((scope.manifest.invocation_id, context.reference_pack, normalized))
 
     @staticmethod
     def _check(

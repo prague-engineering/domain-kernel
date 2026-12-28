@@ -83,7 +83,7 @@ The principal model capabilities are:
 
 Some related operations serve different purposes:
 
-- `extract_proposals()` creates a discovery draft, while `propose_alignment()` reconciles it and opens review work. `discover()` coordinates both.
+- `extract_proposals()` creates an inspectable standalone draft. Use `discover()` for new review cases. `propose_alignment()` requires an admitted coordinated draft. See [migration guidance](discovery-and-reconciliation.md#migrate-code-that-opened-cases-from-standalone-extraction).
 - `propose_change_plan()` submits an immutable builder-generated plan, while `propose_change_set()` coordinates decisions from existing pending cases.
 - `prepare_publication()` captures and validates a fixed snapshot, while `publish()` authorizes its release.
 

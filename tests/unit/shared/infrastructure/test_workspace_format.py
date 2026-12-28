@@ -62,14 +62,13 @@ def test_all_persisted_payloads_have_one_version_owner() -> None:
             if family.name
             in {
                 "review_case",
+                "discovery_run",
                 "candidate_review",
                 "decision",
                 "candidate",
                 "publication",
                 "bundle",
             }
-            else 3
-            if family.name == "discovery_run"
             else 2
             if family.name
             in {

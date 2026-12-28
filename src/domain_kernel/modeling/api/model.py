@@ -869,7 +869,7 @@ class Model:
         idempotency_key: str | None = None,
         ontology_shortlist: bool = False,
     ) -> Alignment:
-        """Prepare evidence-backed source and reference review cases."""
+        """Recover cases for an admitted discovery result. Use discover for new work."""
         return await self._align(
             actor=self._principal.actor,
             discovery_id=discovery_id,
@@ -890,6 +890,7 @@ class Model:
             return await Reconciliation(
                 transaction=transaction,
                 matcher=self._matcher,
+                guidance=self._guidance,
                 ontology_shortlist=ontology_shortlist,
             ).propose(
                 model=self.info,
