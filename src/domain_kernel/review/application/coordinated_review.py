@@ -717,7 +717,7 @@ class CoordinatedReview:
         proofs = await self._support.confirmations(
             scope=self._scope,
             cases=(
-                corrected_case(case=effect.before, decision=effect.action)
+                corrected_case(case=effect.rebound or effect.before, decision=effect.action)
                 for effect in effects
                 if effect.definitions
             ),
@@ -726,7 +726,7 @@ class CoordinatedReview:
         for effect in effects:
             proof = proofs.get(effect.before.id)
             definitions = await self._support.inspect(
-                case=corrected_case(case=effect.before, decision=effect.action),
+                case=corrected_case(case=effect.rebound or effect.before, decision=effect.action),
                 definitions=effect.definitions,
                 proof=proof,
             )
@@ -849,11 +849,12 @@ class CoordinatedReview:
 
     async def preview(self, *, case: ReviewCase, decision: ReviewAction) -> ReviewImpact:
         """Inspect combined effects without mutating the workspace."""
+        scopes = await self._scopes.prepare_edits(case=case, decision=decision)
         async with self._transaction.begin(read_only=True):
             impact, effects = await self._inspect(
                 parent=await self._current(inspected=case), decision=decision
             )
-            return await self._scopes.evaluate(
+            return await scopes.evaluate(
                 case=case,
                 decision=decision,
                 impact=impact,
@@ -861,7 +862,9 @@ class CoordinatedReview:
                     item.confirmation for item in effects if item.confirmation is not None
                 ),
                 subjects=tuple(
-                    (item.before, item.action) for item in effects if item.action is not None
+                    (item.rebound or item.before, item.action)
+                    for item in effects
+                    if item.action is not None
                 ),
             )
 
@@ -887,6 +890,7 @@ class CoordinatedReview:
             key=idempotency_key,
             intent=RecordCodec.to_value(value=(case, decision, *assessments)),
         )
+        scopes = await self._scopes.prepare_edits(case=case, decision=decision)
         async with self._transaction.begin():
             claim = await self._operations.claim(invocation=invocation, owner=uuid4().hex)
             if isinstance(claim, OperationOutcome):
@@ -897,6 +901,7 @@ class CoordinatedReview:
                     decision_id=DecisionId(value=claim.resource_id),
                 )
             receipt = await self._commit(
+                scopes=scopes,
                 parent=await self._current(inspected=case),
                 decision=decision,
                 actor=actor,
@@ -920,6 +925,7 @@ class CoordinatedReview:
     async def _commit(  # noqa: PLR0913 - Compare detached and current inputs within this transaction.
         self,
         *,
+        scopes: ScopeReview,
         parent: ReviewCase,
         decision: ReviewAction,
         actor: str,
@@ -928,17 +934,19 @@ class CoordinatedReview:
         assessments: tuple[ImpactAssessment, ...],
     ) -> ReviewReceipt:
         impact, effects = await self._inspect(parent=parent, decision=decision)
-        impact = await self._scopes.evaluate(
+        impact = await scopes.evaluate(
             case=inspected,
             decision=decision,
             impact=impact,
             proofs=tuple(item.confirmation for item in effects if item.confirmation is not None),
             subjects=tuple(
-                (item.before, item.action) for item in effects if item.action is not None
+                (item.rebound or item.before, item.action)
+                for item in effects
+                if item.action is not None
             ),
         )
         identity = DecisionId(value=uuid4().hex)
-        review = await self._scopes.authorize(
+        review = await scopes.authorize(
             impact=impact, preview=preview, assessments=assessments, identity=identity, actor=actor
         )
         if any(item.code != "impact_assessment_required" for item in impact.blockers):
@@ -1055,7 +1063,7 @@ class CoordinatedReview:
             await self._definitions.release(definition=effect.before.definitions[0])
         for definition in effect.definitions:
             committed = self._support.bind(
-                case=corrected_case(case=effect.before, decision=action),
+                case=corrected_case(case=effect.rebound or effect.before, decision=action),
                 definition=definition,
                 proof=effect.confirmation,
                 action=action,

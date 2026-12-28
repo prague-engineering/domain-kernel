@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 
 from domain_kernel.discovery.domain.enums.answer_status import AnswerStatus
 from domain_kernel.discovery.domain.enums.proposal_outcome import ProposalOutcome
+from domain_kernel.discovery.domain.enums.reinvocation_safety import ReinvocationSafety
 from domain_kernel.discovery.domain.enums.run_status import RunStatus
 from domain_kernel.discovery.domain.identifiers.candidate_id import CandidateId
 from domain_kernel.discovery.domain.identifiers.discovery_draft_id import DiscoveryDraftId
@@ -21,11 +22,14 @@ from domain_kernel.discovery.domain.snapshots.discovery_result import DiscoveryR
 from domain_kernel.discovery.domain.snapshots.discovery_run import DiscoveryRun
 from domain_kernel.discovery.domain.snapshots.extraction_intent import ExtractionIntent
 from domain_kernel.discovery.domain.snapshots.proposal import Proposal
+from domain_kernel.discovery.domain.value_objects.admission_frame import AdmissionFrame
 from domain_kernel.discovery.domain.value_objects.binding_witness import BindingWitness
 from domain_kernel.discovery.domain.value_objects.cell_claim import CellClaim
 from domain_kernel.discovery.domain.value_objects.competency_question import CompetencyQuestion
+from domain_kernel.discovery.domain.value_objects.context_definition import ContextDefinition
 from domain_kernel.discovery.domain.value_objects.definition_proposal import DefinitionProposal
 from domain_kernel.discovery.domain.value_objects.discovery_answer import DiscoveryAnswer
+from domain_kernel.discovery.domain.value_objects.discovery_context import DiscoveryContext
 from domain_kernel.discovery.domain.value_objects.discovery_coverage import DiscoveryCoverage
 from domain_kernel.discovery.domain.value_objects.discovery_failure import DiscoveryFailure
 from domain_kernel.discovery.domain.value_objects.discovery_gap import DiscoveryGap
@@ -36,17 +40,29 @@ from domain_kernel.discovery.domain.value_objects.discovery_source_context impor
 )
 from domain_kernel.discovery.domain.value_objects.discovery_window import DiscoveryWindow
 from domain_kernel.discovery.domain.value_objects.endpoint_binding import EndpointBinding
+from domain_kernel.discovery.domain.value_objects.evidence_capture import EvidenceCapture
 from domain_kernel.discovery.domain.value_objects.evidence_context import EvidenceContext
+from domain_kernel.discovery.domain.value_objects.evidence_manifest import EvidenceManifest
+from domain_kernel.discovery.domain.value_objects.evidence_read_limits import EvidenceReadLimits
+from domain_kernel.discovery.domain.value_objects.evidence_receipt import EvidenceReceipt
+from domain_kernel.discovery.domain.value_objects.execution_decision import ExecutionDecision
 from domain_kernel.discovery.domain.value_objects.extraction_provenance import ExtractionProvenance
 from domain_kernel.discovery.domain.value_objects.held_relationship import HeldRelationship
 from domain_kernel.discovery.domain.value_objects.interpretation_context import (
     InterpretationContext,
 )
 from domain_kernel.discovery.domain.value_objects.issued_evidence import IssuedEvidence
+from domain_kernel.discovery.domain.value_objects.pipeline_descriptor import PipelineDescriptor
+from domain_kernel.discovery.domain.value_objects.proposal_admission import ProposalAdmission
 from domain_kernel.discovery.domain.value_objects.proposal_assertion import ProposalAssertion
 from domain_kernel.discovery.domain.value_objects.proposal_batch import ProposalBatch
 from domain_kernel.discovery.domain.value_objects.proposal_citation import ProposalCitation
 from domain_kernel.discovery.domain.value_objects.proposal_group import ProposalGroup
+from domain_kernel.discovery.domain.value_objects.proposal_identity import ProposalIdentity
+from domain_kernel.discovery.domain.value_objects.proposal_limits import ProposalLimits
+from domain_kernel.discovery.domain.value_objects.proposal_member import ProposalMember
+from domain_kernel.discovery.domain.value_objects.proposal_scope import ProposalScope
+from domain_kernel.discovery.domain.value_objects.proposal_submission import ProposalSubmission
 from domain_kernel.discovery.domain.value_objects.record_claim import RecordClaim
 from domain_kernel.discovery.domain.value_objects.relationship_binding import RelationshipBinding
 from domain_kernel.discovery.domain.value_objects.reported_usage import ReportedUsage
@@ -57,6 +73,7 @@ from domain_kernel.discovery.domain.value_objects.schema_mapping_hint import Sch
 from domain_kernel.discovery.domain.value_objects.schema_observation import SchemaObservation
 from domain_kernel.discovery.domain.value_objects.schema_record_binding import SchemaRecordBinding
 from domain_kernel.discovery.domain.value_objects.schema_review_evidence import SchemaReviewEvidence
+from domain_kernel.discovery.domain.value_objects.sealed_draft import SealedDraft
 from domain_kernel.discovery.domain.value_objects.source_checkpoint import SourceCheckpoint
 from domain_kernel.discovery.domain.value_objects.text_claim import TextClaim
 from domain_kernel.discovery.domain.value_objects.verified_reference import VerifiedReference
@@ -490,6 +507,22 @@ _RECORDS: tuple[type[object], ...] = (
     StrategyInvocationId,
     EvidenceContext,
     IssuedEvidence,
+    ProposalSubmission,
+    ProposalScope,
+    EvidenceManifest,
+    EvidenceReceipt,
+    EvidenceReadLimits,
+    EvidenceCapture,
+    PipelineDescriptor,
+    ProposalLimits,
+    DiscoveryContext,
+    ContextDefinition,
+    AdmissionFrame,
+    ExecutionDecision,
+    ProposalAdmission,
+    ProposalIdentity,
+    ProposalMember,
+    SealedDraft,
     VerifiedReference,
     ExternalLocation,
     OntologyStatement,
@@ -759,6 +792,7 @@ ENUM_TYPES: dict[str, type[StrEnum]] = {
         FlowKind,
         GatewayDirection,
         AnswerStatus,
+        ReinvocationSafety,
         ProposalOutcome,
         GatewayKind,
         HitPolicy,
@@ -850,7 +884,9 @@ OMIT_EMPTY_GROUP_FIELDS = {
     "Proposal": frozenset({"schema_review"}),
     "DiscoveryResult": frozenset({"parent_run_id"}),
     "HeldRelationship": frozenset({"dependency_ids", "relation_type"}),
-    "DiscoveryRun": frozenset({"workflow_profile", "previous_outcomes"}),
+    "DiscoveryRun": frozenset(
+        {"workflow_profile", "previous_outcomes", "sealed", "admissions", "execution"}
+    ),
     "RelationshipDefinition": frozenset({"relation_type"}),
     "ProcessingRecord": frozenset({"parser_options"}),
     "OriginalWriteIntent": frozenset({"document", "excerpts"}),

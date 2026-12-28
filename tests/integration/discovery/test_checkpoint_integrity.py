@@ -182,14 +182,17 @@ async def test_source_alignment_cannot_replace_the_consolidated_pair(tmp_path: P
     source_id = run.tasks[0].draft_id
     assert source_id is not None
     assert source_id != result.discovery_id
-    other = await model.propose_alignment(discovery_id=source_id)
-    assert other.id != result.reconciliation_id
+    with pytest.raises(dk.StaleStateError, match="admission"):
+        _ = await model.propose_alignment(discovery_id=source_id)
+    other = await model.discover(sources=[source], idempotency_key="independent")
+    assert other.reconciliation_id is not None
+    assert other.reconciliation_id != result.reconciliation_id
     config = dk.ClientConfiguration(base_dir=tmp_path, model_gateway=fixture_gateway(gateway))
     writer = dk.Client(actor="editor", config=config)
     _ = await writer.create_project(name="warm")
     assert await model.get_discovery_run(run_id=result.id) == result
     with closing(sqlite3.connect(database=path)) as conn, conn:
-        changed = replace(result, discovery_id=source_id, reconciliation_id=other.id)
+        changed = replace(result, discovery_id=source_id, reconciliation_id=other.reconciliation_id)
         assert (
             conn.execute(
                 "UPDATE dk_discovery_run SET content=? WHERE id=?",

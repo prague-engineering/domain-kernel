@@ -973,6 +973,7 @@ class ManualReview:
     async def preview(self, *, case: ReviewCase, decision: ReviewAction) -> ReviewImpact:
         """Recheck the inspected case and calculate effects without writes."""
         self._check_scope(case=case)
+        scopes = await self._scopes.prepare_edits(case=case, decision=decision)
         async with self._transaction.begin(read_only=True):
             current = await self._current(inspected=case)
             impact, proof = await self._impact(
@@ -980,7 +981,7 @@ class ManualReview:
                 decision=decision,
                 pack_review=await self._inspect_pack_accept(case=current, decision=decision),
             )
-            return await self._scopes.evaluate(
+            return await scopes.evaluate(
                 case=case,
                 decision=decision,
                 impact=impact,
@@ -1008,6 +1009,7 @@ class ManualReview:
             key=idempotency_key,
             intent=RecordCodec.to_value(value=(case, decision, *assessments)),
         )
+        scopes = await self._scopes.prepare_edits(case=case, decision=decision)
         async with self._transaction.begin():
             claim = await self._operations.claim(invocation=invocation, owner=uuid4().hex)
             if isinstance(claim, OperationOutcome):
@@ -1019,6 +1021,7 @@ class ManualReview:
                 )
             current = await self._current(inspected=case)
             receipt = await self._commit(
+                scopes=scopes,
                 case=current,
                 decision=decision,
                 actor=actor,
@@ -1070,6 +1073,7 @@ class ManualReview:
     async def _commit(  # noqa: PLR0913 - Compare detached and current inputs within this transaction.
         self,
         *,
+        scopes: ScopeReview,
         case: ReviewCase,
         decision: ReviewAction,
         actor: str,
@@ -1079,7 +1083,7 @@ class ManualReview:
     ) -> ReviewReceipt:
         pack_review = await self._inspect_pack_accept(case=case, decision=decision)
         impact, proof = await self._impact(case=case, decision=decision, pack_review=pack_review)
-        impact = await self._scopes.evaluate(
+        impact = await scopes.evaluate(
             case=inspected,
             decision=decision,
             impact=impact,
@@ -1087,7 +1091,7 @@ class ManualReview:
             proofs=() if proof is None else (proof,),
         )
         identity = DecisionId(value=uuid4().hex)
-        review = await self._scopes.authorize(
+        review = await scopes.authorize(
             impact=impact, preview=preview, assessments=assessments, identity=identity, actor=actor
         )
         if pack_review is None and any(

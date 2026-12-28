@@ -39,6 +39,7 @@ from domain_kernel import (
 from domain_kernel.discovery.application.schemas.decisions.audit import Audit
 from domain_kernel.discovery.infrastructure import litellm_gateway, openai_decisions
 from domain_kernel.discovery.infrastructure.checkpoint.stage_checkpoints import StageCheckpoints
+from tests.support.discovery.coordinated_observations import coordinated_observations
 from tests.support.discovery.delivery import Capture
 from tests.support.discovery.offline import NO_MATCH, copy_checkpoints, observe, restored
 from tests.support.inference import (
@@ -147,6 +148,8 @@ def _answer_packet(*, body: JsonValue, setting: _Setting) -> tuple[object, str]:
 
 
 class _CustomProvider(ModelGateway):
+    supports_schema_discovery: bool = True
+
     def __init__(self, *, transport: LiteLLMGateway) -> None:
         self.transport: LiteLLMGateway = transport
 
@@ -317,13 +320,14 @@ async def _exercise(  # noqa: PLR0915 - Keep the existing default transport fixt
         assert snapshot.stage == "reconcile"
         assert gateway.directory.joinpath("endpoint-decisions.sqlite3").is_file()
         return
-    draft = await model.extract_proposals(source_revisions=[source.revision])
     if offline:
+        _ = await model.extract_proposals(source_revisions=[source.revision])
         await _recover_default(
             capture=capture, attempts=attempts, tmp_path=tmp_path, record=offline
         )
         assert not (await model.list_review_cases()).items
         return
+    draft = await coordinated_observations(model=model, source_revisions=[source.revision])
     alignment = await model.propose_alignment(discovery_id=draft.id)
     expected = [f"{left.lower()}-{action}-{right.lower()}" for left, action, right in _PAIRS]
     assert len(sent) == (0 if setting in ("opt-out", "custom", "mixed", "foreign") else 1)
@@ -364,8 +368,8 @@ async def _exercise(  # noqa: PLR0915 - Keep the existing default transport fixt
         )
         replay_project = await Client(actor="editor", config=cfg).get_project(name="routing")
         replay_model = await replay_project.get_model(name="duties")
-        replay = await replay_model.extract_proposals(
-            source_revisions=[source.revision], idempotency_key="offline"
+        replay = await coordinated_observations(
+            model=replay_model, source_revisions=[source.revision], idempotency_key="offline"
         )
         assert [p.definition.name for p in replay.proposals] == [
             p.definition.name for p in draft.proposals

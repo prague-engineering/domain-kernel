@@ -43,6 +43,13 @@ class LocalPartsPolicy:
         return LocalPartsPolicy._with_parts(body=body, next_id=lambda _: uuid4().hex)
 
     @staticmethod
+    def rebind_local_parts(
+        *, body: DefinitionBody, identities: Mapping[OpaqueIdentifier, str]
+    ) -> DefinitionBody:
+        """Restore generated members using a complete, owner-scoped reservation."""
+        return LocalPartsPolicy._with_parts(body=body, next_id=identities.__getitem__)
+
+    @staticmethod
     def normalize_local_parts(
         *, body: DefinitionBody, condition_ids: Mapping[ConditionId, ConditionId] | None = None
     ) -> DefinitionBody:

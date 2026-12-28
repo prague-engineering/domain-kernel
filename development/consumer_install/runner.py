@@ -93,7 +93,7 @@ class _Attempt:
                 {**record, "exception": exception.model_dump(mode="json")},
             )
             _ = sys.stderr.write(
-                f"{self.row.name}: #76 PR #161 {exception.advisory} until {exception.expires}\n"
+                f"{self.row.name}: #107 {exception.advisory} until {exception.expires}\n"
             )
         self.result.checks["advisories"] = "PASSED"
 

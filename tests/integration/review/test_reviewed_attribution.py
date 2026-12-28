@@ -11,6 +11,7 @@ import pytest
 
 import domain_kernel as dk
 from domain_kernel.review.infrastructure.sqlite_review import SQLiteReviews
+from tests.support.discovery.coordinated_observations import coordinated_observations
 from tests.support.inference import fixture_gateway
 from tests.support.modeling.attribution import AT, AUTHOR, MEANING
 
@@ -25,6 +26,8 @@ _ACCEPT = dk.AcceptChanges(reason="Checked the supporting assertions.")
 
 
 class _FreightGateway(dk.ModelGateway):
+    supports_schema_discovery: bool = True
+
     @override
     async def generate(self, *, request: dk.ModelRequest) -> dk.ModelResponse:
         return dk.ModelResponse(
@@ -322,7 +325,7 @@ async def test_group_maps_a_source_to_the_exact_confirmed_preview(
     )
     project, model = await _workspace(config)
     statement = await _statement(project, "speaker")
-    draft = await model.extract_proposals(source_revisions=[statement.revision])
+    draft = await coordinated_observations(model=model, source_revisions=[statement.revision])
     alignment = await model.propose_alignment(discovery_id=draft.id)
     (source,) = (await model.list_review_cases(reconciliation_id=alignment.id)).items
     pending = await _propose_statement(model, "fee", statement)

@@ -46,8 +46,12 @@ from domain_kernel import (
     StatementForm,
     StatementIntent,
 )
+from domain_kernel._database import SQLiteSettings, SQLiteUnitOfWorkFactory
 from domain_kernel.configuration import InferencePolicy
 from domain_kernel.discovery.application.services import extract_proposals_service
+from domain_kernel.discovery.application.services.admission_service import AdmissionService
+from domain_kernel.discovery.application.services.execution_authority import ExecutionAuthority
+from domain_kernel.discovery.application.services.run_discovery_service import RunDiscoveryService
 from domain_kernel.discovery.domain.snapshots.discovery_run import DiscoveryRun
 from domain_kernel.discovery.infrastructure.persistence.repositories import (
     sqlalchemy_discovery_runs,
@@ -55,6 +59,7 @@ from domain_kernel.discovery.infrastructure.persistence.repositories import (
 from domain_kernel.reconciliation.application.service import Reconciliation
 from domain_kernel.shared.domain.codecs.record_codec import RecordCodec
 from domain_kernel.shared.hashing import Hashing
+from tests.support.discovery.admission import confirm_after_takeover, stored_run
 from tests.support.inference import CAPTURE_RESPONSES, fixture_gateway
 
 if TYPE_CHECKING:
@@ -678,6 +683,134 @@ async def test_v23_restarts_partial_review_without_losing_its_run(
     with pytest.raises(DatabaseCompatibilityError):
         _ = await client.create_project(name="forbidden")
     assert before == await asyncio.to_thread(path.read_bytes)
+
+
+async def _interrupt_admission(**_args: object) -> None:
+    raise asyncio.CancelledError
+
+
+@pytest.mark.parametrize("sealed_repair", [False, True])
+async def test_repair_requires_continuation_of_prior_admission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, sealed_repair: bool
+) -> None:
+    gateway = _WholeQuestionGateway(mode="unavailable-review")
+    model, sources = await _workspace(path=tmp_path, gateway=gateway)
+    options = SchemaDiscoveryOptions(
+        competency_questions=(
+            CompetencyQuestion(id="work", text="What does the work order reference?"),
+            CompetencyQuestion(id="machine", text="How is the machine represented?"),
+        ),
+    )
+    first = await model.discover(sources=sources, schema_options=options)
+    assert first.status is RunStatus.PARTIALLY_FAILED
+    gateway.mode = "complete"
+    if sealed_repair:
+        with monkeypatch.context() as patch:
+            patch.setattr(AdmissionService, "admit", staticmethod(_interrupt_admission))
+            with pytest.raises(asyncio.CancelledError):
+                _ = await model.resume_discovery(run_id=first.id)
+    path = tmp_path / ".domain-kernel/state.sqlite3"
+    run = stored_run(path, first)
+    assert (run.sealed is not None) == sealed_repair
+    (original,) = run.admissions
+    frame = original.frame
+    calls = tuple(gateway.stages)
+    cases = (await model.list_review_cases(run_id=first.id)).items
+    resources = SQLiteUnitOfWorkFactory(settings=SQLiteSettings(path=path))
+    async with resources() as tx, tx.begin():
+        withdrawn = await ExecutionAuthority.withdraw(
+            transaction=tx,
+            run=run,
+            frame=frame,
+            grant=ExecutionAuthority.inspect(run=run, frame=frame),
+        )
+    _ = await confirm_after_takeover(path=path, withdrawal=withdrawn, frame=frame)
+    client = Client(
+        actor="expert",
+        config=ClientConfiguration(base_dir=tmp_path, model_gateway=fixture_gateway(gateway)),
+    )
+    current = await (await client.get_project(name="maintenance")).get_model(name="work")
+    blocked = await current.resume_discovery(run_id=first.id)
+    assert tuple(gateway.stages) == calls
+    assert blocked.discovery_id == first.discovery_id
+    assert any("continuation" in failure.issue.message for failure in blocked.failures)
+    stopped = stored_run(path, blocked)
+    assert stopped.admissions == run.admissions
+    assert stopped.sealed == run.sealed
+    assert {c.id for c in (await current.list_review_cases(run_id=first.id)).items} == {
+        c.id for c in cases
+    }
+    async with resources() as tx, tx.begin():
+        _ = await ExecutionAuthority.continue_work(
+            transaction=tx,
+            run=stopped,
+            frame=frame,
+            stop=ExecutionAuthority.inspect(run=stopped, frame=frame),
+            authorization="repair",
+        )
+    repaired = await current.resume_discovery(run_id=first.id)
+    assert repaired.status is RunStatus.NEEDS_REVIEW
+    before, after = stored_run(path, repaired).admissions
+    assert before == original
+    assert after.frame.prior == first.discovery_id
+    if run.sealed is not None:
+        assert after.frame == run.sealed.frame
+        assert tuple(gateway.stages) == calls
+
+
+@pytest.mark.parametrize("already_expanded", [False, True])
+async def test_recover_sealed_subset_before_expansion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, already_expanded: bool
+) -> None:
+    gateway = _WholeQuestionGateway(mode="default")
+    model, sources = await _workspace(
+        path=tmp_path,
+        gateway=gateway,
+        inference=InferencePolicy(max_input_bytes=16_000),
+        texts=(_SAMPLE, "Routine machine maintenance is logged.\n" * 500),
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(AdmissionService, "admit", staticmethod(_interrupt_admission))
+        with pytest.raises(asyncio.CancelledError):
+            _ = await model.discover(sources=sources)
+    (first,) = (await model.list_discovery_runs()).items
+    path = tmp_path / ".domain-kernel/state.sqlite3"
+    original = stored_run(path, first)
+    assert original.sealed is not None
+    assert original.tasks[1].draft_id is None
+    calls = tuple(gateway.stages)
+    client = Client(
+        actor="expert",
+        config=ClientConfiguration(base_dir=tmp_path, model_gateway=fixture_gateway(gateway)),
+    )
+    current = await (await client.get_project(name="maintenance")).get_model(name="work")
+    if already_expanded:
+        # Reproduce a previous worker that skipped the seal and completed source two.
+        async def skip_subset(
+            _service: RunDiscoveryService, *, recover_only: bool = False, **_args: object
+        ) -> None:
+            if not recover_only:
+                raise asyncio.CancelledError
+
+        with monkeypatch.context() as patch:
+            patch.setattr(RunDiscoveryService, "_review_checkpoint", skip_subset)
+            with pytest.raises(asyncio.CancelledError):
+                _ = await current.resume_discovery(run_id=first.id)
+        interrupted = stored_run(path, first)
+        assert interrupted.sealed == original.sealed
+        assert all(task.draft_id for task in interrupted.tasks)
+    expanded = await current.resume_discovery(run_id=first.id, idempotency_key="expand")
+    assert expanded.status is RunStatus.NEEDS_REVIEW, expanded.failures
+    saved = stored_run(path, expanded)
+    assert saved.sealed is None
+    subset, full = saved.admissions
+    assert subset.frame == original.sealed.frame
+    assert full.frame.draft_id == expanded.discovery_id
+    assert all(task.draft_id for task in saved.tasks)
+    assert tuple(gateway.stages) == calls * 2
+    assert await current.resume_discovery(run_id=first.id, idempotency_key="expand") == expanded
+    assert stored_run(path, expanded) == saved
+    assert (await client.inspect_database()).status == "ready"
 
 
 @pytest.mark.parametrize("damage", ["narrower", "missing", "after_alignment_failure"])

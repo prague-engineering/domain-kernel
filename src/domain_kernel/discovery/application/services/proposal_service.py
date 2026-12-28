@@ -33,7 +33,6 @@ from domain_kernel.shared.domain.value_objects.attribution_selector import diges
 from domain_kernel.shared.domain.value_objects.pinned_definition_reference import (
     PinnedDefinitionReference,
 )
-from domain_kernel.sources.application.file_parsing import run_parser
 
 if TYPE_CHECKING:
     from domain_kernel.discovery.application.results.validated_batch import ValidatedBatch
@@ -42,8 +41,10 @@ if TYPE_CHECKING:
     )
     from domain_kernel.discovery.application.value_objects.witness_claim import WitnessClaim
     from domain_kernel.discovery.domain.value_objects.evidence_receipt import EvidenceReceipt
+    from domain_kernel.discovery.domain.value_objects.issued_evidence import IssuedEvidence
     from domain_kernel.discovery.domain.value_objects.proposal_batch import ProposalBatch
     from domain_kernel.discovery.domain.value_objects.proposal_scope import ProposalScope
+    from domain_kernel.shared.identifiers.content_hash import ContentHash
     from domain_kernel.sources.domain.models import Evidence
 
 
@@ -91,6 +92,8 @@ class ProposalService:
             raise self._invalid(batch=batch, error=error) from None
         finally:
             await self.reader.close()
+        from domain_kernel.sources.application.file_parsing import run_parser  # noqa: PLC0415 - Keep parser schemas out of portable imports.
+
         captured = CapturedProposals(
             batch=result, payload=sealed.payload, evidence=tuple(citations)
         )
@@ -164,6 +167,21 @@ class ProposalService:
         The trusted owner supplies the original receipt separately. Neither a retained
         seal nor successful structural validation permits admission or new execution.
         """
+        checked, _ = ProposalService.verify_issuance(
+            scope=scope, captured=captured, receipt=receipt, authority=authority
+        )
+        return checked
+
+    @staticmethod
+    def verify_issuance(
+        *,
+        scope: ProposalScope,
+        captured: CapturedProposals,
+        receipt: EvidenceReceipt,
+        authority: ProposalAuthority,
+        verified: tuple[ContentHash, ...] | None = None,
+    ) -> tuple[ValidatedBatch, tuple[IssuedEvidence, ...]]:
+        """Recover exactly the original witnesses for rechecking rebound selectors."""
         if (
             authority.cancelled is not False
             or authority.authorized is not True
@@ -187,5 +205,9 @@ class ProposalService:
         ):
             raise EvidenceReadError(reason=EvidenceReadReason.CORRESPONDENCE_MISMATCH)
         return ProposalPolicy.validate(
-            scope=scope, batch=result, issued=closure.issued, evidence=captured.evidence
-        )
+            scope=scope,
+            batch=result,
+            issued=closure.issued,
+            evidence=captured.evidence,
+            verified=verified,
+        ), closure.issued
