@@ -186,6 +186,7 @@
     "test_litellm_timeout_reports_the_request_limit_without_provider_details[TimeoutError]",
     "test_litellm_timeout_reports_the_request_limit_without_provider_details[_ProviderTimeoutError]",
     "test_provider_output_limit_omits_wire_cap_and_keeps_deadline",
+    "test_usage_log_excludes_provider_text_on_success_and_failure",
 ]
 
 [controls]

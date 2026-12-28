@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from domain_kernel._gateway_binding import supplied_options
 from domain_kernel._journal_payloads import journals
 from domain_kernel.configuration import DocumentCopyPolicy, InferenceDestination
 from domain_kernel.data_handling import (
@@ -14,6 +15,7 @@ from domain_kernel.data_handling import (
 )
 from domain_kernel.discovery.application.settings import endpoint_decision_settings
 from domain_kernel.discovery.infrastructure import openai_decisions
+from domain_kernel.discovery.infrastructure.gateway_options import GatewayOptions
 from domain_kernel.discovery.infrastructure.host_managed_gateway import HostManagedGateway
 from domain_kernel.discovery.infrastructure.langgraph_gateway import LangGraphDiscoveryGateway
 from domain_kernel.discovery.infrastructure.litellm_gateway import LiteLLMGateway
@@ -182,7 +184,11 @@ def _gateway_facts(
     limits: list[LimitRecord] = []
     routes: list[InferenceDestination] = []
 
-    def limit(name: str, value: float | None, unit: str) -> None:
+    supplied = (
+        supplied_options(gateway) if isinstance(gateway, GatewayOptions) else frozenset[str]()
+    )
+
+    def limit(name: str, value: float | None, unit: str, *, derived: bool = False) -> None:
         path = f"{prefix}.{name}"
         limits.append(
             LimitRecord(
@@ -190,7 +196,7 @@ def _gateway_facts(
                 operation="generate",
                 unit=unit,
                 configured=value,
-                origin=LimitOrigin.PYTHON,
+                origin=LimitOrigin.PYTHON if derived or name in supplied else LimitOrigin.DEFAULT,
                 constraints=(
                     LimitConstraint(
                         path=path,
@@ -218,7 +224,12 @@ def _gateway_facts(
                         url=openai_decisions.URL, deployment=endpoint_decision_settings.MODEL
                     )
                 )
-            limit("standalone_timeout", gateway.standalone_timeout, "seconds")
+            limit(
+                "standalone_timeout",
+                gateway.standalone_timeout,
+                "seconds",
+                derived=gateway.stage_timeout_seconds is not None,
+            )
             limit("stage_timeout_seconds", gateway.stage_timeout_seconds, "seconds")
             limit("stage_max_attempts", gateway.stage_max_attempts, "attempts")
             limit("max_request_bytes", gateway.max_request_bytes, "bytes")
