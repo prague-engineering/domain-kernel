@@ -8,15 +8,18 @@ processed selection and any later model request separate.
 
 Start at the repository root with uv and Python 3.13 or 3.14. These commands
 install the locked SDK and its optional `documents` dependencies into a
-disposable environment. The core installation omits Docling and its assets.
-Prepare dependencies before disabling outbound access. Use an approved local
+disposable environment. Reinstalling `domain-kernel` makes uv build the
+checked-out SDK even if it cached an earlier build with the same version.
+The core installation omits Docling and its assets. Prepare dependencies
+before disabling outbound access. Use an approved local
 directory with no links for the workspace and inputs.
 
 ```sh
 ROOT=$(pwd -P)
 WORK=$(mktemp -d)
 export UV_PROJECT_ENVIRONMENT="$WORK/venv"
-uv sync --locked --no-dev --no-editable --extra documents --python 3.13
+uv sync --locked --reinstall-package domain-kernel --no-dev --no-editable \
+  --extra documents --python 3.13
 "$WORK/venv/bin/python" - "$WORK" <<'PY'
 from pathlib import Path
 import sys
