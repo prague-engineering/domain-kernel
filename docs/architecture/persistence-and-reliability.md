@@ -235,13 +235,30 @@ header.
 
 The [writer](../../src/domain_kernel/discovery/application/services/execution_writer.py)
 checks the run version and both the advancement and extraction grants.
-It saves the exact possible attempt and the existing pending dispatch in
-one transaction. It confirms commitment and releases the transaction
+After locking both grants, it binds the attempt to the current pair of
+lease tokens through a protected fingerprint. It saves the possible
+attempt and the pending dispatch in one transaction. It confirms
+commitment and releases the transaction
 before the adapter can send. A failed or unconfirmed commit stops delivery.
 A new transaction then checks for the exact proposed checkpoint. A surviving
 reservation stays possible, including when a lost acknowledgment prevented
 the handoff. No transaction spans a reader callback or provider call.
-A stale lease cannot overwrite its successor's evidence.
+A stale lease cannot overwrite its successor's evidence. Inspection
+compares the last reservation of each request with any pending dispatch
+in the same scope. The attempt ID binds the request key to a one-way
+commitment to the random dispatch marker. A mismatch leaves the dispatch
+unknown, including when a previous attempt is still visible.
+
+For coordinated discovery, a journal miss checks capture permission before
+reservation. Only a confirmed workspace marker, including one recovered
+by the read after a lost acknowledgment, can own a new private journal
+entry. A rollback or a stop before reservation leaves no pending journal
+entry or captured body for that attempt. On a confirmed pre-dispatch
+refusal, each enclosing journal releases its unused entry before a
+delegate retries. A retry needs its own confirmed workspace marker.
+The journal and workspace commit separately. If the worker stops
+between them, the workspace still records a possible send and the
+application must check which bodies are available.
 
 The workspace backup carries the structural history. Private journals and
 the local receipt key require [separate protection](data-handling.md#protect-discovery-receipts).

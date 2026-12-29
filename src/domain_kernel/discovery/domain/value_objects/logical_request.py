@@ -35,11 +35,12 @@ class LogicalRequest:
     reservation_ids: tuple[str, ...] = ()
     attempts: tuple[DispatchAttempt, ...] = ()
     journal_reads: tuple[JournalRead, ...] = ()
+    unmatched_dispatch: bool = False
 
     @property
     def complete_history(self) -> bool:
         """Only an intact reservation index can establish that no handoff was reserved."""
-        return len(self.reservation_ids) == len(self.attempts)
+        return not self.unmatched_dispatch and len(self.reservation_ids) == len(self.attempts)
 
     def __post_init__(self) -> None:
         """Check attempt order, links and ownership on every restoration."""

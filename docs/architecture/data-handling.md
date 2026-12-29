@@ -268,7 +268,10 @@ workspace key in `.domain-kernel/inference/receipt-key.sqlite3`. Keep the
 directory and file owner-only. Preserve them separately from the relational
 backup for an authorized recovery. Workers sharing a database need the
 same protected inference state to match a new discovery submission to
-a saved intent or to resume a run.
+a saved intent or to resume a run. Reusing an existing protected run key
+requires its original key version. If that version is unavailable, the
+SDK refuses the submission without creating replacement key material.
+An inaccessible or stale experiment parent also fails before provisioning.
 The SDK exposes a version identifier and HMAC-SHA256 commitments. Never
 copy the key into a log, issue, verification report or model bundle.
 

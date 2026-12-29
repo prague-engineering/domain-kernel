@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import TYPE_CHECKING, Literal
 
+from domain_kernel.discovery.domain.policies.schema_discovery_policy import SchemaDiscoveryPolicy
 from domain_kernel.discovery.domain.value_objects.discovery_history import DiscoveryHistory
 from domain_kernel.discovery.domain.value_objects.discovery_step import DiscoveryStep
 from domain_kernel.discovery.domain.value_objects.replay_availability import ReplayAvailability
@@ -17,21 +18,26 @@ if TYPE_CHECKING:
     from domain_kernel.discovery.domain.value_objects.reader_invocation import ReaderInvocation
 
 
+type _Checks = dict[Literal["questions", "mapping"], tuple[str, ...]]
+
+
 class DiscoveryHistoryPolicy:
     """Expose durable order and observations without making a retry or billing decision."""
 
     @staticmethod
-    def checks(draft: DiscoveryDraft) -> tuple[Literal["questions", "mapping"], ...]:
+    def checks(draft: DiscoveryDraft) -> _Checks:
         """Read the same deferred checks that keep a partially admitted run unfinished."""
         from pydantic import TypeAdapter  # noqa: PLC0415 - Keep the public model import cold.
 
         receipt = TypeAdapter(dict[str, object]).validate_json(draft.schema_review_receipt or "{}")
-        pending: list[Literal["questions", "mapping"]] = []
-        if receipt.get("post_admission_pending"):
-            pending.append("questions")
+        pending: _Checks = {}
+        if passes := receipt.get("post_admission_pending"):
+            pending["questions"] = TypeAdapter(
+                tuple[Literal["whole-graph", "targeted"], ...]
+            ).validate_python(passes)
         if receipt.get("mapping_pending"):
-            pending.append("mapping")
-        return tuple(pending)
+            pending["mapping"] = ("primary",)
+        return pending
 
     @staticmethod
     def _request(*, request: LogicalRequest, order: int, superseded: bool) -> DiscoveryStep:
@@ -64,10 +70,7 @@ class DiscoveryHistoryPolicy:
             completed=validated
             or (
                 last is not None
-                and (
-                    last.outcome == "success"
-                    or (superseded and not last.uncertain and last.outcome == "invalid")
-                )
+                and (last.outcome == "success" or (superseded and not last.uncertain))
             ),
             invocation_id=request.invocation_id,
             request_id=request.id,
@@ -77,18 +80,34 @@ class DiscoveryHistoryPolicy:
         )
 
     @classmethod
-    def _requests(cls, *, reader: ReaderInvocation, steps: list[DiscoveryStep]) -> None:
+    def _requests(
+        cls,
+        *,
+        reader: ReaderInvocation,
+        steps: list[DiscoveryStep],
+        admitted: DiscoveryDraftId | None,
+        replaced: bool,
+    ) -> None:
         """Keep resolved failures in the sequence after a replacement passes validation."""
         finished: set[tuple[str, str]] = set()
         observed: list[DiscoveryStep] = []
         for index in reversed(range(len(reader.requests))):
             request = reader.requests[index]
             stage = (request.stage, request.stage_pass)
+            review = request.stage in (
+                SchemaDiscoveryPolicy.COMPACT_REPAIR_STAGE,
+                SchemaDiscoveryPolicy.MAPPING_STAGE,
+            )
             item = cls._request(
-                request=request, order=len(steps) + index, superseded=stage in finished
+                request=request,
+                order=len(steps) + index,
+                superseded=(replaced and review) or stage in finished,
             )
             if item.completed:
                 finished.add(stage)
+            # Admission has its own step. Keep previously completed requests stable.
+            if review and item.outcome not in ("success", "replayed"):
+                item = replace(item, draft_id=admitted)
             observed.append(item)
         steps.extend(reversed(observed))
         if (
@@ -131,6 +150,8 @@ class DiscoveryHistoryPolicy:
                     draft_id=state.discovery_id,
                 )
             )
+        owners = {item.frame.invocation_id: item.frame for item in run.admissions}
+        predecessors = {item.frame.prior for item in run.admissions if item.frame.prior}
         for reader in invocations:
             if not reader.requests or reader.boundary == "custom":
                 steps.append(
@@ -144,12 +165,15 @@ class DiscoveryHistoryPolicy:
                         outcome=reader.outcome,
                     )
                 )
-            DiscoveryHistoryPolicy._requests(reader=reader, steps=steps)
+            admitted = owners.get(reader.id)
+            DiscoveryHistoryPolicy._requests(
+                reader=reader,
+                steps=steps,
+                admitted=admitted.draft_id if admitted else None,
+                replaced=admitted is not None and admitted.draft_id in predecessors,
+            )
             if reader.outcome != "returned":
                 continue
-            admitted = next(
-                (a.frame for a in run.admissions if a.frame.invocation_id == reader.id), None
-            )
             sealed = (
                 run.sealed if run.sealed and run.sealed.frame.invocation_id == reader.id else None
             )
@@ -165,6 +189,54 @@ class DiscoveryHistoryPolicy:
                     draft_id=admitted.draft_id if admitted else sealed.draft.id if sealed else None,
                 )
             )
+
+    @staticmethod
+    def _deferred_checks(
+        *,
+        run: DiscoveryRun,
+        invocations: tuple[ReaderInvocation, ...],
+        steps: list[DiscoveryStep],
+        checks: _Checks,
+    ) -> None:
+        """Attach each pending pass to its exact admitted reader, even after a valid reply."""
+        owner = run.admissions[-1].frame if run.admissions else None
+        invocation_id = owner.invocation_id if owner else None
+        reader = next((item for item in invocations if item.id == invocation_id), None)
+        # A question pass can leave checks unfinished despite a valid reply.
+        # Mapping validates each batch before starting another. A pending mapping
+        # after a successful batch belongs to work that never reached reservation.
+        requests = (
+            {(req.stage, req.stage_pass): req.id for req in reader.requests} if reader else {}
+        )
+        positions = {step.request_id: i for i, step in enumerate(steps) if step.request_id}
+        for check, passes in checks.items():
+            stage = (
+                SchemaDiscoveryPolicy.MAPPING_STAGE
+                if check == "mapping"
+                else SchemaDiscoveryPolicy.COMPACT_REPAIR_STAGE
+            )
+            for name in passes:
+                request = requests.get((stage, name))
+                index = positions[request] if request else None
+                if index is not None and (check == "questions" or not steps[index].completed):
+                    steps[index] = replace(
+                        steps[index],
+                        completed=False,
+                        draft_id=owner.draft_id if owner else run.snapshot.discovery_id,
+                    )
+                    continue
+                steps.append(
+                    DiscoveryStep(
+                        id=f"{run.snapshot.id.value}/{check}/{name}",
+                        order=len(steps),
+                        operation=check,
+                        dispatch="unreserved" if reader else "unknown",
+                        measurement_source="sdk" if reader else "unknown",
+                        completed=False,
+                        invocation_id=invocation_id,
+                        draft_id=owner.draft_id if owner else run.snapshot.discovery_id,
+                    )
+                )
 
     @staticmethod
     def _historical(*, run: DiscoveryRun, steps: list[DiscoveryStep]) -> None:
@@ -232,7 +304,11 @@ class DiscoveryHistoryPolicy:
 
     @classmethod
     def _project_invocations(
-        cls, *, run: DiscoveryRun, availability: dict[str, ReplayAvailability]
+        cls,
+        *,
+        run: DiscoveryRun,
+        availability: dict[str, ReplayAvailability],
+        unmatched: frozenset[str],
     ) -> tuple[ReaderInvocation, ...]:
         """Never trust a historical retention setting as evidence of present readability."""
         if run.ledger is None:
@@ -250,6 +326,7 @@ class DiscoveryHistoryPolicy:
             requests = tuple(
                 replace(
                     req,
+                    unmatched_dispatch=req.unmatched_dispatch or req.id in unmatched,
                     attempts=tuple(
                         replace(item, replay=availability.get(item.id, item.replay))
                         for item in req.attempts
@@ -267,11 +344,14 @@ class DiscoveryHistoryPolicy:
         run: DiscoveryRun,
         availability: dict[str, ReplayAvailability],
         deferred: frozenset[DiscoveryDraftId],
-        checks: tuple[Literal["questions", "mapping"], ...],
+        unmatched: frozenset[str],
+        checks: _Checks,
     ) -> DiscoveryHistory:
         """Use a single detached version, including historical gaps and unfinished sources."""
         state, ledger = run.snapshot, run.ledger
-        invocations = cls._project_invocations(run=run, availability=availability)
+        invocations = cls._project_invocations(
+            run=run, availability=availability, unmatched=unmatched
+        )
         steps = [
             DiscoveryStep(
                 id=f"{state.id.value}/source/{index}",
@@ -304,17 +384,8 @@ class DiscoveryHistoryPolicy:
                         revision_id=task.source.revision_id,
                     )
                 )
-        for check in checks:
-            steps.append(
-                DiscoveryStep(
-                    id=f"{state.id.value}/{check}",
-                    order=len(steps),
-                    operation=check,
-                    dispatch="unreserved",
-                    completed=False,
-                    draft_id=state.discovery_id,
-                )
-            )
+        if checks:
+            cls._deferred_checks(run=run, invocations=invocations, steps=steps, checks=checks)
         ordered = sorted(steps, key=lambda step: (step.order, step.id))
         return DiscoveryHistory(
             run_id=state.id,

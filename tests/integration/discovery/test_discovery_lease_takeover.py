@@ -1,4 +1,4 @@
-"""Prevent an expired discovery worker from committing after lease takeover."""
+"""Distinguish a live renewal from takeover and fence the expired discovery worker."""
 
 from __future__ import annotations
 
@@ -14,21 +14,27 @@ from domain_kernel import (
     RunStatus,
     StaleStateError,
 )
+from domain_kernel.discovery.application.services.execution_writer import ExecutionWriter
 from domain_kernel.discovery.application.services.run_discovery_service import RunDiscoveryService
+from domain_kernel.shared.application.idempotency.lease_renewal import LeaseRenewal
 from tests.support.discovery.create_discovery_workspace import (
     create_discovery_workspace,
 )
+from tests.support.discovery.receipt_oracle import Oracle
 from tests.support.discovery.v23_gateway import V23Gateway
 from tests.support.inference import fixture_gateway
 from tests.support.persistence.client import client_with_transactions
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable, Coroutine
     from pathlib import Path
 
     from domain_kernel import DiscoveryResult, Model
     from domain_kernel.discovery.application.state.worker import _Worker
+    from domain_kernel.discovery.domain.value_objects.invocation_record import InvocationRecord
     from domain_kernel.discovery.domain.value_objects.source_checkpoint import SourceCheckpoint
     from domain_kernel.reconciliation.domain.models import Alignment
+    from domain_kernel.shared.application.idempotency.invocation import Invocation
     from domain_kernel.shared.errors.domain_kernel_error import DomainKernelError
     from tests.support.persistence.database_backend import DatabaseBackend
 
@@ -219,3 +225,76 @@ async def test_discovery_takeover_fences_original_checkpoint_at_same_version(
         assert len((await successor_model.list_review_cases(run_id=recovered.id)).items) == 1
     finally:
         await gates.close()
+
+
+@pytest.mark.parametrize("renew_before_lock", [False, True])
+async def test_renewing_active_leases_preserves_the_retry_trigger(
+    tmp_path: Path,
+    database_backend: DatabaseBackend,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    renew_before_lock: bool,
+) -> None:
+    """Rotate real grants at controlled barriers without resuming the reader."""
+    renewals: list[Callable[[], Awaitable[None]]] = []
+    grants: list[str] = []
+    provider = V23Gateway(malformed=True)
+    save = ExecutionWriter.save
+
+    async def control[T](
+        *, work: Coroutine[object, object, T], renew: Callable[[], Awaitable[None]], interval: float
+    ) -> T:
+        # Drive the actual heartbeat callbacks at barriers, without wall-clock sleeps.
+        del interval
+        renewals.append(renew)
+        try:
+            return await work
+        finally:
+            renewals.remove(renew)
+
+    async def before_write(
+        writer: ExecutionWriter, *, record: InvocationRecord, pending: Invocation | None = None
+    ) -> None:
+        if pending is not None:
+            if renew_before_lock and not grants:
+                advance, _ = renewals
+                await advance()
+            pair = (writer.owner.lease.token, writer.extraction.lease.token)
+            grants.append(Oracle(tmp_path).digest("lease", pair))
+        await save(writer, record=record, pending=pending)
+
+    class InvalidFirstDraft:
+        supports_schema_discovery: bool = True
+
+        async def generate(self, *, request: ModelRequest) -> ModelResponse:
+            response = await provider.generate(request=request)
+            if provider.malformed:
+                advance, extract = renewals
+                await advance()
+                await extract()
+                provider.malformed = False
+            return response
+
+    model, source = await create_discovery_workspace(
+        path=tmp_path, gateway=InvalidFirstDraft(), config=database_backend.config
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(LeaseRenewal, "run", staticmethod(control))
+        patch.setattr(ExecutionWriter, "save", before_write)
+        result = await model.discover(sources=[source])
+    assert result.status is RunStatus.NEEDS_REVIEW
+    history = await model.get_discovery_history(run_id=result.id)
+    (invocation,) = history.invocations
+    draft, review = invocation.requests
+    first, retry = draft.attempts
+    (last,) = review.attempts
+    original, repeated, checked = provider.requests
+    assert repeated.request_id == original.request_id
+    assert checked.request_id != original.request_id
+    assert retry.predecessor_id == first.id
+    assert first.lease_generation != retry.lease_generation
+    attempts = (first, retry, last)
+    assert [attempt.lease_generation for attempt in attempts] == grants
+    assert [attempt.trigger for attempt in attempts] == ["initial", "retry", "review"]
+    assert [attempt.outcome for attempt in attempts] == ["invalid", "success", "success"]
+    assert await model.get_discovery_history(run_id=result.id) == history

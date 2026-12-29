@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, final, override
 
+from domain_kernel.discovery.application.dispatch_evidence import DispatchEvidence
 from domain_kernel.discovery.application.policies.discovery_history_policy import (
     DiscoveryHistoryPolicy,
 )
@@ -86,9 +87,10 @@ class InspectDiscoveryService(InspectDiscovery):
             value=run_id, expected=DiscoveryRunId, field="Discovery run ID"
         )
         deferred: set[DiscoveryDraftId] = set()
-        checks = ()
+        checks = {}
         async with self._transaction() as transaction:
             run = await transaction.discovery_runs.get(scope=self._scope, run_id=run_id)
+            unmatched = await DispatchEvidence.unmatched(transaction=transaction, run=run)
             if run.ledger and isinstance(transaction, ExtractionTransaction):
                 for task in run.tasks:
                     if task.draft_id is not None:
@@ -97,9 +99,14 @@ class InspectDiscoveryService(InspectDiscovery):
                         )
                         if any(manifest.has_deferred for manifest in draft.coverage):
                             deferred.add(task.draft_id)
-                if run.snapshot.discovery_id is not None:
+                current = (
+                    run.admissions[-1].frame.draft_id
+                    if run.admissions
+                    else run.snapshot.discovery_id
+                )
+                if current is not None:
                     result = await transaction.extraction.draft(
-                        identifier=run.snapshot.discovery_id, scope=self._scope
+                        identifier=current, scope=self._scope
                     )
                     checks = DiscoveryHistoryPolicy.checks(result)
         availability = {}
@@ -109,7 +116,11 @@ class InspectDiscoveryService(InspectDiscovery):
                 captures=tuple(c for item in run.ledger.invocations for c in item.captures),
             )
         return DiscoveryHistoryPolicy.project(
-            run=run, availability=availability, deferred=frozenset(deferred), checks=checks
+            run=run,
+            availability=availability,
+            deferred=frozenset(deferred),
+            checks=checks,
+            unmatched=unmatched,
         )
 
     @override

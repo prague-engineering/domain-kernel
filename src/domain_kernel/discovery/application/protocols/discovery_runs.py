@@ -26,6 +26,10 @@ class DiscoveryRuns(Protocol, metaclass=ABCMeta):
         """Read the current exact run in its owning model scope."""
 
     @abstractmethod
+    async def registration_key_version(self, *, scope: ModelScope, key: str) -> str | None:
+        """Find the original receipt key version without claiming or authorizing a retry."""
+
+    @abstractmethod
     async def guard(self, *, scope: ModelScope, run_id: DiscoveryRunId, version: int) -> None:
         """Hold an inspected checkpoint stable until review commits."""
 

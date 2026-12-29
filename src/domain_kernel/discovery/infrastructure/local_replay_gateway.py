@@ -51,6 +51,8 @@ if TYPE_CHECKING:
 
     from domain_kernel.discovery.application.requests.model_request import ModelRequest
     from domain_kernel.discovery.application.results.truncated_response import TruncatedResponse
+    from domain_kernel.discovery.application.services.request_recorder import RequestRecorder
+    from domain_kernel.discovery.domain.value_objects.capture_reference import CaptureReference
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -102,7 +104,10 @@ class LocalReplayGateway(GatewayOptions, ModelGateway):
                         raise ReplayUnavailableError(
                             message="No exact response in the local replay journal."
                         )
-                    self._capture(connection=connection, key=key, request=request)
+                    if isinstance(self.access, WorkspaceInferenceAccess) and self.access.recorder:
+                        self._authorize_capture(key=key)
+                    else:
+                        self._capture(connection=connection, key=key, request=request)
                     return None
                 case (None, _) | ("cancelled", _):
                     raise DispatchUncertainError(
@@ -144,21 +149,31 @@ class LocalReplayGateway(GatewayOptions, ModelGateway):
             value=RecordCodec.to_value(value=(request.request_id, RequestIdentity.fields(request)))
         )
 
-    def _capture(self, *, connection: sqlite3.Connection, key: str, request: ModelRequest) -> None:
-        """Reserve new work with only the structural identity and separately approved inputs."""
+    def _authorize_capture(self, *, key: str) -> None:
+        """Check storage rights before reserving work and again at the actual write."""
         if self.retain_responses and not self.access.may_capture(reference=key):
             raise DispatchDeniedError(
                 message="Enable model_responses and grant retention, or disable retain_responses."
             )
-        body = None
-        if self.access.requests:
-            if not self.access.allows(
-                action=DataAction.RETAIN, category=DataCategory.MODEL_REQUEST, reference=key
-            ):
-                raise DispatchDeniedError(
-                    message="Authorize request capture or disable model_requests."
-                )
-            body = self._body(request)
+        if self.access.requests and not self.access.allows(
+            action=DataAction.RETAIN, category=DataCategory.MODEL_REQUEST, reference=key
+        ):
+            raise DispatchDeniedError(
+                message="Authorize request capture or disable model_requests."
+            )
+
+    def _commit_capture(self, *, key: str, request: ModelRequest) -> None:
+        """Reserve only after the workspace reservation and never replace a concurrent entry."""
+        with PrivateDatabase.private_database(path=self.path, create=True) as db:
+            _ = db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT 1 FROM responses WHERE key=?", (key,)).fetchone():
+                raise DispatchUncertainError(message="Reconcile the changed local journal.")
+            self._capture(connection=db, key=key, request=request)
+
+    def _capture(self, *, connection: sqlite3.Connection, key: str, request: ModelRequest) -> None:
+        """Reserve new work with only the structural identity and separately approved inputs."""
+        self._authorize_capture(key=key)
+        body = self._body(request) if self.access.requests else None
         _ = connection.execute("INSERT INTO responses(key) VALUES (?)", (key,))
         _ = connection.execute(
             """CREATE TABLE IF NOT EXISTS captures
@@ -238,7 +253,9 @@ class LocalReplayGateway(GatewayOptions, ModelGateway):
             return await asyncio.shield(reservation)
         except asyncio.CancelledError:
             try:
-                if await reservation is None:
+                if await reservation is None and not (
+                    isinstance(self.access, WorkspaceInferenceAccess) and self.access.recorder
+                ):
                     await asyncio.to_thread(self._release_unsent, key=key)
             except InferenceError:
                 pass
@@ -255,13 +272,15 @@ class LocalReplayGateway(GatewayOptions, ModelGateway):
         observer = (
             self.access.recorder if isinstance(self.access, WorkspaceInferenceAccess) else None
         )
+        reference = None
         if observer is not None:
-            key = observer.journal(
+            reference = observer.journal(
                 location=str(self.path.absolute()),
                 profile=self.profile,
                 fields=RecordCodec.to_value(value=RequestIdentity.fields(request)[:-1]),
                 body=self._body(request) if self.access.requests else None,
             )
+            key = reference.entry
         try:
             cached = await self._lookup(key=key, request=request)
         except TruncatedResponseError as error:
@@ -280,7 +299,27 @@ class LocalReplayGateway(GatewayOptions, ModelGateway):
             if observer is not None:
                 await observer.replayed(entry=key, payload=JournalReply.codec.dump_json(cached))
             return cached
+        if observer is not None and reference is not None:
+            return await self._coordinated_miss(
+                observer=observer, reference=reference, request=request
+            )
         return await self._generate_new(key=key, request=request)
+
+    async def _coordinated_miss(
+        self, *, observer: RequestRecorder, reference: CaptureReference, request: ModelRequest
+    ) -> ModelResponse:
+        """Tie private rows to each workspace reservation, including nested retries."""
+
+        async def reserve() -> None:
+            """Create an owned placeholder only after the marker transaction closes."""
+            await asyncio.to_thread(self._commit_capture, key=reference.entry, request=request)
+
+        async def release() -> None:
+            """Discard only an entry whose attempt was explicitly declined."""
+            await asyncio.to_thread(self._release_unsent, key=reference.entry)
+
+        with observer.defer_capture(reference=reference, write=reserve, release=release):
+            return await self._generate_new(key=reference.entry, request=request)
 
     async def _generate_new(self, *, key: str, request: ModelRequest) -> ModelResponse:
         """Observe only a newly reserved provider call, including refused replies."""
@@ -292,7 +331,8 @@ class LocalReplayGateway(GatewayOptions, ModelGateway):
         try:
             response = await self._dispatch(request=request, gateway=self.gateway)
         except DispatchDeniedError:
-            await asyncio.to_thread(self._release_unsent, key=key)
+            if observer is None:
+                await asyncio.to_thread(self._release_unsent, key=key)
             raise
         except TruncatedResponseError as error:
             if observer is not None:
@@ -302,7 +342,7 @@ class LocalReplayGateway(GatewayOptions, ModelGateway):
         except (InferenceTimeoutError, TimeoutError) as error:
             if observer is not None:
                 await observer.failed(error=error)
-            if self.retain_responses:
+            if self.retain_responses and (observer is None or observer.attempt is not None):
                 await asyncio.to_thread(
                     self._finish,
                     key=key,
@@ -321,6 +361,9 @@ class LocalReplayGateway(GatewayOptions, ModelGateway):
         observer = (
             self.access.recorder if isinstance(self.access, WorkspaceInferenceAccess) else None
         )
+        if observer is not None and observer.attempt is None:
+            # An inner journal served this request without a new dispatch.
+            return
         content = response.output_json if isinstance(response, ModelResponse) else response.fragment
         if (
             request.discovery_output_bytes is not None

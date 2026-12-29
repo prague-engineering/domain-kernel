@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import sqlite3
 import sys
+from contextlib import closing, contextmanager
 from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta, tzinfo
 from typing import TYPE_CHECKING
@@ -25,6 +28,7 @@ from tests.support.discovery.v23_gateway import V23Gateway
 from tests.support.inference import fixture_gateway
 
 if TYPE_CHECKING:
+    from collections.abc import Generator
     from pathlib import Path
 
     from domain_kernel.discovery.application.value_objects.execution_key import ExecutionKey
@@ -34,6 +38,7 @@ if TYPE_CHECKING:
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
 
+@pytest.mark.parametrize("captured", [False, True])
 @pytest.mark.parametrize("committed", [False, True])
 async def test_unconfirmed_marker_stops_before_transport(
     database_backend: DatabaseBackend,
@@ -41,14 +46,87 @@ async def test_unconfirmed_marker_stops_before_transport(
     monkeypatch: pytest.MonkeyPatch,
     *,
     committed: bool,
+    captured: bool,
 ) -> None:
     provider = V23Gateway()
-    model, source = await create_discovery_workspace(
-        path=tmp_path,
-        gateway=provider,
-        config=database_backend.config,
+    journal = tmp_path / "captured" / "journal.sqlite3"
+    gateway = (
+        dk.LocalReplayGateway(
+            path=journal, profile="delivery", gateway=provider, retain_responses=True
+        )
+        if captured
+        else provider
     )
+    config = database_backend.config.model_copy(
+        update={
+            "retention": dk.DataRetentionPolicy(model_requests=captured, model_responses=captured)
+        }
+    )
+    model, source = await create_discovery_workspace(path=tmp_path, gateway=gateway, config=config)
+    with _interrupt_marker(monkeypatch=monkeypatch, ordinal=1, committed=committed) as markers:
+        result = await model.discover(sources=[source], idempotency_key="depot")
+    assert result.status is dk.RunStatus.FAILED
+    assert "reservation was not confirmed" in result.failures[0].issue.message
+    assert not provider.requests
+    history = await model.get_discovery_history(run_id=result.id)
+    (invocation,) = history.invocations
+    (request,) = invocation.requests
+    (step,) = (item for item in history.outstanding_steps if item.operation == "request")
+    assert step.request_id == request.id
+    assert len(request.attempts) == int(committed)
+    (marker,) = markers
+    _check_reservation(step=step, request=request, committed=committed, marker=marker)
+    repeated = await model.discover(sources=[source], idempotency_key="depot")
+    assert repeated == result
+    assert not provider.requests
+    assert await model.get_discovery_history(run_id=result.id) == history
+    if captured:
+        _check_private_journal(journal=journal, committed=committed)
+        if committed:
+            assert step.replay == dk.ReplayAvailability(request="available", response="omitted")
+        else:
+            recovered = await model.resume_discovery(run_id=result.id)
+            assert recovered.status is dk.RunStatus.NEEDS_REVIEW
+            assert [r.provider_stage for r in provider.requests] == [
+                "schema-compact-draft",
+                "schema-compact-repair",
+            ]
+
+
+def _check_reservation(
+    *, step: dk.DiscoveryStep, request: dk.LogicalRequest, committed: bool, marker: str
+) -> None:
+    assert marker not in repr(request)
+    if committed:
+        (possible,) = request.attempts
+        preimage = json.dumps(["dispatch-attempt-v1", request.id, marker], separators=(",", ":"))
+        assert possible.id == "sha256:" + hashlib.sha256(preimage.encode()).hexdigest()
+        assert step.dispatch == "possible"
+        assert possible.outcome == "possible"
+        assert possible.ended_at is None
+        assert possible.uncertain
+        assert possible.report == dk.ProviderReport()
+        assert step.last_attempt_id == possible.id
+    else:
+        assert step.dispatch == "unreserved"
+        assert step.last_attempt_id is None
+
+
+def _check_private_journal(*, journal: Path, committed: bool) -> None:
+    with closing(sqlite3.connect(database=journal)) as db:
+        assert db.execute("SELECT COUNT(*) FROM responses").fetchone() == (int(committed),)
+        if db.execute("SELECT 1 FROM sqlite_schema WHERE name='captures'").fetchone():
+            assert db.execute("SELECT COUNT(*) FROM captures").fetchone() == (int(committed),)
+            assert db.execute("SELECT COUNT(*) FROM citations").fetchone() == (int(committed),)
+
+
+@contextmanager
+def _interrupt_marker(
+    *, monkeypatch: pytest.MonkeyPatch, ordinal: int, committed: bool
+) -> Generator[list[str]]:
+    """Stop only the selected dispatch reservation, before or after actual commit."""
     pending = False
+    markers: list[str] = []
     interrupted = False
     original = idempotency.SqlAlchemyIdempotencyRepository.reserve_dispatch
     commit = AsyncSession.commit
@@ -58,11 +136,12 @@ async def test_unconfirmed_marker_stops_before_transport(
     ) -> bool:
         nonlocal pending
         pending = await original(self, attempt=attempt)
+        markers.append(attempt.request_hash.value)
         return pending
 
     async def lose_confirmation(self: AsyncSession) -> None:
         nonlocal interrupted, pending
-        if not pending or interrupted:
+        if not pending or len(markers) != ordinal or interrupted:
             await commit(self)
             return
         interrupted, pending = True, False
@@ -73,32 +152,94 @@ async def test_unconfirmed_marker_stops_before_transport(
     with monkeypatch.context() as patch:
         patch.setattr(idempotency.SqlAlchemyIdempotencyRepository, "reserve_dispatch", reserve)
         patch.setattr(AsyncSession, "commit", lose_confirmation)
-        result = await model.discover(sources=[source], idempotency_key="depot")
+        yield markers
     assert interrupted
+
+
+@pytest.mark.parametrize("committed", [False, True])
+async def test_declined_dispatch_releases_each_journal_before_an_unconfirmed_retry(
+    database_backend: DatabaseBackend,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    committed: bool,
+) -> None:
+    provider = V23Gateway()
+    observed: list[str] = []
+
+    class FirstRefused:
+        supports_schema_discovery: bool = True
+
+        async def generate(self, *, request: dk.ModelRequest) -> dk.ModelResponse:
+            observed.append(request.request_id)
+            if len(observed) == 1:
+                raise dk.DispatchDeniedError(message="Not sent", retryable=True)
+            return await provider.generate(request=request)
+
+    outer = tmp_path / "outer" / "journal.sqlite3"
+    inner = tmp_path / "inner" / "journal.sqlite3"
+    gateway = dk.LocalReplayGateway(
+        path=outer,
+        profile="outer",
+        gateway=dk.LocalReplayGateway(
+            path=inner,
+            profile="inner",
+            gateway=FirstRefused(),
+            max_attempts=2,
+            retain_responses=True,
+        ),
+        retain_responses=True,
+    )
+    config = database_backend.config.model_copy(
+        update={
+            "retention": dk.DataRetentionPolicy(model_requests=True, model_responses=True),
+            "model_gateway": fixture_gateway(gateway),
+        }
+    )
+    model, source = await create_discovery_workspace(path=tmp_path, gateway=gateway, config=config)
+    with _interrupt_marker(monkeypatch=monkeypatch, ordinal=2, committed=committed) as markers:
+        result = await model.discover(sources=[source], idempotency_key="depot")
     assert result.status is dk.RunStatus.FAILED
-    assert "reservation was not confirmed" in result.failures[0].issue.message
+    assert len(observed) == 1
     assert not provider.requests
-    history = await model.get_discovery_history(run_id=result.id)
-    (invocation,) = history.invocations
-    (request,) = invocation.requests
-    (step,) = (item for item in history.outstanding_steps if item.operation == "request")
-    assert step.request_id == request.id
-    assert len(request.attempts) == int(committed)
+    project = await dk.Client(actor="editor", config=config).get_project(name="recruitment")
+    reopened = await project.get_model(name="locators")
+    history = await reopened.get_discovery_history(run_id=result.id)
+    (request,) = history.invocations[0].requests
+    assert request.complete_history
+    assert len(request.attempts) == 1 + int(committed)
+    denied = request.attempts[0]
+    assert denied.outcome == "denied"
+    assert not denied.uncertain
+    assert denied.replay.response == "omitted"
+    for path in (outer, inner):
+        _check_private_journal(journal=path, committed=committed)
+    assert await reopened.discover(sources=[source], idempotency_key="depot") == result
+    assert await reopened.get_discovery_history(run_id=result.id) == history
+    assert len(observed) == 1
+    resumed = await reopened.resume_discovery(run_id=result.id)
     if committed:
-        (possible,) = request.attempts
-        assert step.dispatch == "possible"
-        assert possible.outcome == "possible"
-        assert possible.ended_at is None
+        (step,) = (item for item in history.outstanding_steps if item.operation == "request")
+        possible = request.attempts[1]
+        assert possible.outcome == step.dispatch == "possible"
         assert possible.uncertain
-        assert possible.report == dk.ProviderReport()
-        assert step.last_attempt_id == possible.id
+        assert possible.predecessor_id == denied.id
+        assert possible.replay == dk.ReplayAvailability(request="available", response="omitted")
+        assert resumed.status is dk.RunStatus.FAILED
+        assert len(observed) == 1
+        assert not provider.requests
     else:
-        assert step.dispatch == "unreserved"
-        assert step.last_attempt_id is None
-    repeated = await model.discover(sources=[source], idempotency_key="depot")
-    assert repeated == result
-    assert not provider.requests
-    assert await model.get_discovery_history(run_id=result.id) == history
+        assert denied.replay.request == "removed"
+        assert resumed.status is dk.RunStatus.NEEDS_REVIEW
+        draft, review = provider.requests
+        assert observed == [draft.request_id, draft.request_id, review.request_id]
+        recovered = await reopened.get_discovery_history(run_id=result.id)
+        prior, sent = recovered.invocations[0].requests[0].attempts
+        assert replace(prior, replay=denied.replay) == denied
+        assert sent.predecessor_id == denied.id
+        assert sent.replay.available
+    first, second = markers
+    assert first != second
 
 
 class _Barrier:
@@ -323,6 +464,9 @@ async def _compare(
         assert not calls.exists()
         assert operation.dispatch == "unreserved"
         assert not request.attempts
+        journal = tmp_path / "private" / "journal.sqlite3"
+        with closing(sqlite3.connect(database=journal)) as db:
+            assert db.execute("SELECT COUNT(*) FROM responses").fetchone() == (0,)
         return
     assert calls.read_text().splitlines() == ["schema-compact-draft"]
     (attempt,) = request.attempts
@@ -546,3 +690,65 @@ async def test_validated_stage_alone_cannot_mark_an_interrupted_reader_complete(
     completed = await observer.get_discovery_history(run_id=result.id)
     assert not completed.outstanding_steps
     assert all(step in completed.completed_steps for step in unfinished.completed_steps)
+
+
+@pytest.mark.parametrize("retry", [False, True])
+async def test_surviving_pending_marker_contradicts_incomplete_attempt_history(
+    database_backend: DatabaseBackend, tmp_path: Path, *, retry: bool
+) -> None:
+    calls: list[str] = []
+
+    class Timeout:
+        supports_schema_discovery: bool = True
+
+        async def generate(self, *, request: dk.ModelRequest) -> dk.ModelResponse:
+            calls.append(request.request_id)
+            if retry and len(calls) == 1:
+                return dk.ModelResponse(model_id="fixture", output_json="{}")
+            raise TimeoutError
+
+    model, source = await create_discovery_workspace(
+        path=tmp_path, gateway=Timeout(), config=database_backend.config
+    )
+    result = await model.discover(sources=[source])
+    count = 1 + int(retry)
+    assert len(calls) == count
+    original = await model.get_discovery_history(run_id=result.id)
+    (request,) = original.invocations[0].requests
+    assert request.complete_history
+    assert len(request.attempts) == count
+    assert request.attempts[-1].uncertain
+    resources = database_backend.factory()
+    # Hide the final reservation and its header in a disposable copy. The independently
+    # committed pending operation still identifies its exact project, model and request.
+    async with resources() as tx, tx.begin():
+        run = await tx.discovery_runs.get(scope=result.scope, run_id=result.id)
+        assert run.ledger is not None
+        (record,) = run.ledger.invocations
+        hidden = replace(
+            request, reservation_ids=request.reservation_ids[:-1], attempts=request.attempts[:-1]
+        )
+        header = replace(record.header, requests=(hidden,))
+        incomplete = replace(
+            run,
+            snapshot=replace(result, version=result.version + 1),
+            ledger=replace(run.ledger, invocations=(replace(record, header=header),)),
+        )
+        await tx.discovery_runs.save(run=incomplete, expected_version=result.version)
+    client = dk.Client(actor="editor", config=database_backend.config)
+    reopened = await (await client.get_project(name="recruitment")).get_model(name="locators")
+    history = await reopened.get_discovery_history(run_id=result.id)
+    (step,) = (item for item in history.outstanding_steps if item.request_id == request.id)
+    assert step.dispatch == step.measurement_source == "unknown"
+    assert step.attempt_ids == request.reservation_ids[:-1]
+    assert step.outcome is None
+    observed = history.invocations[0].requests[0]
+    assert observed.attempts == request.attempts[:-1]
+    assert observed.unmatched_dispatch
+    assert not observed.complete_history
+    assert await model.get_discovery_history(run_id=result.id) == history
+    with pytest.raises(dk.StaleStateError):
+        _ = await model.resume_discovery(run_id=result.id)
+    assert len(calls) == count
+    async with resources() as tx, tx.begin(read_only=True):
+        assert await tx.discovery_runs.get(scope=result.scope, run_id=result.id) == incomplete

@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from time import monotonic
 from typing import TYPE_CHECKING, Literal
-from uuid import uuid4
 
 from domain_kernel.discovery.application.errors.truncated_response_error import (
     TruncatedResponseError,
@@ -18,11 +18,14 @@ from domain_kernel.discovery.domain.value_objects.dispatch_attempt import Dispat
 from domain_kernel.discovery.domain.value_objects.journal_read import JournalRead
 from domain_kernel.discovery.domain.value_objects.provider_report import ProviderReport
 from domain_kernel.discovery.domain.value_objects.replay_availability import ReplayAvailability
+from domain_kernel.shared.application.idempotency.dispatch_identity import dispatch_identity
 from domain_kernel.shared.application.idempotency.idempotency_conflict_error import (
     IdempotencyConflictError,
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable, Generator
+
     from domain_kernel.discovery.application.requests.model_request import ModelRequest
     from domain_kernel.discovery.application.results.model_response import ModelResponse
     from domain_kernel.discovery.application.services.execution_writer import ExecutionWriter
@@ -30,6 +33,8 @@ if TYPE_CHECKING:
     from domain_kernel.discovery.domain.value_objects.logical_request import LogicalRequest
     from domain_kernel.shared.application.idempotency.invocation import Invocation
     from domain_kernel.shared.json_value import JsonValue
+
+    type _JournalAction = Callable[[], Awaitable[None]]
 
 
 @dataclass(slots=True, kw_only=True)
@@ -39,13 +44,28 @@ class RequestRecorder:
     writer: ExecutionWriter
     profile: JsonValue = field(repr=False)
     stage_pass: str
-    resumed: bool
+    recovered_attempts: frozenset[str] | None
     fresh: bool
     _request_id: str | None = None
     _attempt_id: str | None = None
     _read: JournalRead | None = None
     _started: float | None = None
-    captures: tuple[CaptureReference, ...] = ()
+    _journals: dict[CaptureReference, tuple[_JournalAction, _JournalAction]] = field(
+        default_factory=dict, init=False, repr=False
+    )
+
+    @contextmanager
+    def defer_capture(
+        self, *, reference: CaptureReference, write: _JournalAction, release: _JournalAction
+    ) -> Generator[None]:
+        """Bind each live journal miss to the reservations made inside its delegate."""
+        if reference in self._journals:
+            raise IdempotencyConflictError
+        self._journals[reference] = (write, release)
+        try:
+            yield
+        finally:
+            del self._journals[reference]
 
     @property
     def logical(self) -> LogicalRequest:
@@ -67,13 +87,7 @@ class RequestRecorder:
 
     def _record(self, logical: LogicalRequest) -> InvocationRecord:
         """Keep stable request order and every older outcome when appending one fact."""
-        record = self.writer.current
-        requests = tuple(
-            logical if item.id == logical.id else item for item in record.header.requests
-        )
-        if logical not in requests:
-            requests += (logical,)
-        return replace(record, header=replace(record.header, requests=requests))
+        return self.writer.current.with_request(request=logical)
 
     def _identity(self, *, request: ModelRequest, content: bytes | None) -> LogicalRequest:
         """Calculate the stage commitment before and after the selected adapter mapping."""
@@ -110,7 +124,7 @@ class RequestRecorder:
     ) -> Literal["initial", "retry", "review", "repair", "resumption", "fresh"]:
         """Separate an identical resend from a changed review, repair or takeover."""
         if logical.attempts:
-            if logical.attempts[-1].lease_generation != self.writer.generation:
+            if self.recovered_attempts and logical.attempts[-1].id in self.recovered_attempts:
                 return "resumption"
             return "retry"
         match logical.stage_pass:
@@ -120,7 +134,7 @@ class RequestRecorder:
                 return "review"
             case _:
                 pass
-        if self.resumed:
+        if self.recovered_attempts is not None:
             return "resumption"
         return "fresh" if self.fresh else "initial"
 
@@ -152,7 +166,7 @@ class RequestRecorder:
         )
         self._started = monotonic()
         attempt = DispatchAttempt(
-            id=uuid4().hex,
+            id=dispatch_identity(request_key=logical.id, marker=pending.request_hash.value),
             run_id=logical.run_id,
             invocation_id=logical.invocation_id,
             request_id=logical.id,
@@ -177,10 +191,17 @@ class RequestRecorder:
                 attempts=(*logical.attempts, attempt),
             )
         )
-        captures = tuple(replace(item, attempt_id=attempt.id) for item in self.captures)
-        await self.writer.save(
-            record=replace(record, captures=record.captures + captures), pending=pending
-        )
+        captures = tuple(replace(item, attempt_id=attempt.id) for item in self._journals)
+        try:
+            await self.writer.save(
+                record=replace(record, captures=record.captures + captures), pending=pending
+            )
+        finally:
+            # On a lost acknowledgement the writer re-reads the checkpoint. Preserve
+            # an authorized capture only if this exact new reservation was observed.
+            if self.logical.reservation_ids[-1:] == (attempt.id,):
+                for write, _ in self._journals.values():
+                    await write()
         self._attempt_id = attempt.id
 
     async def observe(self, attempt: DispatchAttempt, *, finish: bool = False) -> None:
@@ -220,7 +241,13 @@ class RequestRecorder:
             attempt = AttemptPolicy.received(
                 attempt=attempt, key=self.writer.key, response=error.response
             )
-        await self.observe(AttemptPolicy.failure(attempt=attempt, error=error), finish=True)
+        stopped = AttemptPolicy.failure(attempt=attempt, error=error)
+        await self.observe(stopped, finish=True)
+        if stopped.outcome == "denied" and attempt.outcome != "denied":
+            # A delegate can retry a proven refusal before any enclosing journal returns.
+            # Close all its unused entries while the workspace still fences this attempt.
+            for _, release in self._journals.values():
+                await release()
 
     async def validated(self, *, valid: bool) -> None:
         """A reply becomes successful only after the actual stage validator accepts it."""
@@ -236,7 +263,9 @@ class RequestRecorder:
         elif attempt is not None and attempt.outcome == "received":
             await self.observe(replace(attempt, outcome="success" if valid else "invalid"))
 
-    def journal(self, *, location: str, profile: str, fields: JsonValue, body: bytes | None) -> str:
+    def journal(
+        self, *, location: str, profile: str, fields: JsonValue, body: bytes | None
+    ) -> CaptureReference:
         """Namespace new journal reads without reinterpreting a version-two entry."""
         key = self.writer.key
         record = self.writer.current
@@ -273,15 +302,13 @@ class RequestRecorder:
             if item.journal == journal and item.identity == identity and item.attempt_id in rejected
         )
         entry = key.fingerprint("model-response-v3", (identity, invalid))
-        reference = CaptureReference(
+        return CaptureReference(
             journal=journal,
             entry=entry,
             identity=identity,
             attempt_id="",
             request=None if body is None else key.body("journal-request", body),
         )
-        self.captures += (reference,)
-        return entry
 
     async def captured(self, *, entry: str, payload: bytes) -> None:
         """Commit a protected expected reply before the independently governed local write."""

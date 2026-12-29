@@ -14,7 +14,11 @@ from domain_kernel.discovery.application.commands.extract_captured_proposals_com
     ExtractCapturedProposalsCommand,
 )
 from domain_kernel.discovery.application.discovery_intent import DiscoveryIntent
+from domain_kernel.discovery.application.dispatch_evidence import DispatchEvidence
 from domain_kernel.discovery.application.errors.inference_error import InferenceError
+from domain_kernel.discovery.application.errors.replay_unavailable_error import (
+    ReplayUnavailableError,
+)
 from domain_kernel.discovery.application.factories.prompts import Prompts
 from domain_kernel.discovery.application.policies.discovery_history_policy import (
     DiscoveryHistoryPolicy,
@@ -47,6 +51,7 @@ from domain_kernel.shared.application.idempotency.operation_in_progress_error im
     OperationInProgressError,
 )
 from domain_kernel.shared.application.idempotency.operation_outcome import OperationOutcome
+from domain_kernel.shared.application.idempotency.operation_validation import OperationValidation
 from domain_kernel.shared.diagnostics.issue import Issue
 from domain_kernel.shared.domain.codecs.record_codec import RecordCodec
 from domain_kernel.shared.domain.entities.audit_record import AuditRecord
@@ -83,6 +88,7 @@ if TYPE_CHECKING:
         DiscoveryTransaction,
     )
     from domain_kernel.discovery.application.protocols.extract_proposals import ExtractProposals
+    from domain_kernel.discovery.application.value_objects.execution_key import ExecutionKey
     from domain_kernel.discovery.domain.snapshots.discovery_draft import DiscoveryDraft
     from domain_kernel.discovery.domain.types.progress_callback import ProgressCallback
     from domain_kernel.reconciliation.domain.models import Alignment
@@ -197,22 +203,51 @@ class RunDiscoveryService(RunDiscovery):
 
         return run.snapshot
 
+    async def _check_experiment_parent(
+        self, *, transaction: DiscoveryTransaction, parent: DiscoveryResult
+    ) -> None:
+        """Check present access to the exact saved parent, never a caller's substitute."""
+        stored = await transaction.discovery_runs.get(scope=self._scope, run_id=parent.id)
+        self._guidance.require_read(prompt=stored.snapshot.prompt, run_id=parent.id)
+        if stored.snapshot != parent:
+            raise StaleStateError(message="Inspect the exact experiment parent again.")
+
+    async def _registration_key(
+        self, *, command: StartDiscoveryCommand, extraction: ExtractProposals
+    ) -> ExecutionKey:
+        """Refuse invalid parents and recognize protected retry keys before private writes."""
+        parent, key = command.experiment_from, command.idempotency_key
+        version = None
+        if parent is not None or key is not None:
+            async with self._resources() as read, read.begin(read_only=True):
+                if parent is not None:
+                    await self._check_experiment_parent(transaction=read, parent=parent)
+                if key is not None:
+                    OperationValidation.require_nonblank(value=key, field="Idempotency key")
+                    version = await read.discovery_runs.registration_key_version(
+                        scope=self._scope, key=key
+                    )
+        try:
+            return await extraction.history.key(version=version)
+        except (ReplayUnavailableError, StaleStateError):
+            if version is None:
+                raise
+            # Equality cannot be established under a replacement key.
+            raise IdempotencyConflictError from None
+
     async def _register(
         self, *, command: StartDiscoveryCommand, extraction: ExtractProposals, new: DiscoveryRun
     ) -> DiscoveryRun:
         """Check the parent, pin processing, and register one run before inference."""
-        key = await extraction.history.key()
+        parent = command.experiment_from
+        key = await self._registration_key(command=command, extraction=extraction)
         policy = extraction.execution_policy(key=key)
         async with self._transaction() as transaction:
-            parent = command.experiment_from
             if parent is not None:
                 await transaction.discovery_runs.guard(
                     scope=self._scope, run_id=parent.id, version=parent.version
                 )
-                stored = await transaction.discovery_runs.get(scope=self._scope, run_id=parent.id)
-                self._guidance.require_read(prompt=stored.snapshot.prompt, run_id=parent.id)
-                if stored.snapshot != parent:
-                    raise StaleStateError(message="Inspect the exact experiment parent again.")
+                await self._check_experiment_parent(transaction=transaction, parent=parent)
             new = await DiscoveryIntent.capture(
                 run=new, transaction=transaction, key=key, policy=policy
             )
@@ -454,6 +489,7 @@ class RunDiscoveryService(RunDiscovery):
         """Check stable delivery facts before claiming work. No key I/O in a transaction."""
         async with self._resources() as transaction, transaction.begin(read_only=True):
             stored = await transaction.discovery_runs.get(scope=self._scope, run_id=run_id)
+            unmatched = await DispatchEvidence.unmatched(transaction=transaction, run=stored)
         ledger = stored.ledger
         if ledger is None or stored.snapshot.status not in _RECOVERABLE | _IN_FLIGHT:
             return
@@ -461,10 +497,14 @@ class RunDiscoveryService(RunDiscovery):
         extraction = self._resume_gateway(run=stored)
         key = await extraction.history.key(version=ledger.key_version)
         profile = extraction.execution_policy(key=key)
-        if profile.delivery != ledger.profile.delivery or any(
-            not request.complete_history
-            for record in ledger.invocations
-            for request in record.header.requests
+        if (
+            unmatched
+            or profile.delivery != ledger.profile.delivery
+            or any(
+                not request.complete_history
+                for record in ledger.invocations
+                for request in record.header.requests
+            )
         ):
             raise StaleStateError(
                 message="Restore the original discovery delivery policy and complete history."

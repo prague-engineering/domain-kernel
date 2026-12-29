@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
@@ -10,10 +11,13 @@ from domain_kernel.discovery.application.errors.dispatch_uncertain_error import 
 )
 from domain_kernel.discovery.application.protocols.discovery_transaction import DiscoveryTransaction
 from domain_kernel.discovery.application.services.admission_service import AdmissionService
+from domain_kernel.shared.application.idempotency.dispatch_identity import dispatch_identity
 from domain_kernel.shared.application.protocols.lease_inspection import LeaseInspection
 from domain_kernel.shared.application.protocols.pending_dispatches import PendingDispatches
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator
+
     from domain_kernel.discovery.application.protocols.extraction_transaction import (
         ExtractionTransaction,
     )
@@ -71,13 +75,17 @@ class ExecutionWriter:
             if rows[-1].header.id != record.header.id:
                 raise AdmissionService.refusal()
             rows = rows[:-1]
-        updated = replace(
-            run,
-            snapshot=replace(run.snapshot, version=run.snapshot.version + 1),
-            ledger=replace(ledger, invocations=(*rows, record)),
-        )
+        updated = run
         try:
-            await self._commit(updated=updated, pending=pending)
+            async with self._fenced(pending=pending) as tx:
+                if pending is not None:
+                    record = self._bind_grant(record=record, pending=pending)
+                updated = replace(
+                    run,
+                    snapshot=replace(run.snapshot, version=run.snapshot.version + 1),
+                    ledger=replace(ledger, invocations=(*rows, record)),
+                )
+                await tx.discovery_runs.save(run=updated, expected_version=run.snapshot.version)
         except BaseException as error:
             if pending is None:
                 raise
@@ -92,7 +100,28 @@ class ExecutionWriter:
             ) from None
         self.owner.run = updated
 
-    async def _commit(self, *, updated: DiscoveryRun, pending: Invocation | None) -> None:
+    def _bind_grant(self, *, record: InvocationRecord, pending: Invocation) -> InvocationRecord:
+        """Bind only the new attempt to the leases held after both rows are locked."""
+        for request in record.header.requests:
+            if request.id != pending.idempotency_key or not request.attempts:
+                continue
+            attempt = request.attempts[-1]
+            if attempt.id != dispatch_identity(
+                request_key=request.id, marker=pending.request_hash.value
+            ):
+                break
+            generation = self.generation
+            if generation == attempt.lease_generation:
+                return record
+            # A heartbeat completed between assembly and acquisition of the writer locks.
+            bound = replace(attempt, lease_generation=generation)
+            return record.with_request(
+                request=replace(request, attempts=(*request.attempts[:-1], bound))
+            )
+        raise AdmissionService.refusal()
+
+    @asynccontextmanager
+    async def _fenced(self, *, pending: Invocation | None) -> AsyncGenerator[DiscoveryTransaction]:
         """Reserve inside both fences. No adapter capability enters this transaction."""
         async with self.resources() as transaction, transaction.begin():
             tx = await AdmissionService.current(transaction=transaction, owner=self.owner)
@@ -107,9 +136,7 @@ class ExecutionWriter:
                 raise DispatchUncertainError(
                     message="A provider attempt is unresolved. Reconcile it before retrying."
                 )
-            await tx.discovery_runs.save(
-                run=updated, expected_version=self.owner.run.snapshot.version
-            )
+            yield tx
             if not await tx.operations.is_current(
                 invocation=self.extraction.invocation, lease=self.extraction.lease, lock=True
             ):

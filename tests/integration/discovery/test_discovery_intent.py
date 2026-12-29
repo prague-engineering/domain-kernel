@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import secrets
 from dataclasses import replace
@@ -112,6 +113,20 @@ async def test_experiment_requires_the_exact_parent_but_inherits_no_work(tmp_pat
         second.id,
         experiment.id,
     }
+    # Even loss of the private key cannot turn an old experiment key into new work.
+    key = tmp_path / ".domain-kernel/inference/receipt-key.sqlite3"
+    await asyncio.to_thread(key.unlink)
+    for parent in (second, None, inspected):
+        with pytest.raises(dk.IdempotencyConflictError):
+            _ = await model.discover(
+                sources=[source],
+                prompt_override=prompt,
+                experiment_from=parent,
+                idempotency_key="c",
+            )
+        assert not await asyncio.to_thread(key.exists)
+    assert len(gateway.requests) == calls
+    assert await model.get_discovery_run(run_id=experiment.id) == experiment
 
 
 async def test_approved_definition_change_is_a_conflict(tmp_path: Path) -> None:
@@ -575,10 +590,18 @@ async def test_experiments_cannot_read_or_recover_across_scopes(
         actor="editor", config=config, integrations=dk.ClientIntegrations(data_authority=DenyRead())
     )
     limited = await (await restricted.get_project(name="recruitment")).get_model(name="locators")
+    key = tmp_path / ".domain-kernel/inference/receipt-key.sqlite3"
+    await asyncio.to_thread(key.unlink)
     with pytest.raises(dk.RetentionDeniedError):
         _ = await limited.discover(
             sources=[source], idempotency_key="inaccessible", experiment_from=first
         )
+    assert not await asyncio.to_thread(key.exists)
+    with pytest.raises(dk.StaleStateError):
+        _ = await model.discover(
+            sources=[source], experiment_from=replace(first, version=first.version + 1)
+        )
+    assert not await asyncio.to_thread(key.exists)
     for operation in (model.resume_discovery, model.continue_discovery):
         with pytest.raises(TypeError):
             _ = inspect.signature(operation).bind(run_id=first.id, experiment_from=first)
@@ -587,6 +610,10 @@ async def test_experiments_cannot_read_or_recover_across_scopes(
     assert first_audit == await model.get_audit_history()
     assert second_audit == await other.get_audit_history()
     assert len(gateway.requests) == calls
+    fresh = await model.discover(sources=[source], idempotency_key="new")
+    assert fresh.id != first.id
+    assert fresh.status is dk.RunStatus.NEEDS_REVIEW
+    assert await asyncio.to_thread(key.is_file)
 
 
 async def test_profile_changes_refused_before_resume_or_same_key_mutation(tmp_path: Path) -> None:

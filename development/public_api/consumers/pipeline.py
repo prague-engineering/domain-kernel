@@ -197,6 +197,8 @@ async def attempt(*, model: dk.Model, run_id: dk.DiscoveryRunId) -> None:
     first, second = request.attempts
     if (
         history.run_id != run_id
+        or not request.complete_history
+        or request.unmatched_dispatch
         or first.id != second.predecessor_id
         or first.outcome != "invalid"
         or second.outcome != "invalid"

@@ -6,6 +6,7 @@ from uuid import uuid4
 
 from sqlalchemy import delete, select, update
 
+from domain_kernel.shared.application.idempotency.dispatch_identity import dispatch_identity
 from domain_kernel.shared.application.idempotency.idempotency_conflict_error import (
     IdempotencyConflictError,
 )
@@ -27,6 +28,7 @@ if TYPE_CHECKING:
     from domain_kernel.shared.application.idempotency.clock import Clock
     from domain_kernel.shared.application.idempotency.invocation import Invocation
     from domain_kernel.shared.application.idempotency.operation_outcome import OperationOutcome
+    from domain_kernel.shared.domain.value_objects.model_scope import ModelScope
 
 from domain_kernel.shared.infrastructure.persistence.rows.operation_row import OperationRow
 
@@ -55,6 +57,18 @@ class SqlAlchemyIdempotencyRepository(IdempotencyRepository, LeaseInspection, Pe
             .returning(OperationRow.request_key)
         )
         return inserted is not None
+
+    @override
+    async def pending_attempts(self, *, scope: ModelScope, keys: frozenset[str]) -> dict[str, str]:
+        """Check exact scoped keys without acquiring, resolving or exposing a dispatch token."""
+        query = select(OperationRow.request_key, OperationRow.request_hash).where(
+            OperationRow.project_id == scope.project_id.value,
+            OperationRow.model_key == scope.model_id.value,
+            OperationRow.operation == "pending_model_dispatch",
+            OperationRow.request_key.in_(keys),
+        )
+        rows = await self._session.execute(query)
+        return {key: dispatch_identity(request_key=key, marker=token) for key, token in rows}
 
     @override
     async def resolve_dispatch(self, *, attempt: Invocation) -> None:
@@ -122,7 +136,7 @@ class SqlAlchemyIdempotencyRepository(IdempotencyRepository, LeaseInspection, Pe
 
     @override
     async def is_current(self, *, invocation: Invocation, lease: Lease, lock: bool = False) -> bool:
-        query = select(OperationRow.request_key).where(
+        query = select(OperationRow.request_key, OperationRow.request_hash).where(
             *self._fence(invocation=invocation, lease=lease),
             OperationRow.result_kind.is_(None),
             OperationRow.result_id.is_(None),

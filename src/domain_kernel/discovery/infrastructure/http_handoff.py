@@ -12,6 +12,9 @@ from domain_kernel.discovery.application.errors.dispatch_uncertain_error import 
     DispatchUncertainError,
 )
 from domain_kernel.discovery.infrastructure.litellm.completion import _Completion
+from domain_kernel.discovery.infrastructure.mappers.lite_llm_response_mapper import (
+    LiteLLMResponseMapper,
+)
 from domain_kernel.discovery.infrastructure.mappers.receipt_mapper import ReceiptMapper
 
 if TYPE_CHECKING:
@@ -31,6 +34,7 @@ class BoundTransport(httpx.AsyncBaseTransport):
         self.release = release
         self._api_key = api_key
         self._request_id = request_id
+        self._provider: _Completion | None = None
         self._transport = httpx.AsyncHTTPTransport(retries=0, trust_env=False, http2=False)
 
     @override
@@ -124,8 +128,7 @@ class BoundTransport(httpx.AsyncBaseTransport):
         """Close the one-use pool even on cancellation."""
         await self._transport.aclose()
 
-    @staticmethod
-    async def _check_completion(response: httpx.Response) -> None:
+    async def _check_completion(self, response: httpx.Response) -> None:
         """Reject unknown stop reasons before LiteLLM can log or normalize them."""
         completion = _Completion.model_validate_json(await response.aread())
         if len(completion.choices) != 1 or completion.choices[0].finish_reason not in (
@@ -135,6 +138,8 @@ class BoundTransport(httpx.AsyncBaseTransport):
             raise DispatchUncertainError(
                 message="Check the provider completion before repeating this request."
             )
+
+        self._provider = completion
 
     @staticmethod
     async def vendor_completion(
@@ -152,13 +157,21 @@ class BoundTransport(httpx.AsyncBaseTransport):
             transport=boundary,
             trust_env=False,
             follow_redirects=False,
-            event_hooks={"response": [BoundTransport._check_completion]},
+            event_hooks={"response": [boundary._check_completion]},
         ) as http:
             call["client"] = AsyncOpenAI(
                 api_key=call["api_key"], base_url=call["api_base"], max_retries=0, http_client=http
             )
             call["custom_llm_provider"] = "openai"
-            return await transport(**call)
+            raw = await transport(**call)
+            provider = boundary._provider
+            if provider is None:
+                raise DispatchUncertainError(message="Verify the original provider response.")
+            # The vendor normalizes content but also synthesizes IDs and zero usage.
+            # Only the validated response at this one-use boundary owns those facts.
+            return LiteLLMResponseMapper.parse(raw=raw).model_copy(
+                update={"id": provider.id, "model": provider.model, "usage": provider.usage}
+            )
 
     @staticmethod
     async def send(

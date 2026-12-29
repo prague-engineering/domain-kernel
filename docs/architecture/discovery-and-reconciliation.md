@@ -574,6 +574,16 @@ An alignment can finish while passage coverage, question checks or reference
 mapping remain outstanding. A failed operation can have several attempts.
 Count each reservation once, even when the journal has been read again.
 
+A draft can defer a question even after a valid reply. Follow the
+outstanding request to the admitted draft. Reference mapping can also
+stop between batches. In that case the validated batch stays complete
+and the next batch has no request or reservation.
+
+When a later admission replaces that draft, an earlier observed review
+failure moves to the completed sequence with its original outcome and
+attempt links. The replacement owns any remaining check.
+A possible send with no conclusive outcome stays visible across repairs.
+
 | Dispatch evidence | What the application can establish |
 |---|---|
 | `local` | A source, admission, coverage or alignment checkpoint records local work. |
@@ -581,11 +591,20 @@ Count each reservation once, even when the journal has been read again.
 | `possible` | A committed attempt may have left the SDK. Check its outcome and uncertainty before taking action. |
 | `observed` | The SDK has an attributable result or refusal. Check the outcome, including validation failure. |
 | `opaque` | The SDK observed the custom reader boundary. The reader owns its internal effects. |
-| `unknown` | A historical correspondence or a recorded reservation header is missing. Preserve any surviving links. |
+| `unknown` | The SDK lacks reliable reservation history. Preserve any surviving links. |
+
+For example, the workspace can still hold a pending dispatch for the same
+project, model and request while the run has lost its latest reservation.
+In that case `request.unmatched_dispatch` is true and
+`request.complete_history` is false. An empty attempt list cannot establish
+that nothing was sent.
 
 For a timed-out attempt, keep the same run, invocation, logical request,
-ordinal, predecessor and lease generation. An interruption can leave only
-`possible`, a start time and a reservation ID. An observed reply can remain
+ordinal, predecessor and lease generation. A heartbeat can change the
+lease generation during the same invocation. An unchanged retry within
+that execution still has trigger `retry`. The first new attempt on a
+request recovered with a prior attempt has trigger `resumption`.
+An interruption can leave only `possible`, a start time and a reservation ID. An observed reply can remain
 `received` until the stage validates it. A sealed draft can await admission.
 Inspection performs no dispatch and grants no right to repeat the operation.
 When a resume reads the journal, `request.journal_reads` records the
@@ -672,7 +691,10 @@ provider transformations are unobserved on both paths.
   completion and total tokens, reasoning tokens in completion details,
   cached and cache-write tokens in prompt details, and `usage.cache_hit`.
   Preserve each field separately, including zero and false. A configured
-  deployment cannot fill a missing reported model or snapshot.
+  deployment cannot fill a missing reported model or snapshot. Both HTTP
+  adapters keep absent provider IDs and counts unknown through replay and
+  draft provenance. A draft total for a token category requires a reported
+  count for that category on every contributing reply.
 - `reader.strategy` identifies the observed strategy by commitment. For a
   custom reader with bounded public name and version identifiers,
   `reader.descriptor` also exposes its typed `PipelineDescriptor`. Free-form

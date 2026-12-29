@@ -37,7 +37,7 @@ class ReaderRecorder:
 
     writer: ExecutionWriter
     access: HistoryAccess
-    resumed: bool = False
+    recovered_attempts: frozenset[str] | None = None
     started: float | None = None
     stage: RequestRecorder | None = None
 
@@ -64,7 +64,11 @@ class ReaderRecorder:
             ):
                 raise AdmissionService.refusal()
             writer.extraction.issued = record.issued
-            self.resumed = True
+            # Only attempts already present on entry belong to a prior execution.
+            # Renewing either live lease rotates its token without restarting the reader.
+            self.recovered_attempts = frozenset(
+                request.attempts[-1].id for request in record.header.requests if request.attempts
+            )
             return
         rows = writer.ledger.invocations
         identity = StrategyInvocationId(value=intent.id.value)
@@ -215,7 +219,7 @@ class ReaderRecorder:
             writer=self.writer,
             profile=self.access.profile(stage=request.provider_stage),
             stage_pass=LogicalRequestPolicy.stage_pass(request),
-            resumed=self.resumed,
+            recovered_attempts=self.recovered_attempts,
             fresh=state.experiment_from_id is not None
             or self.writer.current.header.predecessor_id is not None,
         )

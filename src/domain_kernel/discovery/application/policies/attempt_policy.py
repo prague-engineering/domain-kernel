@@ -121,7 +121,7 @@ class AttemptPolicy:
     @staticmethod
     def failure(*, attempt: DispatchAttempt, error: BaseException) -> DispatchAttempt:
         """Preserve prior facts without interpreting an exception as proof of delivery."""
-        if attempt.outcome in ("oversize", "truncated", "invalid", "timeout"):
+        if attempt.outcome in ("oversize", "truncated", "invalid", "timeout", "denied"):
             return attempt
         if isinstance(error, asyncio.CancelledError):
             return replace(attempt, outcome="cancelled")

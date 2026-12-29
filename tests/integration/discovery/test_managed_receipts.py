@@ -92,16 +92,29 @@ class _Receiver:
         output = '{"bad":"é"}'
         if self.mode == "echo":
             output = f'{{"echo":"{_CREDENTIAL}"}}'
-        if (count > 1 and self.mode == "workflow") or (count > _RETRY and self.mode == "field"):
+        metadata: dict[str, object] = {
+            "id": "benign-response",
+            "usage": _COUNTS if count == 1 else None,
+        }
+        if self.mode in {"mixed", "no-id", "no-usage", "one-count"}:
+            output = (await V23Gateway().generate(request=self.requests[-1])).output_json
+            if self.mode == "no-id":
+                metadata = {"usage": _COUNTS}
+            elif self.mode == "one-count":
+                metadata = {"usage": {"prompt_tokens": 0}}
+            elif self.mode == "mixed" and count > 1:
+                metadata = {"id": "second", "usage": _COUNTS}
+            else:
+                metadata = {}
+        elif (count > 1 and self.mode == "workflow") or (count > _RETRY and self.mode == "field"):
             output = (await V23Gateway().generate(request=self.requests[-1])).output_json
         body = json.dumps(
             {
                 "object": "chat.completion",
                 "created": 1,
-                "id": "benign-response",
+                **metadata,
                 "model": "reported",
                 "model_snapshot": "release-2026" if count == 1 else None,
-                "usage": _COUNTS if count == 1 else None,
                 "choices": [
                     {
                         "index": 0,
@@ -164,6 +177,19 @@ def _before_normalization(
     return captured
 
 
+def _adapter(
+    *, base: str, vendor: bool
+) -> tuple[dk.InferenceDestination, dk.ManagedInferenceGateway | dk.LiteLLMGateway]:
+    target = dk.InferenceDestination(
+        url=base + "/chat/completions", deployment="openai/depot" if vendor else "depot"
+    )
+    if vendor:
+        return target, dk.LiteLLMGateway(
+            api_key=_CREDENTIAL, model=target.deployment, api_base=base
+        )
+    return target, dk.ManagedInferenceGateway(api_key=_CREDENTIAL, destination=target)
+
+
 @pytest.mark.parametrize("vendor", [False, True])
 @pytest.mark.parametrize("mode", ["invalid", "length", "error", "partial", "timeout", "echo"])
 async def test_real_transport_measurements(
@@ -179,14 +205,7 @@ async def test_real_transport_measurements(
             server.sockets[0].getsockname(), strict=True
         )
         base = f"http://127.0.0.1:{port}/v1"
-        target = dk.InferenceDestination(
-            url=base + "/chat/completions", deployment="openai/depot" if vendor else "depot"
-        )
-        route = (
-            dk.LiteLLMGateway(api_key=_CREDENTIAL, model=target.deployment, api_base=base)
-            if vendor
-            else dk.ManagedInferenceGateway(api_key=_CREDENTIAL, destination=target)
-        )
+        target, route = _adapter(base=base, vendor=vendor)
         config = dk.ClientConfiguration(
             base_dir=tmp_path,
             inference=dk.InferencePolicy(
@@ -452,14 +471,7 @@ async def test_actual_stage_and_final_bytes(
             server.sockets[0].getsockname(), strict=True
         )
         base = f"http://127.0.0.1:{port}/v1"
-        target = dk.InferenceDestination(
-            url=base + "/chat/completions", deployment="openai/depot" if vendor else "depot"
-        )
-        route = (
-            dk.LiteLLMGateway(api_key=_CREDENTIAL, model=target.deployment, api_base=base)
-            if vendor
-            else dk.ManagedInferenceGateway(api_key=_CREDENTIAL, destination=target)
-        )
+        target, route = _adapter(base=base, vendor=vendor)
         profile: Value = (
             ("litellm", base, "openai/depot", 2048, "none")
             if vendor
@@ -580,3 +592,95 @@ async def test_real_managed_handoff_releases_the_writer(
         assert observed.outcome == "failed"
         assert observed.report == _REPORT
         assert len(receiver.bodies) == 1
+
+
+@pytest.fixture
+def metadata_receiver(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str) -> _Receiver:
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    monkeypatch.setenv("LITELLM_MODE", "PRODUCTION")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    receiver = _Receiver(mode=mode)
+    _record_inputs(monkeypatch, receiver, "unchanged")
+    return receiver
+
+
+@pytest.mark.parametrize("vendor", [False, True])
+@pytest.mark.parametrize("mode", ["no-usage", "no-id", "mixed", "one-count"])
+async def test_only_actual_provider_metadata_reaches_the_draft_and_replay(
+    database_backend: DatabaseBackend,
+    tmp_path: Path,
+    metadata_receiver: _Receiver,
+    caplog: pytest.LogCaptureFixture,
+    *,
+    vendor: bool,
+) -> None:
+    receiver = metadata_receiver
+    mode = receiver.mode
+    server = await asyncio.start_server(receiver.accept, host="127.0.0.1", port=0)
+    journal = tmp_path / "receipts" / "replay.sqlite3"
+    async with server:
+        _, port = TypeAdapter(tuple[str, int]).validate_python(
+            server.sockets[0].getsockname(), strict=True
+        )
+        base = f"http://127.0.0.1:{port}/v1"
+        target, route = _adapter(base=base, vendor=vendor)
+        config = database_backend.config.model_copy(
+            update={
+                "inference": dk.InferencePolicy(
+                    authorized_local_destinations=(target,),
+                    offline=True,
+                    allow_loopback_http=True,
+                ),
+                "retention": dk.DataRetentionPolicy(model_requests=True, model_responses=True),
+                "model_gateway": dk.LocalReplayGateway(
+                    path=journal, profile="delivery", gateway=route, retain_responses=True
+                ),
+            }
+        )
+        _, source = await create_discovery_workspace(path=tmp_path, gateway=None, config=config)
+        client = dk.Client(
+            actor="editor",
+            config=config,
+            integrations=dk.ClientIntegrations(data_authority=SyntheticAuthority()),
+        )
+        project = await client.get_project(name="recruitment")
+        model = await project.get_model(name="locators")
+        with caplog.at_level("INFO", logger=dk.LiteLLMGateway.__module__):
+            result = await model.discover(sources=[source])
+    assert result.status is dk.RunStatus.NEEDS_REVIEW
+    assert result.discovery_id is not None
+    history = await model.get_discovery_history(run_id=result.id)
+    (invocation,) = history.invocations
+    expected = {
+        "no-usage": [(None, None, None), (None, None, None)],
+        "no-id": [(None, 0, 9), (None, 0, 9)],
+        "mixed": [(None, None, None), ("second", 0, 9)],
+        "one-count": [(None, 0, None), (None, 0, None)],
+    }[mode]
+    reports = [r.attempts[0].report for r in invocation.requests]
+    assert [(r.input_tokens, r.output_tokens) for r in reports] == [e[1:] for e in expected]
+    inventory = await project.inspect_retained_data(source_revision=source)
+    replies = {
+        item.reference.key: item.reference
+        for item in inventory.items
+        if item.category == dk.DataCategory.MODEL_RESPONSE
+    }
+    with closing(sqlite3.connect(database=journal)) as db:
+        keys = TypeAdapter(list[tuple[str]]).validate_python(
+            db.execute("SELECT key FROM responses ORDER BY rowid").fetchall(), strict=True
+        )
+    replayed = [await project.replay_response(payload=replies[key]) for (key,) in keys]
+    assert [(r.provider_request_id, r.input_tokens, r.output_tokens) for r in replayed] == expected
+    resources = database_backend.factory()
+    async with resources() as tx, tx.begin(read_only=True):
+        draft = await tx.extraction.draft(identifier=result.discovery_id, scope=result.scope)
+    assert draft.provenance.provider_request_id is None
+    assert draft.provenance.input_tokens == (0 if mode in {"no-id", "one-count"} else None)
+    assert draft.provenance.output_tokens == (18 if mode == "no-id" else None)
+    if vendor:
+        usage = [m for m in caplog.messages if m.startswith("Inference usage stage=")]
+        observed = [f"input={i} output={o}" for _, i, o in expected if i is not None]
+        assert len(usage) == len(observed)
+        for values, message in zip(observed, usage, strict=True):
+            assert values in message
+    assert len(receiver.bodies) == len(replayed) == len(expected)

@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, final, override
 from sqlalchemy import select, update
 
 from domain_kernel.discovery.application.protocols.discovery_runs import DiscoveryRuns
+from domain_kernel.discovery.domain.identifiers.discovery_run_id import DiscoveryRunId
 from domain_kernel.discovery.infrastructure.persistence.mappers.discovery_run_mapper import (
     DiscoveryRunMapper,
 )
@@ -18,13 +19,13 @@ from domain_kernel.shared.application.results.page_cursor import PageCursor
 from domain_kernel.shared.domain.codecs.record_codec import RecordCodec
 from domain_kernel.shared.errors.stale_state_error import StaleStateError
 from domain_kernel.shared.hashing import Hashing
+from domain_kernel.shared.infrastructure.persistence.rows.operation_row import OperationRow
 from domain_kernel.shared.validators.runtime_type_validation import RuntimeTypeValidation
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
     from sqlalchemy.sql.elements import ColumnElement
 
-    from domain_kernel.discovery.domain.identifiers.discovery_run_id import DiscoveryRunId
     from domain_kernel.discovery.domain.snapshots.discovery_result import DiscoveryResult
     from domain_kernel.discovery.domain.snapshots.discovery_run import DiscoveryRun
     from domain_kernel.shared.domain.value_objects.model_scope import ModelScope
@@ -57,6 +58,17 @@ class SqlAlchemyDiscoveryRuns(DiscoveryRuns):
             raise StaleStateError(message="Open a discovery run from this model.")
 
         return await DiscoveryRunLinks.checked(session=self._session, row=row)
+
+    @override
+    async def registration_key_version(self, *, scope: ModelScope, key: str) -> str | None:
+        """Look up only a completed discovery registration within this exact scope."""
+        operation = await self._session.get(
+            OperationRow, (scope.project_id.value, scope.model_id.value, "discover", key)
+        )
+        if operation is None or operation.result_id is None:
+            return None
+        run = await self.get(scope=scope, run_id=DiscoveryRunId(value=operation.result_id))
+        return run.ledger.key_version if run.ledger else None
 
     @override
     async def guard(self, *, scope: ModelScope, run_id: DiscoveryRunId, version: int) -> None:
