@@ -358,6 +358,16 @@
     "test_summary_must_match_raw_inventory[wrong system]",
     "test_validate_nested_extra_before_comparing_permitted_drift",
 ]
+"tests.integration.tooling.test_sdk_checks" = [
+    "test_group_failure_is_visible_before_aggregation",
+    "test_single_group_retry_keeps_every_case_and_subprocess",
+]
+"tests.unit.tooling.test_ci_inputs" = [
+    "test_vocabulary_download_is_shared_but_consumers_get_verified_copies",
+    "test_vocabulary_rejects_bad_downloads_and_links",
+    "test_ci_caches_only_pinned_inputs",
+    "test_required_quality_checks_reject_any_incomplete_sdk_job",
+]
 "tests.unit.tooling.test_pypi_workflow" = [
     "test_candidate_checks[change0-True]",
     "test_candidate_checks[change1-True]",

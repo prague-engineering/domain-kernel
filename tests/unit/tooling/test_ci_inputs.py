@@ -10,13 +10,25 @@ import yaml
 from pydantic import BaseModel, TypeAdapter
 
 from development.consumer_install import vocabulary
-from development.consumer_install.matrix import ROOT
+from development.consumer_install.matrix import PYTHONS, ROOT
+from development.sdk_checks import GROUPS
 
 if TYPE_CHECKING:
     from pathlib import Path
 
 
+class _Matrix(BaseModel):
+    python: tuple[str, ...]
+    group: tuple[str, ...] = ()
+
+
+class _Strategy(BaseModel):
+    matrix: _Matrix
+
+
 class _Job(BaseModel):
+    needs: str | list[str] | None = None
+    strategy: _Strategy | None = None
     steps: list[dict[str, object]]
 
 
@@ -92,3 +104,28 @@ def test_ci_caches_only_pinned_inputs() -> None:
                 assert inputs.keys() == {"key", "path"}
                 assert expected.pop((job, inputs["path"])) in inputs["key"]
     assert not expected
+
+
+def test_required_quality_checks_reject_any_incomplete_sdk_job() -> None:
+    workflow = _Workflow.model_validate(
+        yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
+    )
+    jobs = workflow.jobs
+    for name in ("sdk", "sdk_report", "locked", "quality"):
+        strategy = jobs[name].strategy
+        assert strategy is not None
+        assert strategy.matrix.python == PYTHONS
+        if name == "sdk":
+            assert strategy.matrix.group == GROUPS
+
+    assert jobs["sdk"].needs == jobs["locked"].needs == "candidate"
+    assert jobs["sdk_report"].needs == "sdk"
+    quality = jobs["quality"]
+    needs = quality.needs
+    assert isinstance(needs, list)
+    assert set(needs) == {"candidate", "sdk", "sdk_report", "locked", "independent", "security"}
+    gate = quality.steps[-1]
+    assert gate["if"] == "always()"
+    script = str(gate["run"])
+    for dependency in needs:
+        assert "test '${{ needs." + dependency + ".result }}' = success" in script
