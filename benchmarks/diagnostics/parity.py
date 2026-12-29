@@ -150,11 +150,22 @@ class Material(Artifact):
                     for i in (full if raw else selected)
                     for p in (self.passages[i - 1],)
                 )
-                if _pins(request) != expected:
+                actual = _pins(request)
+                valid = (
+                    self._focused(actual)
+                    if send.stage == "targeted" and not extraction_only
+                    else actual == expected
+                )
+                if not valid:
                     return False
         except (ValueError, TypeError):
             return False
         return bool(work.attempts)
+
+    def _focused(self, actual: tuple[tuple[str, str], ...]) -> bool:
+        """The SDK can issue a new sorted subset for grounded gaps. Replay checks its choice."""
+        inventory = iter((p.issued, p.citations) for p in self.passages)
+        return bool(actual) and all(pair in inventory for pair in actual)
 
     def _matches_frame(self, frame: _Frame, send: Attempt) -> bool:
         scope = {q.id: q.text for q in self.questions}

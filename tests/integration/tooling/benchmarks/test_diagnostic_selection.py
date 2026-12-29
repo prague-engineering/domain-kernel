@@ -10,7 +10,8 @@ import pytest
 from pydantic import TypeAdapter
 
 from benchmarks.diagnostics.freight import PAGE, PROFILE, Script, packet
-from benchmarks.diagnostics.recording import Recorder, Specification
+from benchmarks.diagnostics.reconstruction import reconstruct
+from benchmarks.diagnostics.recording import Conditions, Recorder, Specification, Work, envelope
 from benchmarks.diagnostics.trace import fingerprint
 from benchmarks.procurement_run import run_packet
 from domain_kernel import ModelGateway, ModelRequest, ModelResponse
@@ -21,6 +22,8 @@ from domain_kernel.discovery.application.results.truncated_response import Trunc
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+    from benchmarks.procurement_data import Packet
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
@@ -43,6 +46,9 @@ STAGES = (
 
 
 class _Orientation(Script):
+    queries: tuple[str, ...] = ("freight",)
+    hints: tuple[int, ...] = (1,)
+
     @override
     async def generate(self, *, request: ModelRequest) -> ModelResponse:
         if request.provider_stage != "schema-compact-orientation":
@@ -52,7 +58,9 @@ class _Orientation(Script):
             output_json=json.dumps(
                 {
                     "entries": [],
-                    "focus": [{"question_id": "charges", "queries": ["freight"], "passages": [1]}],
+                    "focus": [
+                        {"question_id": "charges", "queries": self.queries, "passages": self.hints}
+                    ],
                 }
             ),
             model_id=PROFILE.model,
@@ -142,3 +150,88 @@ async def test_long_table_selection_and_conflicting_instructions(tmp_path: Path)
     assert expected.template != altered.template
     assert Specification.capture(draft) == expected
     assert script.arrivals == [overview, draft, review]
+
+    for hints in ((1,), (1, 9)):
+        folder = tmp_path / str(len(hints))
+        folder.mkdir(mode=0o700)
+        await _vary_selection(
+            case.model_copy(update={"sources": (source,)}), root, recorder, folder, hints
+        )
+
+
+def _windows(recorder: Recorder) -> tuple[Specification, ...]:
+    return (
+        recorder.attempts[0].spec,
+        *(
+            Specification.from_payload(a.request_bytes, selected_window=True)
+            for a in recorder.attempts[1:]
+        ),
+    )
+
+
+async def _vary_selection(
+    case: Packet, root: Path, recorder: Recorder, tmp_path: Path, hints: tuple[int, ...]
+) -> None:
+    other = _Orientation(mode="positive")
+    other.queries = ("freight", "freight")
+    other.hints = hints
+    replayed = Recorder(transport=other)
+    different = tmp_path / "variation"
+    different.mkdir(mode=0o700)
+    (changed,) = await run_packet(
+        packet=case,
+        arm="open",
+        root=root,
+        workspace=different,
+        provider=replayed,
+        pack=None,
+        profile=PROFILE.name,
+    )
+    assert changed.complete
+    assert replayed.attempts[1].exchange() != recorder.attempts[1].exchange()
+    assert (replayed.attempts[1].spec.groups == recorder.attempts[1].spec.groups) == (
+        len(hints) == 1
+    )
+    assert replayed.attempts[1].spec != recorder.attempts[1].spec
+    templates = _windows(recorder)
+    assert _windows(replayed) == templates
+    assert (
+        Specification.from_payload(
+            envelope(replace(other.arrivals[1], instructions="different")), selected_window=True
+        )
+        != templates[1]
+    )
+    work = Work(
+        arm="open",
+        conditions=Conditions(
+            profile=PROFILE,
+            evidence=SOURCE,
+            questions=SOURCE,
+            schema_meaning=SOURCE,
+            retrieval=SOURCE,
+            order=1,
+            work="cold",
+        ),
+        attempts=tuple(replayed.attempts),
+        transport_identities=tuple(
+            f"{n}/{fingerprint(envelope(r).encode())}" for n, r in enumerate(other.arrivals, 1)
+        ),
+        transport_endpoints=tuple(fingerprint(b"in-process") for _ in other.arrivals),
+        effective_output_limits=None,
+        cost_micro_usd=0,
+        context_tokens=None,
+        elapsed_ns=sum(a.elapsed_ns for a in replayed.attempts),
+        terminal="complete",
+        reason="scripted",
+    )
+    proof = await reconstruct(packet=case, root=root, workspace=tmp_path / "replay", work=work)
+    assert proof.complete
+    assert not work.binding_issues(
+        expected=work.conditions, stages=templates, extraction_only=False, reconstruction=proof
+    )
+    assert "changed request or model" in work.binding_issues(
+        expected=work.conditions, stages=templates, extraction_only=True, reconstruction=proof
+    )
+    mixed = work.model_copy(update={"attempts": (work.attempts[0], *recorder.attempts[1:])})
+    with pytest.raises(ValueError, match="Different SDK request"):
+        _ = await reconstruct(packet=case, root=root, workspace=tmp_path / "mixed", work=mixed)

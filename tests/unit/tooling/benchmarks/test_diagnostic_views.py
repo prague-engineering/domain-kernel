@@ -1,0 +1,75 @@
+"""Check the model delivered to both panels, including references and extra claims."""
+
+import pytest
+
+from benchmarks.diagnostics.views import View
+from benchmarks.procurement_score import Anchor, Blind, Proposal, ProposedRule
+
+SOURCE = (Anchor(source="shop", revision="original", locator="cell A1", quote="one levy per bill"),)
+
+
+def _graph(prefix: str, *, reverse: bool = False) -> Blind:
+    bill = Proposal(
+        id=prefix + "bill", title="Bill", meaning="Bill issued", kind="concept", evidence=SOURCE
+    )
+    levy = Proposal(
+        id=prefix + "levy", title="Levy", meaning="Charge incurred", kind="concept", evidence=SOURCE
+    )
+    edge = Proposal(
+        id=prefix + "on",
+        title="Applies to",
+        meaning="Levy on bill",
+        kind="relationship",
+        source=bill.id if reverse else levy.id,
+        target=levy.id if reverse else bill.id,
+        conditions=("when issued",),
+        evidence=SOURCE,
+    )
+    rule = Proposal(
+        id=prefix + "count",
+        title="Levy count",
+        meaning="One levy per bill",
+        kind="rule",
+        rule=ProposedRule(
+            focus=bill.id, relationship=edge.id, minimum=1, maximum=1, applicable_class=levy.id
+        ),
+        evidence=SOURCE,
+    )
+    return Blind(id=prefix, proposals=(bill, levy, edge, rule), clarifications=("Which bill?",))
+
+
+def test_neutral_names_keep_role_direction_qualifiers_counts_and_exact_anchors() -> None:
+    first = View.from_blind(_graph("first-"))
+    other = _graph("elsewhere-")
+    second = View.from_blind(
+        other.model_copy(update={"proposals": tuple(reversed(other.proposals))})
+    )
+    assert first == second
+    assert "first-" not in first.model_dump_json()
+    assert first.grounded()
+    assert first.digest() != View.from_blind(_graph("first-", reverse=True)).digest()
+    by_title = {p.title: p for p in first.proposals}
+    edge = by_title["Applies to"]
+    assert edge.source == by_title["Levy"].id
+    assert edge.target == by_title["Bill"].id
+    assert edge.conditions == ("when issued",)
+    rule = by_title["Levy count"].rule
+    assert rule
+    assert rule.minimum == rule.maximum == 1
+    assert rule.focus == edge.target
+    assert rule.relationship == edge.id
+    assert rule.applicable_class == edge.source
+    assert all(p.evidence == SOURCE for p in first.proposals)
+    assert first.targets()[("clarification", 1)] == "Which bill?"
+
+
+def test_unresolved_or_duplicate_graph_references_are_never_grounded() -> None:
+    graph = _graph("input")
+    bill, levy, edge, rule = graph.proposals
+    for graph_items in ((bill, levy, rule), (levy, edge, rule), (bill, edge)):
+        broken = View.from_blind(graph.model_copy(update={"proposals": graph_items}))
+        assert not broken.grounded()
+    with pytest.raises(ValueError, match="repeated proposal"):
+        _ = View.from_blind(graph.model_copy(update={"proposals": (bill, bill)}))
+    with pytest.raises(ValueError, match="Non-neutral"):
+        _ = View(proposals=graph.proposals, clarifications=())

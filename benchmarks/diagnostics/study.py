@@ -27,7 +27,7 @@ from benchmarks.diagnostics.protocol import (
     Rule,
     Task,
 )
-from benchmarks.diagnostics.reconstruction import Link, Reconstruction
+from benchmarks.diagnostics.reconstruction import Reconstruction
 from benchmarks.diagnostics.recording import Attempt, Conditions, Specification, Terminal, Work
 from benchmarks.diagnostics.trace import (
     Arm,
@@ -39,6 +39,7 @@ from benchmarks.diagnostics.trace import (
     Trace,
     fingerprint,
 )
+from benchmarks.diagnostics.views import Kind, Link, Outputs
 
 
 class Method(Artifact):
@@ -49,11 +50,12 @@ class Method(Artifact):
     stages: tuple[Specification, ...]
     required: tuple[Text, ...]
     probes: tuple[tuple[Text, Text, Digest], ...]
+    kinds: tuple[Kind, ...]
     negative_probes: Digest
 
     def expectation_pin(self) -> str:
         """Both arms must agree with the independently frozen observable key."""
-        return fingerprint(json.dumps(self.probes, separators=(",", ":")).encode())
+        return fingerprint(json.dumps((self.probes, self.kinds), separators=(",", ":")).encode())
 
     def has_required(self, work: Work) -> bool:
         """Check pass identity and order. A failed edit can leave a real handoff."""
@@ -98,6 +100,7 @@ class BlindPacket(Artifact):
 
     blind_id: BlindId
     answers: tuple[Answer, ...]
+    outputs: Outputs
 
 
 class Submission(Artifact):
@@ -107,6 +110,7 @@ class Submission(Artifact):
     observed_at: PositiveInt
     output_digest: Digest
     work: Work
+    outputs: Outputs
     traces: tuple[Trace, ...]
     clock: Clock | None
     initial: tuple[Vote, ...]
@@ -115,7 +119,9 @@ class Submission(Artifact):
     def packet(self) -> BlindPacket:
         """Project the original, corrected and reopened answers for blind review."""
         return BlindPacket(
-            blind_id=self.blind_id, answers=tuple(Answer.from_trace(t) for t in self.traces)
+            blind_id=self.blind_id,
+            answers=tuple(Answer.from_trace(t) for t in self.traces),
+            outputs=self.outputs,
         )
 
     def measurement_issues(self, conditions: Conditions) -> tuple[str, ...]:
@@ -135,6 +141,12 @@ class Submission(Artifact):
 
     def changed_by_reviewer(self) -> bool:
         """A witnessed change from automated handoff to confirmed review requires edit time."""
+        if (
+            self.outputs.handoff
+            and self.outputs.reviewed
+            and self.outputs.handoff != self.outputs.reviewed
+        ):
+            return True
         return any(
             answer.handoff is not None
             and answer.reviewed is not None
@@ -206,9 +218,7 @@ class Witness(Artifact):
             and self.inputs == item.inputs
             and self.task_and_tools == plan.task_and_tools
             and self.reconstruction is not None
-            and self.reconstruction.supports(
-                work=submission.work, traces=submission.traces, links=self.links
-            )
+            and self.reconstruction.same_output(work=submission.work, outputs=submission.outputs)
             and self.packet == submission.output_digest == submission.packet().digest()
             and self.negative_probes == item.negative_probes
             and self.submission == submission.digest()
@@ -217,6 +227,26 @@ class Witness(Artifact):
             <= self.stopped_at
             <= submission.observed_at
             < authority.expires_at
+        )
+
+    def covers(self, submission: Submission, method: Method) -> bool:
+        """Test the item links independently of a sealed judgment of harm."""
+        kinds: dict[tuple[str, str], Kind] = {
+            (q, o): kind for (q, o, _), kind in zip(method.probes, method.kinds, strict=True)
+        }
+        return (
+            self.reconstruction is not None
+            and self.reconstruction.supports(
+                work=submission.work,
+                traces=submission.traces,
+                links=self.links,
+                outputs=submission.outputs,
+            )
+            and submission.outputs.coverage(
+                handoff=Stage.RECONCILED if method.arm == "open" else Stage.NORMALIZED,
+                links=self.links,
+                kinds=kinds,
+            )
         )
 
     def measurement_issues(self, submission: Submission) -> tuple[str, ...]:
@@ -404,6 +434,7 @@ class Study:
             or len(actual) != len(self.methods.items)
             or any(
                 not item.probes
+                or len(item.kinds) != len(item.probes)
                 or len({(q, o) for q, o, _ in item.probes}) != len(item.probes)
                 or (item.expectation_pin(), item.negative_probes) != pins.get(item.variant)
                 or len(set(item.stages)) != len(item.stages)
@@ -536,16 +567,16 @@ class Study:
         # A missing stage reading cannot undo a separately witnessed handoff.
         # The independent rebuild already checked the actual sequence of exchanges.
         attributable = not reasons
-        if not self._installed_path(submission):
-            reasons.append("missing installed path or unmatched repair")
-        reasons.extend(receipt.measurement_issues(submission) if receipt else ())
-        if not ordered:
-            reasons.append("out of order or overlapping assignments")
-        reasons.extend(submission.measurement_issues(conditions))
+        if len(submission.traces) != len(method.probes):
+            reasons.append("incomplete observable roster")
+        covered = receipt is not None and receipt.covers(submission, method)
+        if not covered:
+            reasons.append("unverified or uncovered model output")
+        reasons.extend(self._limitations(submission, receipt, conditions, ordered=ordered))
         grade = None
         if attributable:
             try:
-                grade = self._grade(task, item, submission)
+                grade = self._grade(task, item, submission, covered=covered)
             except ValueError:
                 reasons.append("unresolved judgment")
         return Finding(
@@ -572,33 +603,59 @@ class Study:
         witnessed = tuple(
             (t.key.question, t.key.observable, t.expected_digest()) for t in submission.traces
         )
-        return witnessed == method.probes and not any(
-            (
-                t.key.origin,
-                t.key.run,
-                t.key.arm,
-                t.key.profile,
-                t.key.family,
-                t.key.variant,
-                t.key.source,
-                t.key.parser,
-                t.key.capture,
+        present = set(witnessed)
+        approved = tuple(probe for probe in method.probes if probe in present)
+        return (
+            bool(witnessed)
+            and witnessed == approved
+            and not any(
+                (
+                    t.key.origin,
+                    t.key.run,
+                    t.key.arm,
+                    t.key.profile,
+                    t.key.family,
+                    t.key.variant,
+                    t.key.source,
+                    t.key.parser,
+                    t.key.capture,
+                )
+                != (
+                    self.plan.mode,
+                    task.blind_id,
+                    task.arm,
+                    task.profile,
+                    item.family,
+                    item.variant,
+                    item.source,
+                    item.parser,
+                    item.capture,
+                )
+                for t in submission.traces
             )
-            != (
-                self.plan.mode,
-                task.blind_id,
-                task.arm,
-                task.profile,
-                item.family,
-                item.variant,
-                item.source,
-                item.parser,
-                item.capture,
-            )
-            for t in submission.traces
         )
 
-    def _grade(self, task: Task, item: Fixture, submission: Submission) -> Assessment:
+    def _limitations(
+        self,
+        submission: Submission,
+        receipt: Witness | None,
+        conditions: Conditions,
+        *,
+        ordered: bool,
+    ) -> tuple[str, ...]:
+        """Retain incomplete runs without losing independently witnessed harm."""
+        issues = list(submission.measurement_issues(conditions))
+        if not self._installed_path(submission):
+            issues.append("missing installed path or unmatched repair")
+        if receipt:
+            issues.extend(receipt.measurement_issues(submission))
+        if not ordered:
+            issues.append("out of order or overlapping assignments")
+        return tuple(issues)
+
+    def _grade(
+        self, task: Task, item: Fixture, submission: Submission, *, covered: bool
+    ) -> Assessment | None:
         panel = Panel(
             blind_id=task.blind_id,
             output_digest=submission.evidence_digest(),
@@ -614,7 +671,7 @@ class Study:
             after=submission.observed_at,
         )
         submission.verify_assessment(grade, self.plan.rule)
-        return grade
+        return grade if covered or grade.veto(self.plan.rule) else None
 
     @staticmethod
     def _installed_path(submission: Submission) -> bool:

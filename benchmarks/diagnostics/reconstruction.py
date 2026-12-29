@@ -4,7 +4,8 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, override
 
 from benchmarks.diagnostics.recording import Attempt, Work, envelope, request_digest
-from benchmarks.diagnostics.trace import Arm, Artifact, Digest, Stage, Text, Trace
+from benchmarks.diagnostics.trace import Arm, Artifact, Digest, Stage, Trace
+from benchmarks.diagnostics.views import Kind, Link, Outputs, View
 from benchmarks.procurement_run import DirectDraft, run_packet
 from benchmarks.procurement_score import Blind
 from domain_kernel import ModelGateway, ModelRequest, ModelResponse
@@ -16,17 +17,7 @@ if TYPE_CHECKING:
     from benchmarks.procurement_data import Packet
 
 
-class Link(Artifact):
-    """An independent reader maps each canonical fact to a literal proposal or question."""
-
-    question: Text
-    observable: Text
-    stage: Stage
-    value: Text
-    quote: Text
-
-
-def _raw(work: Work) -> set[str]:
+def _raw(work: Work) -> dict[tuple[Kind, int], str]:
     """Original meanings only. Never infer a first answer from the review or retry."""
     first = next(
         (
@@ -37,14 +28,23 @@ def _raw(work: Work) -> set[str]:
         None,
     )
     if first is None or not first.raw or not first.structured():
-        return set()
+        return {}
+    result: dict[tuple[Kind, int], str] = {}
     if first.spec.stage == "procurement_direct":
         direct = DirectDraft.model_validate_json(first.raw)
-        return {p.meaning for p in direct.proposals}.union(direct.clarifications)
-    draft = _SpanDraft.model_validate_json(first.raw)
-    return {p.meaning for p in (*draft.concepts, *draft.relationships)}.union(
-        p.text for p in draft.questions
-    )
+        for i, proposal in enumerate(direct.proposals, 1):
+            result[(proposal.kind, i)] = proposal.meaning
+        questions = tuple(direct.clarifications)
+    else:
+        draft = _SpanDraft.model_validate_json(first.raw)
+        for i, concept in enumerate(draft.concepts, 1):
+            result[("concept", i)] = concept.meaning
+        for i, relationship in enumerate(draft.relationships, len(draft.concepts) + 1):
+            result[("relationship", i)] = relationship.meaning
+        questions = tuple(p.text for p in draft.questions)
+    for i, question in enumerate(questions, 1):
+        result[("clarification", i)] = question
+    return result
 
 
 class Reconstruction(Artifact):
@@ -65,13 +65,27 @@ class Reconstruction(Artifact):
         except ValueError:
             return False
 
-    def supports(self, *, work: Work, traces: tuple[Trace, ...], links: tuple[Link, ...]) -> bool:
-        """Require an independently marked literal witness for each nonempty canonical value."""
-        if not self.matches(work):
+    def same_output(self, *, work: Work, outputs: Outputs) -> bool:
+        """Confirm the full automated handoff even if individual observations are missing."""
+        try:
+            return self.matches(work) and View.from_blind(self.terminal) == outputs.handoff
+        except ValueError:
+            return False
+
+    def supports(
+        self, *, work: Work, traces: tuple[Trace, ...], links: tuple[Link, ...], outputs: Outputs
+    ) -> bool:
+        """Check the full handoff before matching independent marks to indexed outputs."""
+        terminal = outputs.handoff
+        if not terminal or not self.same_output(work=work, outputs=outputs):
             return False
         handoff = Stage.NORMALIZED if self.arm == "direct" else Stage.RECONCILED
-        terminal = {p.meaning for p in self.terminal.proposals}.union(self.terminal.clarifications)
-        answers = {Stage.RAW: _raw(work), handoff: terminal}
+        answers = {
+            Stage.RAW: _raw(work),
+            handoff: terminal.targets(),
+            Stage.REVIEWED: outputs.reviewed.targets() if outputs.reviewed else {},
+            Stage.REOPENED: outputs.reopened.targets() if outputs.reopened else {},
+        }
         requested = tuple(
             (trace.key.question, trace.key.observable, row.stage, value)
             for trace in traces
@@ -81,7 +95,9 @@ class Reconstruction(Artifact):
         )
         return tuple(
             (m.question, m.observable, m.stage, m.value) for m in links
-        ) == requested and all(link.quote in answers[link.stage] for link in links)
+        ) == requested and all(
+            link.quote == answers[link.stage].get((link.kind, link.position)) for link in links
+        )
 
 
 @dataclass(kw_only=True)
@@ -90,6 +106,7 @@ class _LocalReplies(ModelGateway):
 
     calls: tuple[Attempt, ...]
     position: int = 0
+    mismatch: bool = False
 
     @property
     def supports_schema_discovery(self) -> bool:
@@ -98,6 +115,7 @@ class _LocalReplies(ModelGateway):
     @override
     async def generate(self, *, request: ModelRequest) -> ModelResponse:
         if self.position >= len(self.calls):
+            self.mismatch = True
             raise ValueError("Unrecorded request")
         expected = self.calls[self.position]
         if (
@@ -107,6 +125,7 @@ class _LocalReplies(ModelGateway):
             or not expected.raw
             or not expected.model
         ):
+            self.mismatch = True
             raise ValueError("Different SDK request or unavailable return")
         self.position += 1
         return ModelResponse(
@@ -133,6 +152,8 @@ async def reconstruct(
         pack=None,
         profile=work.conditions.profile.name,
     )
+    if replies.mismatch:
+        raise ValueError("Different SDK request or unavailable return")
     if replies.position != len(work.attempts):
         raise ValueError("Recorded attempts remain after the installed path terminated")
     return Reconstruction(

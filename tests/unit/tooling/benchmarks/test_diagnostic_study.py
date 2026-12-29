@@ -8,6 +8,7 @@ from pydantic import JsonValue, TypeAdapter
 from benchmarks.diagnostics.recording import Specification
 from benchmarks.diagnostics.study import Methods, Study, Submission
 from benchmarks.diagnostics.trace import INVENTORY, Stage, Trace
+from benchmarks.diagnostics.views import View
 from benchmarks.procurement_run import DirectDraft
 from benchmarks.procurement_score import Blind
 from domain_kernel.discovery.application.schemas.compact.span_draft import _SpanDraft
@@ -601,7 +602,15 @@ def test_late_human_omission_is_a_failed_delivery_not_a_handoff_veto() -> None:
         )
         for v in original.initial
     )
-    row = _regrade(original.model_copy(update={"traces": (changed, second), "initial": marks}))
+    remaining = simulated_submission(
+        study.plan.tasks[1], 2, missing="holiday exception"
+    ).outputs.handoff
+    outputs = original.outputs.model_copy(update={"reviewed": remaining, "reopened": remaining})
+    row = _regrade(
+        original.model_copy(
+            update={"traces": (changed, second), "initial": marks, "outputs": outputs}
+        )
+    )
     report = study.reconcile((row,), witnesses=(observed_witness(study, row),))[0]
     assert not report.direct.usable
     assert report.direct.minimum_met is False
@@ -729,3 +738,94 @@ def test_arm_access_during_the_grading_window_invalidates_an_earlier_seal() -> N
     result = study.reconcile((fresh,), witnesses=(observed_witness(study, fresh),))[0]
     assert not result.compact.usable
     assert "unresolved judgment" in result.findings[0].limitations
+
+
+@pytest.mark.parametrize("index", [0, 1])
+@pytest.mark.parametrize("linked", [True, False])
+def test_an_absent_second_probe_does_not_exonerate_a_confirmed_omission(
+    index: int, *, linked: bool
+) -> None:
+    study = simulated_study()
+    row = simulated_submission(study.plan.tasks[index], index + 1, missing="holiday exception")
+    partial = _regrade(row.model_copy(update={"traces": row.traces[:1]}))
+    witness = observed_witness(study, partial)
+    if not linked:
+        witness = witness.model_copy(update={"links": ()})
+    result = study.reconcile((partial,), witnesses=(witness,))[0]
+    arm = result.direct if index else result.compact
+    assert arm.missing == (row.blind_id,)
+    assert arm.vetoed == (row.blind_id,)
+    assert arm.minimum_met is False
+    assert not arm.usable
+    assert not result.criteria
+
+
+@pytest.mark.parametrize("variant", ["extra", "stripped", "questions"])
+def test_a_hidden_unsigned_or_unsupported_proposal_cannot_collect_a_positive_grade(
+    variant: str,
+) -> None:
+    study = simulated_study()
+    row = simulated_submission(study.plan.tasks[1], 2)
+    witness = observed_witness(study, row)
+    proof = witness.reconstruction
+    assert proof
+    first, second = proof.terminal.proposals
+    if variant == "extra":
+        addition = first.model_copy(
+            update={"id": "bad", "meaning": "Charge USD 600 on holidays", "evidence": ()}
+        )
+        changed = proof.terminal.model_copy(update={"proposals": (first, second, addition)})
+    elif variant == "stripped":
+        changed = proof.terminal.model_copy(
+            update={"proposals": (first.model_copy(update={"evidence": ()}), second)}
+        )
+    else:
+        changed = Blind(id=row.blind_id, clarifications=(first.meaning, second.meaning))
+    changed_proof = proof.model_copy(update={"terminal": changed})
+    conflict = witness.model_copy(update={"reconstruction": changed_proof})
+    result = study.reconcile((row,), witnesses=(conflict,))[0]
+    assert not result.direct.usable
+    assert result.direct.minimum_met is None
+
+    # Supply the altered output itself and two fresh judgments. A new seal
+    # cannot authorize unexamined additions or turn questions into assertions.
+    handoff = View.from_blind(changed)
+    edited = _regrade(
+        row.model_copy(update={"outputs": row.outputs.model_copy(update={"handoff": handoff})})
+    )
+    assert edited.output_digest != row.output_digest
+    updated = observed_witness(study, edited).model_copy(update={"reconstruction": changed_proof})
+    if variant == "questions":
+        updated = updated.model_copy(
+            update={
+                "links": tuple(
+                    link.model_copy(update={"kind": "clarification"})
+                    if link.stage == Stage.NORMALIZED
+                    else link
+                    for link in updated.links
+                )
+            }
+        )
+    report = study.reconcile((edited,), witnesses=(updated,))[0]
+    assert "unverified or uncovered model output" in report.findings[1].limitations
+    assert not report.direct.usable
+    assert report.direct.minimum_met is None
+
+    # A separately judged harmful assertion must survive its subsequent removal.
+    if variant == "extra":
+        votes = tuple(
+            v.model_copy(
+                update={
+                    "assessment": v.assessment.model_copy(
+                        update={"unsupported_consequential": True}
+                    )
+                }
+            )
+            for v in edited.initial
+        )
+        sealed = edited.model_copy(update={"initial": votes})
+        receipt = updated.model_copy(update={"submission": sealed.digest()})
+        failed = study.reconcile((sealed,), witnesses=(receipt,))[0]
+        assert failed.direct.vetoed == (row.blind_id,)
+        assert failed.direct.minimum_met is False
+        assert not failed.direct.usable

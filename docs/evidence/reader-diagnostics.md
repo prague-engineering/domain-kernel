@@ -163,7 +163,8 @@ must separately enforce M06 access and M11 dispatch, time and spend limits.
 This auditor cannot grant authority or stop a third-party transport.
 Preserve live, synthetic, historical, replayed and recovered records separately.
 The host freezes each variant's ordered triples of question, observable
-and expected-answer digest in both methods. `Method.expectation_pin()`
+and expected-answer digest in both methods. Freeze the corresponding
+output kinds as well. `Method.expectation_pin()`
 must match the register. Use a distinct random 24-character lowercase
 hexadecimal grading ID per task and the same value as its private
 trace run ID. Preflight excludes prior access to any relative. Match
@@ -179,15 +180,26 @@ the same citation metadata. Record both text digests and the digest of
 the normalized input group without the text. Match purpose, date, roles,
 source owners, question IDs and text. Check the original ordered groups
 for direct and orientation. Only end-to-end orientation may narrow the
-draft window. Match each review to that window. This check covers the
-single-question packets used here. Withhold an unsupported projection.
+draft window. Match the first review to that window. For a targeted
+repair in an end-to-end comparison, the installed SDK can select a new
+ordered subset from the same signed inventory. Require the exact text
+and citation pair for every passage. Independent replay must reconstruct
+that choice from the actual earlier exchanges. Withhold credit for an
+unsupported projection.
 
 Verify the actual SDK envelope at each send. The stage template covers
 the fixed fields, ordered text, source roles, citation locators and limits.
 It excludes run-specific IDs and acquisition times, attempt numbers and
-the changing draft and gap records in the corresponding review requests.
-Preserve those fields in the complete envelope and independent arrival
-record. For each returned or truncated response, retain the SHA-256
+the changing draft, read-only list and gap records in review requests.
+For an end-to-end study that uses orientation, separately sign
+`Specification.from_payload(payload, selected_window=True)` from the
+approved draft and review templates. Do the same for an optional targeted
+repair with a variable window. This pins the fixed instructions, schema,
+scope and settings while leaving the plan, vocabulary, original passage
+numbers and selected groups to the approved SDK and material checks.
+Use exact groups for orientation, direct and fixed retrieval. Never use
+a variable template for extraction-only claims. Preserve the complete
+envelope and independent arrival record even for changing fields. For each returned or truncated response, retain the SHA-256
 of the reported endpoint's exact UTF-8 bytes separately from the authorized
 endpoint. Record a separate transport endpoint digest for each observed
 attempt. Match both records to the signed profile. Withhold a comparison
@@ -224,12 +236,24 @@ unexplained requests or different review inputs cannot earn credit.
 Keep a failed reconstruction as a limitation alongside the original.
 
 Have the independent host supply this reconstruction in the witness.
-For each nonempty canonical value in the first answer and automated
-handoff, an independent reader supplies a `Link` in trace, stage and
-value order. Use the complete corresponding meaning or clarification
-as the literal quote. Match the first answer against the original
-structured return and the handoff against the reconstructed proposals.
-An empty answer has no support link. These checks verify presence.
+Keep the [complete neutral models](../../benchmarks/diagnostics/views.py)
+at automated handoff, human confirmation and reopening. Use
+`View.from_blind` on each complete output, including unexpected claims,
+conditions, ordered references, rule details, quotations and clarifications.
+Reconstruction must agree with the entire handoff. Compare the reviewed
+and reopened records. A missing model differs from a model with no items.
+
+For every nonempty canonical value in the first answer, handoff, human
+review and reopened result, an independent reader supplies a `Link` in
+trace, stage and value order. Record the kind, one-based position and
+full literal meaning or clarification. For raw direct answers use proposal
+order. For raw compact answers count concepts then relationships. At the
+other checkpoints use the neutral proposal order. Number clarifications
+separately. An empty answer has no link. Every delivered item needs a
+corresponding mark and every claim needs anchors. Withhold credit when
+coverage is incomplete. Keep attributable signed harm, including a
+verified omission when a different observable is missing.
+These checks verify presence and identity.
 Independent assessors must still judge the semantic mapping, source
 support, missing facts, ambiguity and negative probes. Withhold an
 unrepresentable projection. Recheck the authorized snapshot separately

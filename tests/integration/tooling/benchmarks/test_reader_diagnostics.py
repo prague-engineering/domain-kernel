@@ -13,6 +13,7 @@ from benchmarks.diagnostics.parity import Material, Passage, Question, Role
 from benchmarks.diagnostics.reconstruction import reconstruct
 from benchmarks.diagnostics.recording import Specification
 from benchmarks.diagnostics.trace import Stage
+from benchmarks.diagnostics.views import View
 from benchmarks.procurement_run import DirectDraft
 
 if TYPE_CHECKING:
@@ -288,3 +289,50 @@ async def test_filtering_before_review_never_counts_as_an_edit(tmp_path: Path, m
         assert (loss.after, loss.by, loss.exact) == ("raw", "cited", True)
     else:
         assert (loss.after, loss.by, loss.exact) == ("cited", "normalized", False)
+
+
+async def test_real_direct_rebuild_exposes_extra_charges_unanchored_claims_and_questions(
+    tmp_path: Path,
+) -> None:
+    result = await exercise(workspace=tmp_path / "original", arm="direct", mode="positive")
+    assert result.terminal
+    original = View.from_blind(result.terminal)
+    assert original.grounded()
+    (answer,) = result.work.attempts
+    assert answer.raw
+    draft = DirectDraft.model_validate_json(answer.raw)
+    first, last = draft.proposals
+    levy = first.model_copy(
+        update={"id": "levy", "meaning": "Charge USD 600 per shipment", "evidence": ()}
+    )
+    digests = {original.digest()}
+    alterations = (
+        ("levy", DirectDraft(proposals=(first, last, levy), clarifications=())),
+        (
+            "stripped",
+            DirectDraft(
+                proposals=tuple(p.model_copy(update={"evidence": ()}) for p in draft.proposals),
+                clarifications=(),
+            ),
+        ),
+        ("questions", DirectDraft(proposals=(), clarifications=(first.meaning, last.meaning))),
+    )
+    for name, changed in alterations:
+        modified = answer.model_copy(update={"raw": changed.model_dump_json()})
+        work = result.work.model_copy(update={"attempts": (modified,)})
+        rebuilt = await reconstruct(
+            packet=packet(),
+            root=tmp_path / "original" / "inputs",
+            workspace=tmp_path / name,
+            work=work,
+        )
+        assert rebuilt.complete
+        neutral = View.from_blind(rebuilt.terminal)
+        digests.add(neutral.digest())
+        if name == "questions":
+            assert not neutral.proposals
+            assert neutral.clarifications == (first.meaning, last.meaning)
+            assert not original.targets().keys() & neutral.targets().keys()
+        else:
+            assert not neutral.grounded()
+    assert len(digests) == len(alterations) + 1

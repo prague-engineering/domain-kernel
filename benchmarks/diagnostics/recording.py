@@ -58,7 +58,19 @@ def normalize_inputs(inputs: JsonValue) -> None:
                             _stable_source(processing.get("source"))
 
 
-def request_digest(payload: str, *, static: bool) -> str:
+def _selected(data: dict[str, JsonValue], frame: dict[str, JsonValue], *, static: bool) -> None:
+    """Hold only downstream model choices out of a prespecified retrieval template."""
+    if not static or data.get("provider_stage") not in {
+        "schema-compact-draft",
+        "schema-compact-repair",
+    }:
+        raise ValueError("Only a compact downstream template can use a selected window")
+    _ = data.pop("inputs", None)
+    for key in ("question_plan", "vocabulary", "original_passages"):
+        _ = frame.pop(key, None)
+
+
+def request_digest(payload: str, *, static: bool, selected_window: bool = False) -> str:
     """Pin fixed SDK context, source roles, citation locations and limits alongside text."""
     data = _OBJECT.validate_json(payload)
     for key in ("scope", "request_id"):
@@ -67,8 +79,12 @@ def request_digest(payload: str, *, static: bool) -> str:
     frame = _OBJECT.validate_json(context) if isinstance(context, str) else {}
     if static:
         _ = frame.pop("attempt", None)
+    if selected_window:
+        _selected(data, frame, static=static)
     if static and frame.get("review_pass") in ("whole-graph", "targeted"):
         _ = frame.pop("draft", None)
+        if "read_only" in frame:
+            frame["read_only"] = []
         if frame.get("review_pass") == "targeted":
             _ = frame.pop("grounded_gaps", None)
     sources = frame.get("source_context")
@@ -108,15 +124,17 @@ class Specification(Artifact):
     template: Digest
 
     @classmethod
-    def from_payload(cls, payload: str) -> Self:
+    def from_payload(cls, payload: str, *, selected_window: bool = False) -> Self:
         """Recompute the declared pins from the captured SDK bytes."""
         request = _Envelope.model_validate_json(payload, strict=True)
         return cls(
             stage=request.provider_stage or "unspecified",
             instructions=fingerprint(request.instructions.encode()),
             response_schema=fingerprint(request.response_schema_json.encode()),
-            groups=tuple(fingerprint(i.text.encode()) for i in request.inputs),
-            template=request_digest(payload, static=True),
+            groups=()
+            if selected_window
+            else tuple(fingerprint(i.text.encode()) for i in request.inputs),
+            template=request_digest(payload, static=True, selected_window=selected_window),
         )
 
     @classmethod
@@ -363,8 +381,8 @@ class Work(Artifact):
         ):
             issues.append("unreconciled transport")
         if any(
-            send.spec not in stages
-            or not send.consistent(position=i, expected_model=expected.profile.model)
+            not send.consistent(position=i, expected_model=expected.profile.model)
+            or self._planned(i - 1, stages, extraction_only=extraction_only) is None
             for i, send in enumerate(self.attempts, 1)
         ):
             issues.append("changed request or model")
@@ -377,7 +395,7 @@ class Work(Artifact):
             for send in self.attempts
         ):
             issues.append("different provider endpoint")
-        if not self.ordered(stages):
+        if not self.ordered(stages, extraction_only=extraction_only):
             issues.append("missing or reordered attempt")
         if any(
             s.stage.startswith("schema-compact-") or s.stage == "procurement_direct" for s in stages
@@ -464,15 +482,35 @@ class Work(Artifact):
                 return False
         return True
 
-    def ordered(self, stages: tuple[Specification, ...]) -> bool:
+    def _planned(
+        self, index: int, stages: tuple[Specification, ...], *, extraction_only: bool
+    ) -> int | None:
+        """A host can preapprove a selection policy without predicting model choices."""
+        send = self.attempts[index]
+        if send.spec in stages:
+            return stages.index(send.spec)
+        if extraction_only or self.arm != "open":
+            return None
+        before = self.attempts[:index]
+        if send.stage == "targeted":
+            permitted = any(a.stage == "whole-graph" for a in before)
+        else:
+            permitted = any(a.stage == "schema-compact-orientation" for a in before)
+        if not permitted:
+            return None
+        try:
+            policy = Specification.from_payload(send.request_bytes, selected_window=True)
+            return stages.index(policy)
+        except ValueError:
+            return None
+
+    def ordered(self, stages: tuple[Specification, ...], *, extraction_only: bool = True) -> bool:
         """Each serial stage starts at one. Retries must be contiguous and in order."""
         previous = -1
         count = 0
         for index, send in enumerate(self.attempts):
-            if send.spec not in stages:
-                return False
-            position = stages.index(send.spec)
-            if position < previous:
+            position = self._planned(index, stages, extraction_only=extraction_only)
+            if position is None or position < previous:
                 return False
             count = count + 1 if previous == position else 1
             if count > 1 and (

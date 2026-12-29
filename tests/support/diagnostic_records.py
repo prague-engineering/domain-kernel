@@ -5,10 +5,11 @@ import json
 from benchmarks.diagnostics.grading import Assessment, Clock, Vote
 from benchmarks.diagnostics.parity import Material, Passage, Question, Role
 from benchmarks.diagnostics.protocol import Task
-from benchmarks.diagnostics.reconstruction import Link, Reconstruction
+from benchmarks.diagnostics.reconstruction import Reconstruction
 from benchmarks.diagnostics.recording import Attempt, Conditions, Specification, Work
 from benchmarks.diagnostics.study import Method, Methods, Study, Submission, Witness
 from benchmarks.diagnostics.trace import Key, Reading, Stage, Trace, fingerprint
+from benchmarks.diagnostics.views import Link, Outputs, View
 from benchmarks.procurement_score import Anchor, Blind, Proposal
 from tests.support.diagnostic import PIN, authority, plan, register
 
@@ -266,6 +267,7 @@ def simulated_study() -> Study:
                 stages=tuple(send.spec for send in _sends(task, targeted=True)),
                 required=tuple(send.stage for send in _sends(task, targeted=False)),
                 negative_probes=PIN,
+                kinds=("concept", "concept"),
                 probes=tuple(
                     ("question", name, _trace(task, name).expected_digest())
                     for name in ("holiday exception", "minor note")
@@ -367,7 +369,10 @@ def simulated_submission(
         end="confirmed",
         stop_s=4,
     )
+    initial_view = View.from_blind(_reference(task, targeted=targeted, missing=missing).terminal)
+    confirmed = View.from_blind(_reference(task, targeted=targeted, missing=None).terminal)
     row = Submission(
+        outputs=Outputs(handoff=initial_view, reviewed=confirmed, reopened=confirmed),
         blind_id=task.blind_id,
         observed_at=4 * order + 6,
         output_digest=PIN,
@@ -414,14 +419,41 @@ def _reference(task: Task, *, targeted: bool, missing: str | None) -> Reconstruc
     )
 
 
-def _links(task: Task, missing: str | None) -> tuple[Link, ...]:
+def _links(task: Task, row: Submission, missing: str | None) -> tuple[Link, ...]:
     handoff = Stage.RECONCILED if task.arm == "open" else Stage.NORMALIZED
-    return tuple(
-        Link(question="question", observable=name, stage=stage, value=value, quote=value)
-        for name, value in FACTS.items()
-        if name != missing
-        for stage in (Stage.RAW, handoff)
-    )
+    result: list[Link] = []
+    for trace in row.traces:
+        name = trace.key.observable
+        for checkpoint in trace.rows:
+            if (
+                checkpoint.stage not in (Stage.RAW, handoff, Stage.REVIEWED, Stage.REOPENED)
+                or checkpoint.state != "observed"
+                or not checkpoint.reading
+                or not checkpoint.reading.value
+            ):
+                continue
+            if checkpoint.stage in (Stage.RAW, handoff):
+                names = [k for k in FACTS if k != missing]
+            else:
+                view = (
+                    row.outputs.reviewed
+                    if checkpoint.stage == Stage.REVIEWED
+                    else row.outputs.reopened
+                )
+                names = [item.title for item in view.proposals] if view else []
+            if name in names:
+                result.append(
+                    Link(
+                        question="question",
+                        observable=name,
+                        stage=checkpoint.stage,
+                        value=FACTS[name],
+                        quote=FACTS[name],
+                        kind="concept",
+                        position=names.index(name) + 1,
+                    )
+                )
+    return tuple(result)
 
 
 def observed_witness(study: Study, row: Submission) -> Witness:
@@ -431,7 +463,7 @@ def observed_witness(study: Study, row: Submission) -> Witness:
     targeted = any(t.grounded_gap is True for t in row.traces)
     return Witness(
         reconstruction=_reference(task, targeted=targeted, missing=missing),
-        links=_links(task, missing),
+        links=_links(task, row, missing),
         blind_id=row.blind_id,
         plan=study.plan.digest(),
         started_at=4 * row.work.conditions.order,
