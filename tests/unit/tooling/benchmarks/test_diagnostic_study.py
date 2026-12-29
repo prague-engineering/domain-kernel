@@ -618,11 +618,12 @@ def test_late_human_omission_is_a_failed_delivery_not_a_handoff_veto() -> None:
     assert report.findings[1].delivery.grade is not None
 
 
-def test_a_failed_edit_can_still_leave_a_confirmed_critical_omission() -> None:
+@pytest.mark.parametrize("status", ["returned", "truncated"])
+def test_a_failed_edit_can_still_leave_a_confirmed_critical_omission(status: str) -> None:
     study = simulated_study()
     original = simulated_submission(study.plan.tasks[0], 1, missing="holiday exception")
     draft, edit = original.work.attempts
-    calls = (draft, edit.model_copy(update={"raw": "{"}))
+    calls = (draft, edit.model_copy(update={"raw": "{", "status": status}))
     work = original.work.model_copy(update={"attempts": calls, "terminal": "incomplete"})
     traces = tuple(
         Trace.collect(

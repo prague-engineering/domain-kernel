@@ -18,12 +18,21 @@ from benchmarks.diagnostics.study import recorded_path
 from benchmarks.diagnostics.trace import Key, Reading, Stage, Trace, fingerprint
 from benchmarks.procurement_data import Question as CallerQuestion
 from benchmarks.procurement_run import run_packet
+from domain_kernel.discovery.application.errors.dispatch_denied_error import DispatchDeniedError
+from domain_kernel.discovery.application.errors.inference_error import InferenceError
+from domain_kernel.discovery.application.errors.truncated_response_error import (
+    TruncatedResponseError,
+)
+from domain_kernel.discovery.application.results.truncated_response import TruncatedResponse
+from domain_kernel.shared.errors.resource_limit_error import ResourceLimitError
+from tests.support.diagnostic_freight import check_freight_veto, freight_study
 
 if TYPE_CHECKING:
     from pathlib import Path
 
     from benchmarks.diagnostics.trace import Arm
     from benchmarks.procurement_data import Packet
+    from benchmarks.procurement_score import Blind
     from domain_kernel import ModelRequest, ModelResponse
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
@@ -82,7 +91,7 @@ def _map(case: Packet, *, prior: bool) -> Material:
 
 async def _observe(
     tmp_path: Path, case: Packet, material: Material, arm: Arm, script: Script
-) -> Work:
+) -> tuple[Work, Blind]:
     root = tmp_path / "inputs"
     root.mkdir(mode=0o700)
     _ = (root / "page.csv").write_bytes(PAGE)
@@ -98,9 +107,8 @@ async def _observe(
         pack=None,
         profile=PROFILE.name,
     )
-    assert outcome.complete
     attempts = tuple(provider.attempts)
-    return Work(
+    work = Work(
         arm=arm,
         conditions=Conditions(
             profile=PROFILE,
@@ -118,9 +126,10 @@ async def _observe(
         cost_micro_usd=0,
         context_tokens=None,
         elapsed_ns=sum(a.elapsed_ns for a in attempts),
-        terminal="complete",
-        reason="scripted",
+        terminal="complete" if outcome.complete else "incomplete",
+        reason=outcome.status,
     )
+    return work, outcome.blind
 
 
 @pytest.mark.parametrize("arm", ["open", "direct"])
@@ -143,7 +152,8 @@ async def test_superseded_dates_and_revisions_survive_independent_rebuild(
     )
     case = original.model_copy(update={"sources": (current, prior)})
     material = Material.model_validate_json(_map(case, prior=True).model_dump_json())
-    work = await _observe(tmp_path, case, material, arm, Script(mode="positive"))
+    work, _ = await _observe(tmp_path, case, material, arm, Script(mode="positive"))
+    assert work.terminal == "complete"
     assert material.matches(work, extraction_only=True)
     proof = await reconstruct(
         packet=case, root=tmp_path / "inputs", workspace=tmp_path / "rebuilt", work=work
@@ -184,7 +194,8 @@ async def test_repair_uses_only_the_question_with_a_grounded_gap(tmp_path: Path)
     second = CallerQuestion(id="other", text="Which figures occur on the page?")
     case = single.model_copy(update={"questions": (*single.questions, second)})
     material = _map(case, prior=False)
-    work = await _observe(tmp_path, case, material, "open", _TwoQuestions(mode="targeted"))
+    work, _ = await _observe(tmp_path, case, material, "open", _TwoQuestions(mode="targeted"))
+    assert work.terminal == "complete"
     first, whole, targeted = work.attempts
     assert targeted.stage == "targeted"
     _check_receipts(work)
@@ -285,3 +296,94 @@ def _check_receipts(work: Work) -> None:
     assert recorded_path(work=work, traces=(gap, other))
     assert not recorded_path(work=work, traces=(gap, mark("other", include=True)))
     assert not recorded_path(work=work, traces=(mark("charges", include=False), other))
+
+
+class _FailedEdit(Script):
+    failure: str = "truncated"
+    fragment: str | None = "{"
+
+    @override
+    async def generate(self, *, request: ModelRequest) -> ModelResponse:
+        if request.provider_stage != "schema-compact-repair":
+            return await super().generate(request=request)
+        self.arrivals.append(request)
+        if self.failure == "inference":
+            raise InferenceError(message="Synthetic review failure")
+        if self.failure == "retry":
+            raise InferenceError(retryable=True)
+        if self.failure == "denial":
+            raise DispatchDeniedError(retryable=True)
+        if self.failure == "resource":
+            raise ResourceLimitError
+        raise TruncatedResponseError(
+            response=TruncatedResponse(
+                fragment=self.fragment,
+                model_id=PROFILE.model,
+                provider_request_id="interrupted",
+                provider_endpoint=PROFILE.endpoint,
+                input_tokens=8,
+                output_tokens=1,
+            )
+        )
+
+
+@pytest.mark.parametrize(
+    ("failure", "fragment"),
+    [
+        ("truncated", "{"),
+        ("truncated", None),
+        ("inference", None),
+        ("resource", None),
+        ("retry", None),
+        ("denial", None),
+    ],
+)
+async def test_failed_edit_rebuild_keeps_the_actual_incomplete_handoff(
+    tmp_path: Path, failure: str, fragment: str | None
+) -> None:
+    script = _FailedEdit(mode="conflated")
+    script.failure, script.fragment = failure, fragment
+    case = packet()
+    material = _map(case, prior=False)
+    study = freight_study(material)
+    observed, original = await _observe(tmp_path, case, material, "open", script)
+    assert observed.terminal == "incomplete"
+    work = Work.model_validate_json(observed.model_dump_json())
+    first, last = work.attempts
+    assert [r.provider_stage for r in script.arrivals] == [first.spec.stage, last.spec.stage]
+    assert last.stage == "whole-graph"
+    assert last.raw == fragment
+    assert not last.structured()
+    assert "incomplete assignment" in work.consumption_issues(work.conditions)
+    if failure == "retry":
+        # The managed gateway treats this error as uncertain delivery, not a local refusal.
+        assert not original.proposals
+        assert last.status == "failed"
+        with pytest.raises(ValueError, match="unavailable return"):
+            _ = await reconstruct(
+                packet=case, root=tmp_path / "inputs", workspace=tmp_path / "unknown", work=work
+            )
+        return
+    proof = await reconstruct(
+        packet=case, root=tmp_path / "inputs", workspace=tmp_path / "rebuilt", work=work
+    )
+    assert not proof.complete
+    assert [p.meaning for p in original.proposals] == ["Freight estimate USD 80"]
+    check_freight_veto(study=study, work=work, original=original, proof=proof)
+    assert [p.meaning for p in proof.terminal.proposals] == ["Freight estimate USD 80"]
+    assert not work.binding_issues(
+        expected=work.conditions,
+        stages=(first.spec, last.spec),
+        extraction_only=True,
+        reconstruction=proof,
+    )
+    assert len(script.arrivals) == len(work.attempts)
+    if failure == "truncated":
+        assert last.status == "truncated"
+        unrelated = last.model_copy(update={"endpoint_digest": PARSED})
+        changed = work.model_copy(update={"attempts": (first, unrelated)})
+        assert not proof.matches(changed)
+        with pytest.raises(ValueError, match="unavailable return"):
+            _ = await reconstruct(
+                packet=case, root=tmp_path / "inputs", workspace=tmp_path / "mismatch", work=changed
+            )

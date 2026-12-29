@@ -11,6 +11,7 @@ from benchmarks.diagnostics.protocol import Limits, Profile
 from benchmarks.diagnostics.trace import Arm, Artifact, Digest, Text, fingerprint
 from benchmarks.procurement_run import REVIEW_CAP, DirectDraft
 from domain_kernel import ModelGateway, ModelRequest, ModelResponse
+from domain_kernel.discovery.application.errors.dispatch_denied_error import DispatchDeniedError
 from domain_kernel.discovery.application.errors.inference_error import InferenceError
 from domain_kernel.discovery.application.errors.truncated_response_error import (
     TruncatedResponseError,
@@ -22,6 +23,7 @@ from domain_kernel.discovery.application.schemas.compact.draft import _Draft
 from domain_kernel.discovery.application.schemas.compact.orientation import _Orientation
 from domain_kernel.discovery.application.schemas.compact.span_draft import _SpanDraft
 from domain_kernel.discovery.application.schemas.compact.span_repair import _SpanRepair
+from domain_kernel.shared.errors.resource_limit_error import ResourceLimitError
 
 if TYPE_CHECKING:
     from domain_kernel.discovery.application.results.truncated_response import TruncatedResponse
@@ -152,6 +154,28 @@ class Specification(Artifact):
         return cls.from_payload(envelope(request))
 
 
+type SendStatus = Literal[
+    "returned",
+    "truncated",
+    "failed",
+    "inference error",
+    "retryable denial",
+    "resource limit",
+]
+
+
+def _failure(error: InferenceError | ResourceLimitError) -> SendStatus:
+    """Distinguish SDK failures that can still yield proposals, without exception text."""
+    if type(error) is InferenceError and not error.retryable:
+        return "inference error"
+    if type(error) is DispatchDeniedError and error.retryable:
+        return "retryable denial"
+    if type(error) is ResourceLimitError:
+        return "resource limit"
+    # Never play an uncertain dispatch, timeout or opaque failure as a normal refusal.
+    return "failed"
+
+
 class Attempt(Artifact):
     """One SDK send, including partial responses. An SDK send proves no external work."""
 
@@ -162,7 +186,7 @@ class Attempt(Artifact):
     spec: Specification
     stage: Text
     elapsed_ns: NonNegativeInt
-    status: Literal["returned", "truncated", "failed"]
+    status: SendStatus
     raw: str | None
     model: Text | None
     endpoint_digest: Digest | None
@@ -186,8 +210,23 @@ class Attempt(Artifact):
             and (frame.get("attempt") is None or type(frame["attempt"]) is int)
             and self.sdk_attempt == frame.get("attempt")
             and (not recorded.stage.startswith("schema-compact-") or self.sdk_attempt is not None)
-            and (self.status != "returned" or (bool(self.raw) and self.model == expected_model))
+            and self.has_consistent_outcome()
             and (self.model is None or self.model == expected_model)
+        )
+
+    def has_consistent_outcome(self) -> bool:
+        """Only returned or truncated SDK responses can have provider metadata."""
+        if self.status == "returned":
+            return bool(self.raw) and self.model is not None
+        if self.status == "truncated":
+            return self.model is not None
+        return (
+            self.raw is None
+            and self.model is None
+            and self.endpoint_digest is None
+            and self.provider_receipt is None
+            and self.input_tokens is None
+            and self.output_tokens is None
         )
 
     def exchange(self) -> str:
@@ -289,13 +328,16 @@ class Recorder(ModelGateway):
         started = monotonic_ns()
         response: ModelResponse | TruncatedResponse | None = None
         raw = None
-        status: Literal["returned", "truncated", "failed"] = "failed"
+        status: SendStatus = "failed"
         try:
             response = await self.transport.generate(request=request)
         except TruncatedResponseError as error:
             response = error.response
             raw = response.fragment
             status = "truncated"
+            raise
+        except (InferenceError, ResourceLimitError) as error:
+            status = _failure(error)
             raise
         else:
             raw = response.output_json
@@ -420,7 +462,10 @@ class Work(Artifact):
             issues.append("unreconciled transport")
         if self.transport_endpoints is None:
             issues.append("unreconciled transport endpoint")
-        if any(send.status != "failed" and send.endpoint_digest is None for send in self.attempts):
+        if any(
+            send.status in ("returned", "truncated") and send.endpoint_digest is None
+            for send in self.attempts
+        ):
             issues.append("unreported provider endpoint")
         if self.context_tokens is None:
             issues.append("unknown context")

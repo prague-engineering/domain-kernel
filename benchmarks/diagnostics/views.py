@@ -122,6 +122,10 @@ class View(Artifact):
             clarifications=original.clarifications,
         )
 
+    def same_model(self, other: Self | None) -> bool:
+        """Compare every typed field. Python equality conflates booleans and integers."""
+        return other is not None and self.model_dump_json() == other.model_dump_json()
+
     def grounded(self) -> bool:
         """Screen empty support and broken references. People check entailment."""
         kinds = {item.id: item.kind for item in self.proposals}
@@ -160,4 +164,4 @@ class Outputs(Artifact):
             selected = [link for link in links if link.stage == stage]
             if {(link.kind, link.position) for link in selected} != view.targets().keys():
                 return False
-        return self.reviewed == self.reopened
+        return self.reviewed is not None and self.reviewed.same_model(self.reopened)

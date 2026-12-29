@@ -144,7 +144,7 @@ class Submission(Artifact):
         if (
             self.outputs.handoff
             and self.outputs.reviewed
-            and self.outputs.handoff != self.outputs.reviewed
+            and not self.outputs.handoff.same_model(self.outputs.reviewed)
         ):
             return True
         return any(

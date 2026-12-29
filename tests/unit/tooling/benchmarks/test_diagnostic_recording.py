@@ -222,3 +222,30 @@ def test_independent_route_evidence_must_cover_every_attempt() -> None:
     for observed in (None, (), (expected,), (expected, OTHER)):
         changed = work.model_copy(update={"transport_endpoints": observed})
         assert "unreconciled transport endpoint" in _audit(changed)
+
+
+@pytest.mark.parametrize("reason", ["inference error", "retryable denial", "resource limit"])
+def test_a_failure_without_a_return_cannot_also_claim_a_provider_reply(reason: str) -> None:
+    _, draft = _work().attempts
+    recorded = draft.model_copy(
+        update={
+            "status": reason,
+            "raw": None,
+            "model": None,
+            "endpoint_digest": None,
+            "provider_receipt": None,
+            "input_tokens": None,
+            "output_tokens": None,
+        }
+    )
+    assert recorded.consistent(position=2, expected_model="model/a")
+    for change in (
+        {"raw": draft.raw},
+        {"model": draft.model},
+        {"provider_receipt": draft.provider_receipt},
+        {"endpoint_digest": draft.endpoint_digest},
+        {"input_tokens": draft.input_tokens},
+        {"output_tokens": draft.output_tokens},
+    ):
+        altered = recorded.model_copy(update=change)
+        assert not altered.consistent(position=2, expected_model="model/a")

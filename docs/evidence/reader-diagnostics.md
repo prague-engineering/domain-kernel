@@ -240,12 +240,20 @@ With separate input and reproduction rights, use
 [`reconstruct`](../../benchmarks/diagnostics/reconstruction.py) in a
 fresh workspace under host network denial. Pass the approved packet,
 authorized input root and the original work record. This check calls
-the installed paired harness with saved responses only. It has no live
+the installed paired harness with recorded outcomes only. It has no live
 transport. It differs from `replay`, which only reads sealed rows.
 Reconstruction requires every SDK request in sequence, including
 the actual changing draft, grounded gaps and attempt number. It ignores
-only per-run identities and acquisition metadata. Missing returns,
-unexplained requests or different review inputs cannot earn credit.
+only per-run identities and acquisition metadata. Replay a truncated
+completion as an SDK error, preserving its fragment if present. Match
+its endpoint digest before supplying the recorded provider metadata.
+A nonretryable inference failure, retryable dispatch denial or resource
+refusal can also leave an inspectable handoff. Reject provider metadata
+on a failure with no response. Preserve the error type and retry decision without
+copying a provider message. Keep the failed edit and any confirmed
+harm in that handoff. Never interpret a fragment as a complete return.
+An unclassified failure, uncertain delivery, unexplained request or
+different review input cannot supply a reconstruction.
 Keep a failed reconstruction as a limitation alongside the original.
 
 Have the independent host supply this reconstruction in the witness.
@@ -254,7 +262,9 @@ at automated handoff, human confirmation and reopening. Use
 `View.from_blind` on each complete output, including unexpected claims,
 conditions, ordered references, rule details, quotations and clarifications.
 Reconstruction must agree with the entire handoff. Compare the reviewed
-and reopened records. A missing model differs from a model with no items.
+and reopened records by their typed JSON. A Boolean condition and an
+integer condition differ even for true and 1 or false and 0. A missing
+model differs from a model with no items.
 
 For every nonempty canonical value in the first answer, handoff, human
 review and reopened result, an independent reader supplies a `Link` in

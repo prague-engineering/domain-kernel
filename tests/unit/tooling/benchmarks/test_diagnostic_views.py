@@ -2,8 +2,11 @@
 
 import pytest
 
-from benchmarks.diagnostics.views import View
+from benchmarks.diagnostics.reconstruction import Reconstruction
+from benchmarks.diagnostics.trace import Stage
+from benchmarks.diagnostics.views import Kind, Link, Outputs, View
 from benchmarks.procurement_score import Anchor, Blind, Proposal, ProposedRule
+from tests.support.diagnostic_records import simulated_study, simulated_submission
 
 SOURCE = (Anchor(source="shop", revision="original", locator="cell A1", quote="one levy per bill"),)
 
@@ -100,3 +103,55 @@ def test_indistinguishable_link_targets_require_independent_resolution() -> None
     duplicate = base.proposals[0].model_copy(update={"id": "alternate"})
     with pytest.raises(ValueError, match="Indistinguishable"):
         _ = View.from_blind(base.model_copy(update={"proposals": (*base.proposals, duplicate)}))
+
+
+def _conditional(*, value: int | bool) -> Blind:
+    original = _graph("local-")
+    item = original.proposals[-1]
+    assert item.rule
+    rule = item.rule.model_copy(update={"attribute": "holiday", "value": value})
+    revised = item.model_copy(update={"rule": rule})
+    graph = original.model_copy(update={"proposals": (*original.proposals[:-1], revised)})
+    return Blind.model_validate_json(graph.model_dump_json())
+
+
+@pytest.mark.parametrize(("before", "after"), [(True, 1), (False, 0), (1, 2)])
+def test_rule_value_type_survives_rebuild_correction_and_reopen(
+    *, before: int | bool, after: int | bool
+) -> None:
+    graph = _conditional(value=before)
+    original = View.from_blind(graph)
+    altered = View.from_blind(_conditional(value=after))
+    assert original.digest() != altered.digest()
+    outputs = Outputs(handoff=original, reviewed=original, reopened=original)
+    row = simulated_submission(simulated_study().plan.tasks[0], 1)
+    proof = Reconstruction(
+        arm="open",
+        exchanges=tuple(a.exchange() for a in row.work.attempts),
+        complete=True,
+        terminal=graph,
+    )
+    links = tuple(
+        Link(
+            question="q",
+            observable=str((kind, i)),
+            stage=stage,
+            value=text,
+            quote=text,
+            kind=kind,
+            position=i,
+        )
+        for stage in (Stage.RECONCILED, Stage.REVIEWED, Stage.REOPENED)
+        for (kind, i), text in original.targets().items()
+    )
+    kinds: dict[tuple[str, str], Kind] = {(m.question, m.observable): m.kind for m in links}
+    assert outputs.coverage(handoff=Stage.RECONCILED, links=links, kinds=kinds)
+    assert proof.same_output(work=row.work, outputs=outputs)
+    assert not row.model_copy(update={"outputs": outputs}).changed_by_reviewer()
+    assert not proof.same_output(
+        work=row.work, outputs=outputs.model_copy(update={"handoff": altered})
+    )
+    corrected = outputs.model_copy(update={"reviewed": altered})
+    assert row.model_copy(update={"outputs": corrected}).changed_by_reviewer()
+    reopened = outputs.model_copy(update={"reopened": altered})
+    assert not reopened.coverage(handoff=Stage.RECONCILED, links=links, kinds=kinds)
