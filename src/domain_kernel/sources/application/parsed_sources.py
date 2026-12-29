@@ -7,7 +7,6 @@ from typing import TYPE_CHECKING
 
 from domain_kernel.shared.canonical_json import CanonicalJson
 from domain_kernel.shared.domain.codecs.record_codec import RecordCodec
-from domain_kernel.shared.errors.resource_limit_error import ResourceLimitError
 from domain_kernel.shared.hashing import Hashing
 from domain_kernel.shared.validators.runtime_type_validation import RuntimeTypeValidation
 from domain_kernel.sources.domain.errors.evidence_unavailable_error import EvidenceUnavailableError
@@ -24,8 +23,19 @@ from domain_kernel.sources.domain.models import (
     RetainedExcerpt,
     SourceRevision,
 )
-from domain_kernel.sources.domain.parsed import ParsedPayload, ParsedTable, ParsedText
-from domain_kernel.sources.domain.parsed_codec import canonical_capture, part_value
+from domain_kernel.sources.domain.normalized_budget import check_retained_expansion
+from domain_kernel.sources.domain.parsed import (
+    ParsedPayload,
+    ParsedSourceOrigin,
+    ParsedTable,
+    ParsedText,
+)
+from domain_kernel.sources.domain.parsed_codec import (
+    canonical_capture,
+    check_capture_parts,
+    check_capture_size,
+    part_value,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
@@ -167,8 +177,16 @@ def resolve_excerpt(
     """Verify the archived citation binding before reopening its stored excerpt."""
     if excerpt.evidence != evidence:
         raise EvidenceUnavailableError
-    if len(CanonicalJson.encode(value=part_value(part=excerpt.part))) > limits.max_expanded_bytes:
-        raise ResourceLimitError(message="Keep the retained excerpt within the configured limit.")
+    if isinstance(evidence.source.origin, ParsedSourceOrigin):
+        check_capture_size(size=evidence.source.byte_length, limits=limits)
+        check_capture_parts(parts=(excerpt.part,), limits=limits)
+        if (
+            len(CanonicalJson.encode(value=part_value(part=excerpt.part)))
+            > evidence.source.byte_length
+        ):
+            raise SourceRevisionMismatchError
+    else:
+        check_retained_expansion(parts=(excerpt.part,), limits=limits)
     return resolved_content(evidence=evidence, part=excerpt.part)
 
 

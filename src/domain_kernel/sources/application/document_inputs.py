@@ -11,13 +11,14 @@ from xml.parsers.expat import ParserCreate
 from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile
 
 from domain_kernel.shared.errors.source_read_error import SourceReadError
-from domain_kernel.sources.application.contracts import CSV, document_kind
+from domain_kernel.sources.application.contracts import CSV, Excel, document_kind
 from domain_kernel.sources.domain.bounds import (
     ARCHIVE_ENTRIES,
     CSV_FIELD_CHARACTERS,
     DOCX_MEMBER_BYTES,
     DOCX_TOTAL_BYTES,
     MAX_COLUMNS,
+    XLSX_ROWS,
     BoundExceededError,
     check_bound,
 )
@@ -224,6 +225,14 @@ def _check_csv(*, text: str, separator: str, limits: ProcessingLimits) -> None:
 def check_payload(*, descriptor: FileDescriptor, content: bytes, limits: ProcessingLimits) -> None:
     """Check approved content inside the stoppable worker, before parser dispatch."""
     kind = document_kind(descriptor=descriptor)
+    if isinstance(descriptor, Excel):
+        if limits.max_table_cells < XLSX_ROWS:
+            _check(
+                path="processing.max_table_cells",
+                observed=descriptor.header_row,
+                maximum=limits.max_table_cells,
+            )
+        _check(path="format.max_rows", observed=descriptor.header_row, maximum=XLSX_ROWS)
     if kind in _OFFICE:
         with ZipFile(BytesIO(content)) as archive:
             names = set(archive.namelist())

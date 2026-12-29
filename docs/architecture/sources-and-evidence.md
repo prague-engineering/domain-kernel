@@ -129,6 +129,21 @@ distinguishes four questions.
    can narrow a capture further. Intake creates no discovery run and makes
    no inference request. An application must explicitly authorize a later use.
 
+Keep the processing selection with the revision. Two selections on identical
+bytes share a revision ID. The revision-only discovery entry point uses the
+latest ingestion for that revision. Replaying a previous receipt leaves the
+newer ingestion in place. Use the original citation for exact evidence and
+the inspected capture for a reader that accepts a capture pin.
+
+An extension must account for every physical page in a full PDF and every
+requested page in a subset. Its full inventory starts at one and has no
+holes. Report a precise unavailable status for a page with no usable content.
+An address marked processed requires corresponding evidence. Omitted addresses
+must remain separate from all selected coverage. A trusted extension remains
+responsible for reporting the true last page. For consecutive `ParsedChunk`
+values on one PDF page, start at zero and allow one separator character
+between chunks. Each physical page has its own offsets.
+
 Open the original `Evidence` with `get_evidence(evidence=citation)`.
 `EvidenceContent.occurrences(text=...)` returns all zero-based character
 offsets in that resolved passage, including overlaps. Resolve an exact row
@@ -165,16 +180,45 @@ disables the SDK parsing timer only. Folder traversal has its own 60-second
 clock. Neither waiting for a slot nor listing spends a document's time.
 A new page or internal retry does not restart the document clock.
 The [supervisor](../../src/domain_kernel/sources/application/deadlines.py)
-accepts exact equality and discards late results.
+samples completion inside the operation, accepts exact equality and discards
+late results. Scheduling delays after completion do not extend elapsed time.
+
+The [native mapper](../../src/domain_kernel/sources/infrastructure/mappers/docling_document_mapper.py)
+counts text, table contents and chunks produced across the converted interval
+before selecting evidence. The SDK also bounds the output of each parser
+independently. File excerpts use normalized UTF-8 bytes on reopening. Count
+shared table headers once per table within a read. Serialization of coordinates
+has a separate storage and transport cost. Statements use canonical source
+bytes and expanded text bytes. Both host-supplied byte checks use the
+canonical payload size. These checks use the active client's settings.
+
+The [SharePoint reader](../../src/domain_kernel/sources/infrastructure/sharepoint_reader.py)
+has a fixed 2 MiB metadata ceiling per response. Configuration inspection
+lists `reader.sharepoint.max_metadata_bytes` when this adapter is installed.
+Descriptor inspection and receipts include it only for that reader. Original
+downloads use `processing.max_source_bytes`.
+
+Use `inspect_limits(operation=project.get_evidence)` to check the active
+settings before resolving a citation. The SDK checks the physical page
+and cell extent of a retained part before returning it. Reopening an
+original also applies the recorded parser's format bounds. A smaller
+allowance can refuse a read without changing the saved receipt.
 
 The [worker](../../src/domain_kernel/sources/infrastructure/parser_process.py)
-owns one terminable parser process and temporary directory. It joins the
-worker before returning its slot. Host cancellation propagates separately
+owns one terminable parser process and temporary directory. The worker
+keeps its pipe open after sending a reply. This lets the parent terminate
+its process group on POSIX while the leader still exists. The parent joins
+the worker before returning its slot. Host cancellation propagates separately
 from `ResourceLimitError`. The process inherits host privileges. The
 [host isolation and retention rules](data-handling.md#provision-local-assets)
 still apply. Extensions must support process spawning. Their declared
 `parse_timeout_seconds` ceiling, if any, remains binding when the SDK
 clock is disabled. See the [clock and cancellation checks](../../tests/integration/sources/test_document_deadlines.py).
+
+The SDK stops a cancelled local traversal between entries and joins outstanding
+blocking reader calls before releasing their slot. A blocked operating system
+call or host credential callback can delay cleanup beyond the listing deadline.
+Use bounded provider, credential and filesystem operations.
 
 A keyed retry compares the active parser identity, options, source guard
 and processing policy before another acquisition. Restore the exact

@@ -210,3 +210,21 @@ async def test_charge_decoded_csv_without_synthetic_parser_directive(tmp_path: P
     assert caught.value.observed == size + 1
     assert caught.value.limit is not None
     assert caught.value.limit.path == "processing.max_expanded_bytes"
+
+
+@pytest.mark.parametrize(
+    ("cap", "row", "dimension"),
+    [(2_000_000, 1_048_577, "format.max_rows"), (12, 13, "processing.max_table_cells")],
+)
+async def test_excel_header_beyond_the_applicable_bound(
+    tmp_path: Path, cap: int, row: int, dimension: str
+) -> None:
+    project = await _project(root=tmp_path, processing=dk.InMemoryProcessing(max_table_cells=cap))
+    _ = (tmp_path / "inputs" / "orders.xlsx").write_bytes(ledger.order_xlsx())
+    descriptor = dk.Excel(path="orders.xlsx", header_row=row)
+    expected = project.inspect_document_limits(document=descriptor)[dimension]
+    with pytest.raises(dk.ResourceLimitError) as failure:
+        _ = await project.ingest_document(document=descriptor)
+    assert failure.value.limit == expected
+    assert failure.value.observed == row
+    assert not (await project.list_sources()).items

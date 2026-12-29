@@ -61,7 +61,10 @@ from domain_kernel.sources.infrastructure.filesystem_store import (
 from domain_kernel.sources.infrastructure.parser_process import ParserProcess
 from domain_kernel.sources.infrastructure.s3_reader import S3ReaderAdapter
 from domain_kernel.sources.infrastructure.s3_store import S3ArtifactStore, S3OriginalStore
-from domain_kernel.sources.infrastructure.sharepoint_reader import SharePointReaderAdapter
+from domain_kernel.sources.infrastructure.sharepoint_reader import (
+    METADATA_BYTES,
+    SharePointReaderAdapter,
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Mapping, Sequence
@@ -270,6 +273,11 @@ def source_runtime(
             _ = parsers.setdefault(name, parser)
     return SourceRuntime(
         document_worker=ParserProcess(),
+        reader_limits={
+            name: METADATA_BYTES
+            for name, reader in readers.items()
+            if isinstance(reader, SharePointReaderAdapter)
+        },
         source_limits=source_limits(
             config=config,
             source=LimitOrigin.TOML

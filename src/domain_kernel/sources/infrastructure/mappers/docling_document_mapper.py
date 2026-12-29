@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING, final
 from domain_kernel.shared.canonical_json import CanonicalJson
 from domain_kernel.shared.errors.source_read_error import SourceReadError
 from domain_kernel.shared.hashing import Hashing
-from domain_kernel.sources.domain.bounds import BoundExceededError
 from domain_kernel.sources.domain.coverage import CoverageStatus, CoverageUnit
 from domain_kernel.sources.domain.parsed import DocumentSpan, ParsedTable, ParsedText
 from domain_kernel.sources.infrastructure.docling.media_item import _MediaItem
@@ -22,7 +21,7 @@ if TYPE_CHECKING:
 
     from docling_core.types.doc.items.key_value import KeyValueItem
 
-    from domain_kernel.sources.domain.models import ProcessingLimits
+    from domain_kernel.sources.domain.normalized_budget import NormalizedBudget
     from domain_kernel.sources.infrastructure.docling.conversion import _Conversion
     from domain_kernel.sources.infrastructure.docling.result import _Result
 
@@ -57,15 +56,10 @@ class DoclingDocumentMapper:
         return status
 
     @staticmethod
-    def _document_table(*, table: _Table, number: int, limits: ProcessingLimits) -> ParsedTable:
+    def _document_table(*, table: _Table, number: int, budget: NormalizedBudget) -> ParsedTable:
         """Map table cells and retain the original page provenance."""
         data = table.data
-        if data.num_rows * data.num_cols > limits.max_table_cells:
-            raise BoundExceededError(
-                path="processing.max_table_cells",
-                observed=data.num_rows * data.num_cols,
-                message="Keep document table cells within the configured limit.",
-            )
+        budget.check_shape(cells=data.num_rows * data.num_cols)
         grid = data.grid
         width = data.num_cols
         header = grid[0] if grid and all(cell.column_header for cell in grid[0]) else ()
@@ -157,13 +151,14 @@ class DoclingDocumentMapper:
     def _parts(  # noqa: C901, PLR0912 - One ordered traversal preserves headings and page attribution.
         *,
         converted: _Conversion,
-        limits: ProcessingLimits,
+        budget: NormalizedBudget,
     ) -> Iterator[ParsedText | ParsedTable | CoverageUnit]:
         """Map document items in provider order with their source positions."""
         from docling_core.types.doc.common.content_layer import ContentLayer  # noqa: PLC0415
         from docling_core.types.doc.items.key_value import KeyValueItem  # noqa: PLC0415
 
         pages: dict[int, list[str]] = {}
+        seen: set[int] = set()
         table_pages: set[int] = set()
         picture_pages: set[int] = set()
         selected = set(converted.selected_pages)
@@ -175,7 +170,12 @@ class DoclingDocumentMapper:
                 if not text:
                     continue
                 page = DoclingDocumentMapper._page(document_item=item)
+                budget.text(value=text)
                 if selected:
+                    if page is not None:
+                        if page in seen:
+                            budget.text(value="\n")
+                        seen.add(page)
                     if (
                         page is not None
                         and page in selected
@@ -197,24 +197,21 @@ class DoclingDocumentMapper:
                 offset += len(text) + 1
             elif isinstance(item, _Table):
                 page = DoclingDocumentMapper._page(document_item=item)
+                table = DoclingDocumentMapper._document_table(
+                    table=item, number=table_number + 1, budget=budget
+                )
+                budget.table(value=table)
                 if selected and (
                     page not in selected or not all(p.page_no in selected for p in item.prov)
                 ):
                     continue
                 table_number += 1
-                if table_number > limits.max_tables:
-                    raise BoundExceededError(
-                        path="processing.max_tables",
-                        observed=table_number,
-                        message="Keep document tables within the configured limit.",
-                    )
                 if page is not None:
                     table_pages.add(page)
-                yield DoclingDocumentMapper._document_table(
-                    table=item, number=table_number, limits=limits
-                )
+                yield table
             elif isinstance(item, KeyValueItem):
                 for part in DoclingDocumentMapper._key_value_parts(item=item):
+                    budget.text(value=part.text)
                     if not selected or (
                         isinstance(part.locator, DocumentSpan) and part.locator.page in selected
                     ):
@@ -240,10 +237,10 @@ class DoclingDocumentMapper:
 
     @staticmethod
     def from_document(
-        *, converted: _Conversion, limits: ProcessingLimits
+        *, converted: _Conversion, budget: NormalizedBudget
     ) -> Iterator[ParsedText | ParsedTable | CoverageUnit]:
         """Map parsed parts and carry empty or deferred coverage when needed."""
-        parts = DoclingDocumentMapper._parts(converted=converted, limits=limits)
+        parts = DoclingDocumentMapper._parts(converted=converted, budget=budget)
         first = next(parts, None)
         if first is not None:
             yield first
@@ -258,7 +255,7 @@ class DoclingDocumentMapper:
 
     @staticmethod
     def from_chunks(
-        *, chunks: Iterable[object], selected_pages: Sequence[int]
+        *, chunks: Iterable[object], selected_pages: Sequence[int], budget: NormalizedBudget
     ) -> Iterator[ParsedText]:
         """Convert native chunks to exact page and item anchors, preserving their order."""
         from docling_core.transforms.chunker.doc_chunk import DocChunk  # noqa: PLC0415 - Optional chunking adapter.
@@ -269,6 +266,7 @@ class DoclingDocumentMapper:
                 raise SourceReadError(message="Docling chunk is missing native source references.")
             if not chunk.text.strip():
                 continue
+            budget.text(value=chunk.text)
             items = chunk.meta.doc_items
             if not items:
                 raise SourceReadError(message="Docling chunk is missing its source document items.")

@@ -138,7 +138,10 @@ def _markdown(*, path: str) -> dk.Document:
     return dk.Document(path=path, kind=dk.DocumentFormat.MD)
 
 
-async def test_path_names_order_and_exclusive_folder_selector(tmp_path: Path) -> None:
+@pytest.mark.parametrize("slots", [None, 1])
+async def test_path_names_order_and_exclusive_folder_selector(
+    tmp_path: Path, slots: int | None
+) -> None:
     root = tmp_path / "inputs" / "Year 26"
     root.mkdir(parents=True)
     for filename in ("Net.Fees.md", "Alpha.md"):
@@ -175,12 +178,17 @@ async def test_path_names_order_and_exclusive_folder_selector(tmp_path: Path) ->
             ),
             dk.SourceInput(source=one, name="copy", display_name="A copy"),
         ],
+        max_concurrent_sources=slots,
     )
+    assert [(item.stage, item.code) for item in batch.failures] == [
+        (dk.IngestionStage.INGESTION, "source_not_found")
+    ], [(item.code, item.message) for item in batch.failures]
     assert [item.input.name for item in batch.successes] == ["fees", "year-26-alpha", "copy"]
     assert batch.items[1] == batch.failures[0]
     assert [item.input.display_name for item in batch.successes] == ["Net.Fees", "27", "A copy"]
     assert batch.successes[0].ingested_source.processing_fingerprint == first.processing_fingerprint
     scanned = await (await client.create_project(name="folder")).ingest_documents(folder=folder)
+    assert not scanned.failures, [(item.code, item.message) for item in scanned.failures]
     assert [item.input.name for item in scanned.successes] == ["year-26-alpha", "year-26-net-fees"]
     _ = (root / "Renamed.md").write_text("New text")
     next_version = await project.ingest_document_revision(
@@ -383,3 +391,134 @@ async def test_attributed_statement_expansion_counts_utf8_prose_only(
     else:
         receipt = await project.ingest_document(document=document, name="order")
         assert (await project.get_evidence(evidence=receipt.evidence[0])).excerpt == "café"
+
+
+@pytest.mark.parametrize(("statement", "extract"), [(True, False), (False, True), (False, False)])
+@pytest.mark.parametrize("dimension", ["max_expanded_bytes", "max_source_bytes"])
+async def test_authored_citations_use_active_canonical_limits(
+    tmp_path: Path, dimension: str, *, statement: bool, extract: bool
+) -> None:
+    text = "café"
+
+    def client(*, maximum: int) -> dk.Client:
+        limits = dk.InMemoryProcessing.model_validate({dimension: maximum})
+        return dk.Client(
+            actor="recorder",
+            config=dk.ClientConfiguration(
+                base_dir=tmp_path,
+                processing=limits,
+                retention=dk.DataRetentionPolicy.confidential().with_changes(
+                    extracted_text=extract, evidence_excerpts=not extract
+                ),
+            ),
+            integrations=dk.ClientIntegrations(
+                parsed_source_providers=[
+                    dk.ParsedSourceProvider(name="ledger", resolver=OfflineResolver())
+                ]
+            ),
+        )
+
+    project = await client(maximum=4096).create_project(name="orders")
+    receipt = await project.ingest_document(
+        document=_authored(statement=statement, text=text), name="order"
+    )
+    size = (
+        len(text.encode())
+        if statement and dimension == "max_expanded_bytes"
+        else receipt.revision.byte_length
+    )
+    (citation,) = receipt.evidence
+    exact = await client(maximum=size).get_project(name="orders")
+    assert (await exact.get_evidence(evidence=citation)).excerpt == text
+    tight = await client(maximum=size - 1).get_project(name="orders")
+    with pytest.raises(dk.ResourceLimitError) as failure:
+        _ = await tight.get_evidence(evidence=citation)
+    assert failure.value.limit is not None
+    assert failure.value.limit.path == f"processing.{dimension}"
+    assert failure.value.limit.operation == "get_evidence"
+    assert failure.value.limit.effective == size - 1
+    assert failure.value.observed == size
+    assert (await exact.get_evidence(evidence=citation)).excerpt == text
+
+
+@pytest.mark.parametrize("dimension", ["max_pages", "max_table_cells"])
+async def test_retained_host_excerpt_respects_active_shape(tmp_path: Path, dimension: str) -> None:
+    original = _authored(statement=False, text=_ORDER)
+    assert isinstance(original, dk.ParsedSource)
+    size = 4
+    part = (
+        dk.ParsedText(text="A", locator=dk.DocumentSpan(page=size, start=0, end=1))
+        if dimension == "max_pages"
+        else dk.ParsedTable(
+            name="orders",
+            columns=("Order", "Amount"),
+            rows=(("B", "€420"),),
+            locator=dk.CellRange(sheet="orders", cells="A1:B2"),
+        )
+    )
+
+    def host(*, maximum: int) -> dk.Client:
+        return dk.Client(
+            config=dk.ClientConfiguration(
+                base_dir=tmp_path,
+                processing=dk.InMemoryProcessing.model_validate({dimension: maximum}),
+                retention=dk.DataRetentionPolicy.confidential().with_changes(
+                    extracted_text=False, evidence_excerpts=True
+                ),
+            ),
+            integrations=dk.ClientIntegrations(
+                parsed_source_providers=[
+                    dk.ParsedSourceProvider(name="ledger", resolver=OfflineResolver())
+                ]
+            ),
+        )
+
+    project = await host(maximum=size).create_project(name="orders")
+    receipt = await project.ingest_document(
+        document=dk.ParsedSource(origin=original.origin, parts=(part,)), name="order"
+    )
+    (citation,) = receipt.evidence
+    tight = await host(maximum=size - 1).get_project(name="orders")
+    with pytest.raises(dk.ResourceLimitError) as failure:
+        _ = await tight.get_evidence(evidence=citation)
+    assert (
+        failure.value.limit
+        == dk.inspect_limits(operation=tight.get_evidence)[f"processing.{dimension}"]
+    )
+    assert failure.value.observed == size
+    reopened = await host(maximum=size).get_project(name="orders")
+    assert (await reopened.get_evidence(evidence=citation)).part == part
+
+
+async def test_batch_preserves_per_item_permission_refusal(tmp_path: Path) -> None:
+    class FilesOnly:
+        def allows(self, *, access: dk.DataAccess) -> bool:
+            return access.category is not dk.DataCategory.STATEMENT
+
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    _ = (inputs / "legal.md").write_bytes(b"Order")
+    client = dk.Client(
+        config=dk.ClientConfiguration(
+            base_dir=tmp_path, readers=[dk.FilesystemReader(name="inputs", root="inputs")]
+        ),
+        integrations=dk.ClientIntegrations(
+            data_authority=FilesOnly(), format_parsers={"document": TextParser()}
+        ),
+    )
+    project = await client.create_project(name="orders")
+    statement_text = "unretained statement"
+    statement = dk.SourceInput(
+        source=_authored(statement=True, text=statement_text), name="restricted"
+    )
+    batch = await project.ingest_documents(
+        documents=[statement, _markdown(path="legal.md")], max_concurrent_sources=1
+    )
+    (failure,) = batch.failures
+    (acquired,) = batch.successes
+    assert batch.items == (failure, acquired)
+    assert failure.code == "retention_denied"
+    assert statement_text not in failure.message
+    assert acquired.input.name == "legal"
+    reopened = await client.get_project(name="orders")
+    assert [s.name for s in (await reopened.list_sources()).items] == ["legal"]

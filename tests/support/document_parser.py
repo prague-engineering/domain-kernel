@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import os
+import tempfile
+import time
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import domain_kernel as dk
+from development.public_api import document_ledger as ledger
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -34,3 +39,42 @@ class TextParser:
                 _ = journal.write(self.parser_version + "\n")
         text = content.stream.read().decode()
         yield dk.ParsedText(text=text, locator=dk.DocumentSpan(start=0, end=len(text)))
+
+
+def office_input(*, inputs: Path, excel: bool, revised: bool = False) -> dk.Excel | dk.Word:
+    """Replace the marked amount without changing the address or the Office profile."""
+    if excel:
+        rows = (*ledger.ROWS[:2], ("B", "€480"), ledger.ROWS[3]) if revised else ledger.ROWS
+        _ = (inputs / "orders.xlsx").write_bytes(ledger.order_xlsx(rows=rows))
+        return dk.Excel(path="orders.xlsx")
+    content = ledger.order_docx(text="Order total €480" if revised else ledger.DUPLICATE)
+    _ = (inputs / "orders.docx").write_bytes(content)
+    return dk.Word(path="orders.docx")
+
+
+@dataclass(frozen=True, kw_only=True)
+class ObservedOfficeParser:
+    """Count native conversions and optionally pause after their first actual output."""
+
+    counter: Path
+    parser_version: str
+    parser_id: str = "observed-office"
+
+    def parse(
+        self,
+        *,
+        content: dk.AcquiredSource,
+        descriptor: dk.FileDescriptor,
+        limits: dk.ProcessingLimits,
+    ) -> Iterator[dk.ParsedText | dk.ParsedTable | dk.CoverageUnit]:
+        """Run the same hierarchical parser used by the installed consumer."""
+        parser = dk.DoclingParser.for_discovery(chunking="hierarchical")
+        with self.counter.open("a", encoding="utf-8") as journal:
+            _ = journal.write(self.parser_version + "\n")
+        for part in parser.parse(content=content, descriptor=descriptor, limits=limits):
+            yield part
+            if (self.counter.parent / "hold").exists():
+                scratch = tempfile.gettempdir()
+                _ = (self.counter.parent / "active").write_text(f"{os.getpid()}|{scratch}")
+                time.sleep(120)
+                raise AssertionError("The host should have stopped the parser.")

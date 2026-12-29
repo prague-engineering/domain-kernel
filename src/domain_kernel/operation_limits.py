@@ -110,6 +110,7 @@ def inspect_limits(*, operation: object, **options: int | OntologyLimits | None)
                 Project.ingest_document,
                 Project.ingest_document_revision,
                 Project.ingest_documents,
+                Project.get_evidence,
             )
         )
     ):

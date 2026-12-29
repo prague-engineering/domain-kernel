@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import multiprocessing
 import os
 import pickle
@@ -16,6 +15,7 @@ from domain_kernel.shared.domain.codecs.record_codec import RecordCodec
 from domain_kernel.shared.errors.missing_capability_error import MissingCapabilityError
 from domain_kernel.shared.errors.resource_limit_error import ResourceLimitError
 from domain_kernel.shared.errors.source_read_error import SourceReadError
+from domain_kernel.sources.application.deadlines import run_blocking
 from domain_kernel.sources.application.document_parsing import NormalizedFile, normalize_document
 from domain_kernel.sources.domain.bounds import MAX_REPLY_BYTES, BoundExceededError, check_bound
 
@@ -97,6 +97,11 @@ def _worker(*, job: DocumentJob, channel: _Transport, directory: str) -> None:
             os.environ[key] = directory
         content = channel.recv_bytes(maxlength=job.limits.max_source_bytes)
         channel.send_bytes(_reply(job=job, content=content))
+        # Keep the group leader alive until the parent stops the group. Exiting on
+        # send can make a concurrent group shutdown fail even after a valid reply.
+        # The pipe also closes if the parent exits without collecting its worker.
+        with suppress(EOFError):
+            _ = channel.recv_bytes(maxlength=0)
     finally:
         channel.close()
 
@@ -133,16 +138,37 @@ def _decode(*, reply: bytes) -> NormalizedFile:
     )
 
 
-def _stop(*, process: BaseProcess) -> None:
-    if process.pid is None:
-        return
-    if os.name == "posix":
-        with suppress(ProcessLookupError):
-            os.killpg(process.pid, signal.SIGKILL)
+def _kill_worker(*, process: BaseProcess) -> None:
     if process.is_alive():
         with suppress(ProcessLookupError):
             process.kill()
-    process.join()
+
+
+def _stop(*, process: BaseProcess) -> None:
+    pid = process.pid
+    if pid is None:
+        return
+    try:
+        if os.name == "posix":
+            with suppress(ProcessLookupError):
+                if os.getpgid(pid) == pid:
+                    os.killpg(pid, signal.SIGKILL)
+    except OSError:
+        raise MissingCapabilityError(
+            message="Allow parser process group cleanup before retrying this document."
+        ) from None
+    finally:
+        # Cancellation may precede setsid, or the host may deny group cleanup.
+        _kill_worker(process=process)
+
+
+def _reap(*, process: BaseProcess, dispatched: bool) -> None:
+    if process.pid is not None:
+        if not dispatched:
+            # A cancelled start can finish before the parent resumes. No input has
+            # crossed the pipe, so only the newly spawned child needs termination.
+            _kill_worker(process=process)
+        process.join()
     process.close()
 
 
@@ -170,21 +196,21 @@ class ParserProcess:
                 target=_worker,
                 kwargs={"job": job, "channel": child, "directory": directory},
             )
+            dispatched = False
             try:
-                process.start()
+                await run_blocking(call=process.start)
                 child.close()
-                exchange = asyncio.create_task(
-                    asyncio.to_thread(_exchange, channel=parent, content=content)
+                dispatched = True
+                reply = await run_blocking(
+                    call=lambda: _exchange(channel=parent, content=content),
+                    stop=lambda: _stop(process=process),
                 )
-                try:
-                    reply = await asyncio.shield(exchange)
-                finally:
-                    _stop(process=process)
-                    while not exchange.done():
-                        with suppress(asyncio.CancelledError, Exception):
-                            _ = await asyncio.shield(exchange)
-                    if not exchange.cancelled():
-                        _ = exchange.exception()
             except (OSError, EOFError, RuntimeError):
+                if dispatched:
+                    raise MissingCapabilityError(
+                        message="Check that the local parser worker can return a bounded reply."
+                    ) from None
                 raise MissingCapabilityError(message=_INCAPABLE) from None
+            finally:
+                await run_blocking(call=lambda: _reap(process=process, dispatched=dispatched))
             return _decode(reply=reply)

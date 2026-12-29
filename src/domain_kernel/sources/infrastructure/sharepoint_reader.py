@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 from contextlib import aclosing, asynccontextmanager
 from datetime import UTC, datetime
 from http import HTTPStatus
@@ -12,15 +11,16 @@ from urllib.parse import quote, urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from domain_kernel.limits import LimitConstraint, LimitOrigin, LimitRecord
 from domain_kernel.shared.application.results.page import Page
 from domain_kernel.shared.domain.validators.path_validation import PathValidation
 from domain_kernel.shared.errors.missing_capability_error import MissingCapabilityError
-from domain_kernel.shared.errors.resource_limit_error import ResourceLimitError
 from domain_kernel.shared.errors.source_read_error import SourceReadError
 from domain_kernel.shared.hashing import Hashing
 from domain_kernel.sources.application.contracts import ReaderLocation, SourceEntry, SourceEntryKind
+from domain_kernel.sources.application.deadlines import run_blocking
 from domain_kernel.sources.application.ports import AcquiredSource, SourceBuffer, SourceReader
-from domain_kernel.sources.domain.bounds import BoundExceededError
+from domain_kernel.sources.domain.bounds import BoundExceededError, check_bound
 from domain_kernel.sources.domain.errors.source_revision_mismatch_error import (
     SourceRevisionMismatchError,
 )
@@ -51,6 +51,15 @@ if TYPE_CHECKING:
 _GRAPH = "https://graph.microsoft.com"
 _SCOPE = _GRAPH + "/.default"
 _METADATA_LIMIT = 2 * 1024 * 1024
+_METADATA_PATH = "reader.sharepoint.max_metadata_bytes"
+METADATA_BYTES = LimitRecord(
+    path=_METADATA_PATH,
+    operation="ingest_sources",
+    unit="bytes",
+    configured=_METADATA_LIMIT,
+    origin=LimitOrigin.READER,
+    constraints=(LimitConstraint(path=_METADATA_PATH, value=_METADATA_LIMIT),),
+)
 _MAX_ITEM_ID_LENGTH = 1024
 _FIELDS = "id,name,eTag,size,file,folder,remoteItem,webUrl,parentReference"
 _NONPUBLIC = frozenset({"localhost"})
@@ -95,21 +104,25 @@ def _header(*, response: Response, name: str) -> str | None:
     return next((value for key, value in response.headers.items() if key == name), None)
 
 
-async def _read(*, response: Response, limit: int) -> bytes:
-    length = _header(response=response, name="content-length")
-    if length is not None and not length.isdecimal():
-        raise SourceReadError(message="Require a valid SharePoint response length.")
-    if length is not None and int(length) > limit:
-        raise ResourceLimitError(
-            message="Select a SharePoint response within the byte limit.", observed=int(length)
+async def _read(*, response: Response, limit: int, metadata: bool) -> bytes:
+    def check(*, size: int) -> None:
+        check_bound(
+            path=_METADATA_PATH if metadata else "processing.max_source_bytes",
+            observed=size,
+            maximum=limit,
+            message="Select a smaller SharePoint metadata response."
+            if metadata
+            else "Select a SharePoint document within the byte limit.",
         )
+
+    length = _header(response=response, name="content-length")
+    if length is not None:
+        if not length.isdecimal():
+            raise SourceReadError(message="Require a valid SharePoint response length.")
+        check(size=int(length))
     payload = bytearray()
     async for chunk in response.aiter_bytes(chunk_size=65_536):
-        if len(payload) + len(chunk) > limit:
-            raise ResourceLimitError(
-                message="Select a SharePoint response within the byte limit.",
-                observed=len(payload) + len(chunk),
-            )
+        check(size=len(payload) + len(chunk))
         payload.extend(chunk)
     return bytes(payload)
 
@@ -182,16 +195,10 @@ async def _request(  # noqa: PLR0913 - Bind the exact URL, auth and resource lim
                 return b"", redirect
             if response.status_code != HTTPStatus.OK:
                 raise _GraphRequestError(status=response.status_code)
-            try:
-                return await _read(response=response, limit=limit), None
-            except ResourceLimitError as error:
-                if allow_redirect or token is None:
-                    raise BoundExceededError(
-                        path="processing.max_source_bytes",
-                        observed=error.observed if isinstance(error.observed, int) else None,
-                        message="Select a SharePoint document within the byte limit.",
-                    ) from None
-                raise
+            payload = await _read(
+                response=response, limit=limit, metadata=not allow_redirect and token is not None
+            )
+            return payload, None
     except TransportError:
         raise SourceReadError(
             message="Retry the bounded request to the configured SharePoint service.",
@@ -305,7 +312,7 @@ class SharePointReaderAdapter(SourceReader):
         binding = listing_binding(scope=self._scope, location=location, limits=limits, limit=limit)
         continuation = read_continuation(cursor=cursor, binding=binding)
         token = (
-            await asyncio.to_thread(self._credentials.get_token, scope=_SCOPE)
+            await run_blocking(call=lambda: self._credentials.get_token(scope=_SCOPE))
         ).get_secret_value()
         async with self._connection() as connection:
             folder = self._config.root_item_id
@@ -434,7 +441,7 @@ class SharePointReaderAdapter(SourceReader):
         ):
             raise SourceRevisionMismatchError
         token = (
-            await asyncio.to_thread(self._credentials.get_token, scope=_SCOPE)
+            await run_blocking(call=lambda: self._credentials.get_token(scope=_SCOPE))
         ).get_secret_value()
         try:
             async with self._connection() as connection:

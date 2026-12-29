@@ -12,16 +12,13 @@ from domain_kernel._composition import (
     source_runtime,
     transaction_resources,
 )
-from domain_kernel._configuration_limits import source_limits
 from domain_kernel._gateway_binding import bind_gateway
 from domain_kernel._settings import load_settings
 from domain_kernel.configuration import FilesystemReader
-from domain_kernel.diagnostics import ConfigurationSource
 from domain_kernel.discovery.application.settings.extraction_settings import ExtractionSettings
 from domain_kernel.discovery.infrastructure.workspace_inference_access import (
     WorkspaceInferenceAccess,
 )
-from domain_kernel.limits import LimitOrigin
 from domain_kernel.modeling.application.validation import CompositeModelValidator
 from domain_kernel.modeling.domain.snapshots import PublicationRules
 from domain_kernel.project import Project
@@ -78,12 +75,6 @@ class Client:
             actor=self._principal.actor,
             settings=self._settings,
             integrations=self._integrations,
-        )
-        self._source_limits = source_limits(
-            config=config_value,
-            source=LimitOrigin.TOML
-            if self._settings.configuration_source is ConfigurationSource.TOML
-            else LimitOrigin.PYTHON,
         )
         gateway = self._settings.configuration.model_gateway
         policy = self._settings.configuration.inference
@@ -169,7 +160,7 @@ class Client:
             publication_rules=self._publication_rules,
             principal=self._principal,
             source_runtime=self._source_runtime,
-            source_limits=self._source_limits,
+            source_limits=self._source_runtime.source_limits,
             extraction_settings=self._extraction_settings,
             similarity_scorer=self._integrations.similarity_scorer,
             artifact_destinations=self._artifact_destinations,
@@ -186,7 +177,7 @@ class Client:
             publication_rules=self._publication_rules,
             principal=self._principal,
             source_runtime=self._source_runtime,
-            source_limits=self._source_limits,
+            source_limits=self._source_runtime.source_limits,
             extraction_settings=self._extraction_settings,
             similarity_scorer=self._integrations.similarity_scorer,
             artifact_destinations=self._artifact_destinations,

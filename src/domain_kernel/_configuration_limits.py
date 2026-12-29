@@ -77,11 +77,15 @@ def source_limits(*, config: ClientConfiguration, source: LimitOrigin) -> LimitR
 
 
 def configuration_limits(
-    *, config: ClientConfiguration, source: LimitOrigin, gateway_limits: tuple[LimitRecord, ...]
+    *,
+    config: ClientConfiguration,
+    source: LimitOrigin,
+    sources: LimitReport,
+    gateway_limits: tuple[LimitRecord, ...],
 ) -> LimitReport:
     """Capture client settings, then add coordinated scopes without fabricating a run clock."""
     records = [
-        *source_limits(config=config, source=source),
+        *sources,
         *_settings(
             group=config.inference, prefix="inference", source=source, gateway_limits=gateway_limits
         ),

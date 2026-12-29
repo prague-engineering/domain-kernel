@@ -2,21 +2,21 @@
 
 from __future__ import annotations
 
+import asyncio
+import os
 import sqlite3
-from contextlib import closing
+from contextlib import closing, suppress
 from hashlib import sha256
-from typing import TYPE_CHECKING
+from pathlib import Path
 
 import pytest
 
 import domain_kernel as dk
+from development.public_api import document_ledger as ledger
 from domain_kernel.shared.domain.codecs.record_codec import RecordCodec
+from domain_kernel.sources.application import deadlines
 from domain_kernel.sources.infrastructure.sqlite_sources import SQLiteSources
-from tests.support.document_parser import TextParser
-
-if TYPE_CHECKING:
-    from pathlib import Path
-
+from tests.support.document_parser import ObservedOfficeParser, TextParser, office_input
 
 pytestmark = [
     pytest.mark.integration,
@@ -198,3 +198,202 @@ async def test_existing_source_receipts_round_trip_without_new_keys(tmp_path: Pa
         await reopened.ingest_source(source=source, name="legacy", idempotency_key="prior")
         == legacy
     )
+
+
+@pytest.mark.parametrize(
+    ("extracted", "excerpts"), [(False, False), (True, False), (False, True), (True, True)]
+)
+async def test_retention_uses_normalized_bytes_without_locator_overhead(
+    tmp_path: Path, *, extracted: bool, excerpts: bool
+) -> None:
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    doc = inputs / "total.md"
+    _ = doc.write_text("€")
+    limit = len(doc.read_bytes())
+    policy = dk.DataRetentionPolicy.confidential().with_changes(
+        extracted_text=extracted, evidence_excerpts=excerpts
+    )
+
+    def host(*, size: int, source_limit: int = limit) -> dk.Client:
+        return dk.Client(
+            config=dk.ClientConfiguration(
+                base_dir=tmp_path,
+                readers=[dk.FilesystemReader(name="inputs", root="inputs")],
+                retention=policy,
+                processing=dk.InMemoryProcessing(
+                    max_expanded_bytes=size, max_source_bytes=source_limit
+                ),
+            ),
+            integrations=dk.ClientIntegrations(format_parsers={"document": TextParser()}),
+        )
+
+    project = await host(size=limit).create_project(name="orders")
+    receipt = await project.ingest_document(
+        document=dk.Document(kind=dk.DocumentFormat.MD, path=doc.name)
+    )
+    if extracted or excerpts:
+        doc.unlink()
+    reopened = await host(size=limit).get_project(name="orders")
+    (citation,) = receipt.evidence
+    assert (await reopened.get_evidence(evidence=citation)).excerpt == "€"
+    reduced = await host(size=limit - 1).get_project(name="orders")
+    with pytest.raises(dk.ResourceLimitError) as refusal:
+        _ = await reduced.get_evidence(evidence=citation)
+    assert refusal.value.limit is not None
+    assert refusal.value.limit.path == "processing.max_expanded_bytes"
+    assert refusal.value.limit.operation == "get_evidence"
+    assert (
+        refusal.value.limit
+        == dk.inspect_limits(operation=reduced.get_evidence)["processing.max_expanded_bytes"]
+    )
+    assert refusal.value.limit.effective == limit - 1
+    assert refusal.value.observed == limit
+    if not extracted and not excerpts:
+        narrow = await host(size=limit, source_limit=limit - 1).get_project(name="orders")
+        with pytest.raises(dk.ResourceLimitError) as original:
+            _ = await narrow.get_evidence(evidence=citation)
+        assert original.value.limit is not None
+        assert original.value.limit.path == "processing.max_source_bytes"
+        assert original.value.limit.operation == "get_evidence"
+        assert original.value.limit.configured == limit - 1
+        assert original.value.observed == limit
+    assert (await reopened.get_evidence(evidence=citation)).excerpt == "€"
+
+
+@pytest.mark.parametrize("extract", [False, True])
+async def test_exact_input_csv_preserves_all_retained_row_values(
+    tmp_path: Path, *, extract: bool
+) -> None:
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    original = inputs / "rows.csv"
+    size = original.write_bytes(ledger.CSV)
+    cfg = dk.ClientConfiguration(
+        base_dir=tmp_path,
+        readers=[dk.FilesystemReader(name="inputs", root="inputs")],
+        processing=dk.InMemoryProcessing(max_source_bytes=size, max_expanded_bytes=size),
+        retention=dk.DataRetentionPolicy.confidential().with_changes(
+            extracted_text=extract, evidence_excerpts=not extract
+        ),
+    )
+    integrations = dk.ClientIntegrations(
+        format_parsers={"csv": dk.DoclingParser.for_discovery(chunking="hierarchical")}
+    )
+    project = await dk.Client(config=cfg, integrations=integrations).create_project(name="orders")
+    first = await project.ingest_document(document=dk.CSV(path=original.name))
+    original.unlink()
+    reopened = await dk.Client(config=cfg, integrations=integrations).get_project(name="orders")
+    values = (("A", "€420"), ("B", "€420"), ("C", "€42"))
+    for number, (citation, (order, amount)) in enumerate(
+        zip(first.evidence, values, strict=True), start=2
+    ):
+        actual = await reopened.get_evidence(evidence=citation)
+        assert actual.cell(locator=dk.CellRange(sheet="csv", cells=f"A{number}")) == order
+        assert actual.cell(locator=dk.CellRange(sheet="csv", cells=f"B{number}")) == amount
+
+
+def _office_client(*, root: Path) -> dk.Client:
+    parser = ObservedOfficeParser(counter=root / "parses", parser_version="1")
+    return dk.Client(
+        config=dk.ClientConfiguration(
+            base_dir=root,
+            readers=[dk.FilesystemReader(name="inputs", root="inputs")],
+            processing=dk.InMemoryProcessing(max_concurrent_sources=1),
+            retention=dk.DataRetentionPolicy(extracted_text=True),
+        ),
+        integrations=dk.ClientIntegrations(format_parsers={"word": parser, "excel": parser}),
+    )
+
+
+async def _interrupt_office(
+    *, root: Path, project: dk.Project, current: dk.Source, document: dk.Excel | dk.Word
+) -> None:
+    hold = root / "hold"
+    hold.touch()
+    marker = root / "active"
+    task = asyncio.create_task(
+        project.ingest_document_revision(source=current, document=document, idempotency_key="new")
+    )
+    try:
+        async with asyncio.timeout(60):
+            while not marker.exists() or not marker.read_text():
+                if task.done():
+                    _ = await task
+                    pytest.fail("The parser did not pause after its first native part.")
+                await asyncio.sleep(0.01)
+        pid, scratch = marker.read_text().split("|")
+        assert await asyncio.to_thread(Path(scratch).is_dir)
+    finally:
+        _ = task.cancel()
+        with suppress(asyncio.CancelledError):
+            _ = await task
+        hold.unlink()
+    assert task.cancelled()
+    assert not await asyncio.to_thread(Path(scratch).exists)
+    if os.name == "posix":
+        with pytest.raises(ProcessLookupError):
+            os.kill(int(pid), 0)
+
+
+async def _verify_office_amount(
+    *, project: dk.Project, receipt: dk.IngestedSource, excel: bool, amount: str
+) -> None:
+    second = receipt.evidence[1]
+    content = await project.get_evidence(evidence=second)
+    if excel:
+        assert second.locator == dk.CellRange(sheet="Orders", cells="A3:B3")
+        assert content.cell(locator=dk.CellRange(sheet="Orders", cells="A3")) == "B"
+        assert content.cell(locator=dk.CellRange(sheet="Orders", cells="B3")) == amount
+    else:
+        text = f"Order total {amount}"
+        assert isinstance(second.locator, dk.DocumentSpan)
+        assert second.locator.start == len(text) + 1
+        assert content.excerpt == text
+
+
+@pytest.mark.parametrize("excel", [False, True], ids=["word", "excel"])
+async def test_office_prior_evidence_survives_timeout_interruption_and_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, excel: bool
+) -> None:
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    original = office_input(inputs=inputs, excel=excel)
+    project = await _office_client(root=tmp_path).create_project(name="orders")
+    with monkeypatch.context() as clock:
+        ticks = iter((0, 300_000_000_000, 0, 300_001_000_000))
+        clock.setattr(deadlines, "monotonic_ns", lambda: next(ticks))
+        first = await project.ingest_document(document=original, idempotency_key="prior")
+        current = await project.get_source(source_id=first.source_id)
+        revised = office_input(inputs=inputs, excel=excel, revised=True)
+        with pytest.raises(dk.ResourceLimitError) as timeout:
+            _ = await project.ingest_document_revision(
+                source=current, document=revised, idempotency_key="new"
+            )
+        assert timeout.value.limit is not None
+        assert timeout.value.limit.path == "processing.parse_timeout_seconds"
+        assert timeout.value.observed == pytest.approx(300.001)
+    prior = (1, 1, 1, 0, 0)
+    assert _inventory(root=tmp_path) == prior
+    await _interrupt_office(root=tmp_path, project=project, current=current, document=revised)
+    assert _inventory(root=tmp_path) == prior
+    with monkeypatch.context() as injection:
+        injection.setattr(SQLiteSources, "add_result", _interrupt)
+        with pytest.raises(RuntimeError, match="interrupted"):
+            _ = await project.ingest_document_revision(
+                source=current, document=revised, idempotency_key="new"
+            )
+    assert _inventory(root=tmp_path) == prior
+    reopened = await _office_client(root=tmp_path).get_project(name="orders")
+    assert await reopened.get_source(source_id=first.source_id) == current
+    await _verify_office_amount(project=reopened, receipt=first, excel=excel, amount="€420")
+    recovered = await reopened.ingest_document_revision(
+        source=current, document=revised, idempotency_key="new"
+    )
+    assert recovered.revision_id != first.revision_id
+    assert _inventory(root=tmp_path) == (2, 2, 2, 0, 0)
+    (inputs / revised.resolved_location().path).unlink()
+    final = await _office_client(root=tmp_path).get_project(name="orders")
+    await _verify_office_amount(project=final, receipt=first, excel=excel, amount="€420")
+    await _verify_office_amount(project=final, receipt=recovered, excel=excel, amount="€480")
+    assert (tmp_path / "parses").read_text().splitlines() == ["1"] * 5

@@ -154,6 +154,17 @@ These include unselected sheets and page gaps. A long excluded tail uses
 one external key of the form `pdf/pages/1001-2300`. Completion of a
 selection makes no claim about omitted input. No model is called.
 
+Save the exact citation if you need to reopen a selected passage. Two
+selections on the same bytes can share a revision. Passing only the revision
+to discovery can select a later, wider capture. Replaying the earlier key
+returns its receipt and leaves the newer capture in place.
+
+For an existing citation, inspect `dk.inspect_limits(operation=project.get_evidence)`.
+The current settings bound the read, even when the SDK has kept the text
+or a single excerpt. A read refusal leaves the original citation intact.
+If the host denies parser cleanup, restore its ability to stop and collect
+its own workers before retrying.
+
 ### Recover from a timeout
 
 The SDK starts one monotonic clock per document after the processing slot
@@ -211,6 +222,7 @@ to preserve the original guard.
 | Idempotency conflict | Restore the original descriptor, actor, parser version and policy for a replay. Reacquire intentionally with a fresh key for changed pins. |
 | Unsupported link, path, archive, format or encoding | Place a reviewed regular file under the approved root. Export a supported digital structure without external or embedded content. |
 | Failed listing or folder ceiling | Inspect `source_selection`, narrow the selection or reduce the tree. A retry can list again only until the first complete manifest commits. |
+| SharePoint metadata over 2 MiB | Check `reader.sharepoint.max_metadata_bytes`. Narrow the folder or select the file directly. Increasing the document byte limit leaves this fixed reader ceiling in place. |
 | Byte, page, cell, table or transport ceiling | Inspect `limit` and `observed` on the error or item. Reduce that dimension. The tightest known format or parser ceiling still controls. |
 | Missing dependency, unapproved asset or incompatible parser | Verify the extra and approved local files. Restore the exact profile before retrying. |
 | Incomplete coverage or inaccessible content | Locate the affected units. Restore the authorized original or resolver, or acquire a corrected revision. Preserve prior citations. |
@@ -249,8 +261,13 @@ The host supplies a stable `parser_id`, `parser_version`, configuration
 and any independent `parse_timeout_seconds` ceiling. Extensions receive
 the configured SDK value in `limits.parse_timeout_seconds`. They must
 respect limits inside their own libraries and report physical positions
-and unavailable portions accurately. Avoid process-local state, background
-services and detached children.
+and unavailable portions accurately. Report all physical pages for a full
+PDF, even empty pages. Keep processed and omitted positions disjoint. Avoid
+process-local state, background services and detached children.
+
+Set finite timeouts on blocking provider calls and bound access to the
+filesystem. A cancelled operation keeps its slot until its reader releases
+the outstanding work. Cleanup can take longer than the listing deadline.
 
 The SDK owns a cancellable process and its scratch directory. The host
 must isolate untrusted files, deny unapproved filesystem and network

@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 import domain_kernel as dk
+from development.public_api import document_ledger as ledger
 from domain_kernel.configuration import FilesystemReader
 
 if TYPE_CHECKING:
@@ -36,6 +37,7 @@ class _Meter:
     dimension: str
     count: int
     log: Path
+    status: dk.CoverageStatus | None = None
     parser_id: str = "meter"
     parser_version: str = "1"
 
@@ -45,12 +47,18 @@ class _Meter:
         content: dk.AcquiredSource,
         descriptor: dk.FileDescriptor,
         limits: dk.ProcessingLimits,
-    ) -> Iterator[dk.ParsedText | dk.ParsedTable]:
+    ) -> Iterator[dk.ParsedText | dk.ParsedTable | dk.CoverageUnit]:
         assert descriptor.format == "document"
         assert limits.parse_timeout_seconds is None
         raw = content.stream.read()
         _ = self.log.write_text(sha256(raw).hexdigest())
-        if self.dimension in ("max_tables", "max_table_cells"):
+        if self.status is not None:
+            yield dk.ParsedText(text="x", locator=dk.DocumentSpan(start=0, end=1))
+            yield dk.CoverageUnit(
+                locator=dk.DocumentSpan(start=0, end=1, section="€" * self.count),
+                status=self.status,
+            )
+        elif self.dimension in ("max_tables", "max_table_cells"):
             for index in range(self.count if self.dimension == "max_tables" else 1):
                 rows = self.count - 1 if self.dimension == "max_table_cells" else 1
                 yield dk.ParsedTable(
@@ -76,11 +84,16 @@ class _Meter:
 
 
 @pytest.mark.parametrize("size", [511, 512, 513])
-async def test_exact_section_character_cap(tmp_path: Path, size: int) -> None:
+@pytest.mark.parametrize("status", [None, dk.CoverageStatus.UNREADABLE, dk.CoverageStatus.OMITTED])
+async def test_exact_section_character_cap(
+    tmp_path: Path, size: int, status: dk.CoverageStatus | None
+) -> None:
     root = tmp_path / "inputs"
     root.mkdir()
     _ = (root / "orders.md").write_text("Order")
-    parser = _Meter(dimension="max_section_characters", count=size, log=tmp_path / "parser")
+    parser = _Meter(
+        dimension="max_section_characters", count=size, log=tmp_path / "parser", status=status
+    )
     project = await dk.Client(
         config=dk.ClientConfiguration(
             base_dir=tmp_path,
@@ -101,7 +114,14 @@ async def test_exact_section_character_cap(tmp_path: Path, size: int) -> None:
         assert limit.explanation in str(caught.value)
     else:
         receipt = await project.ingest_document(document=document)
-        assert receipt.evidence[0].locator == dk.DocumentSpan(start=0, end=1, section="€" * size)
+        position = dk.DocumentSpan(start=0, end=1, section="€" * size)
+        assert receipt.intake is not None
+        if status is None:
+            assert receipt.evidence[0].locator == position
+        elif status is dk.CoverageStatus.OMITTED:
+            assert receipt.intake.omitted == (position,)
+        else:
+            assert dk.CoverageUnit(locator=position, status=status) in receipt.intake.coverage
 
 
 @pytest.mark.parametrize("dimension", _DIMENSIONS)
@@ -152,6 +172,50 @@ async def test_exact_independent_processing_bounds(
         assert not log.exists()
     else:
         assert log.read_text() == sha256(raw).hexdigest()
+
+
+@pytest.mark.parametrize("extract", [False, True])
+async def test_retained_file_rechecks_physical_page_before_read(
+    tmp_path: Path, *, extract: bool
+) -> None:
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    path = inputs / "report.md"
+    _ = path.write_text("A")
+
+    def client(*, maximum: int) -> dk.Client:
+        return dk.Client(
+            config=dk.ClientConfiguration(
+                base_dir=tmp_path,
+                readers=[FilesystemReader(name="inputs", root="inputs")],
+                processing=dk.InMemoryProcessing(max_pages=maximum, parse_timeout_seconds=None),
+                retention=dk.DataRetentionPolicy.confidential().with_changes(
+                    extracted_text=extract, evidence_excerpts=not extract
+                ),
+            ),
+            integrations=dk.ClientIntegrations(
+                format_parsers={
+                    "document": _Meter(dimension="max_pages", count=_CAP, log=tmp_path / "log")
+                }
+            ),
+        )
+
+    project = await client(maximum=_CAP).create_project(name="orders")
+    receipt = await project.ingest_document(
+        document=dk.Document(path=path.name, kind=dk.DocumentFormat.MD)
+    )
+    (citation,) = receipt.evidence
+    path.unlink()
+    tight = await client(maximum=_CAP - 1).get_project(name="orders")
+    with pytest.raises(dk.ResourceLimitError) as failure:
+        _ = await tight.get_evidence(evidence=citation)
+    assert (
+        failure.value.limit
+        == dk.inspect_limits(operation=tight.get_evidence)["processing.max_pages"]
+    )
+    assert failure.value.observed == _CAP
+    reopened = await client(maximum=_CAP).get_project(name="orders")
+    assert (await reopened.get_evidence(evidence=citation)).excerpt == "x"
 
 
 @pytest.mark.parametrize("count", [_CAP - 1, _CAP, _CAP + 1])
@@ -418,3 +482,117 @@ async def test_partial_coverage_survives_reopen_and_contradictions_cannot_replac
     assert await reopened.get_source(source_id=prior.id) == prior
     assert await reopened.ingest_document(document=chosen, idempotency_key="partial") == result
     assert (await reopened.get_evidence(evidence=citation)).excerpt == "a"
+
+
+class _InconsistentCoverage:
+    parser_id: str = "independent-coverage"
+    parser_version: str = "1"
+
+    def parse(
+        self,
+        *,
+        content: dk.AcquiredSource,
+        descriptor: dk.FileDescriptor,
+        limits: dk.ProcessingLimits,
+    ) -> Iterator[dk.ParsedText | dk.CoverageUnit]:
+        assert isinstance(descriptor, dk.PDF)
+        assert content.byte_length <= limits.max_source_bytes
+        raw = content.stream.read()
+        middle, last = 2, 3
+        for page in range(1, last + 1):
+            position = dk.DocumentSpan(page=page, start=0, end=1)
+            if page == last and b"(tail)" in raw:
+                yield dk.CoverageUnit(locator=position, status=dk.CoverageStatus.OMITTED)
+                continue
+            if page == middle:
+                if b"(missing)" in raw:
+                    continue
+                if b"(absent)" in raw:
+                    yield dk.CoverageUnit(locator=position, status=dk.CoverageStatus.PROCESSED)
+                    continue
+                if b"(ambiguous)" in raw:
+                    yield dk.CoverageUnit(locator=position, status=dk.CoverageStatus.UNREADABLE)
+                    yield dk.CoverageUnit(locator=position, status=dk.CoverageStatus.OMITTED)
+                    continue
+            yield dk.ParsedText(text="A", locator=position)
+
+
+@pytest.mark.parametrize("middle", ["missing", "absent", "ambiguous", "tail"])
+async def test_bad_coverage_cannot_erase_a_sibling_or_issue_an_empty_success(
+    tmp_path: Path, middle: str
+) -> None:
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    _ = (inputs / "invalid.pdf").write_bytes(ledger.report_pdf(pages=("A", middle, "A")))
+    _ = (inputs / "valid.pdf").write_bytes(ledger.report_pdf(pages=("A", "A", "A")))
+    client = dk.Client(
+        config=dk.ClientConfiguration(
+            base_dir=tmp_path,
+            readers=[dk.FilesystemReader(name="inputs", root="inputs")],
+        ),
+        integrations=dk.ClientIntegrations(format_parsers={"pdf": _InconsistentCoverage()}),
+    )
+    project = await client.create_project(name="orders")
+    bad = dk.PDF(path="invalid.pdf")
+    outcome = await project.ingest_documents(
+        documents=[bad, dk.PDF(path="valid.pdf")], max_concurrent_sources=1
+    )
+    (failure,) = outcome.failures
+    (success,) = outcome.successes
+    assert outcome.items == (failure, success)
+    assert success.ingested_source.intake is not None
+    assert success.ingested_source.intake.selected_pages == (1, 2, 3)
+    with pytest.raises(dk.SourceReadError):
+        _ = await project.ingest_document(document=bad)
+    prior = await project.get_source(name="valid")
+    with pytest.raises(dk.SourceReadError):
+        _ = await project.ingest_document_revision(source=prior, document=bad)
+    reopened = await client.get_project(name="orders")
+    assert tuple((await reopened.list_sources()).items) == (prior,)
+    assert (
+        await reopened.get_evidence(evidence=success.ingested_source.evidence[-1])
+    ).excerpt == "A"
+    folder = dk.SourceFolder(location=dk.ReaderLocation(reader="inputs", path="."))
+    other = await client.create_project(name="folder")
+    scanned = await other.ingest_documents(folder=folder)
+    assert len(scanned.failures) == len(scanned.successes) == 1
+    assert scanned.failures[0].code == failure.code
+    assert scanned.successes[0].input.name == "valid"
+
+
+class _Spans:
+    parser_id: str = "scan"
+    parser_version: str = "1"
+
+    def parse(
+        self,
+        *,
+        content: dk.AcquiredSource,
+        descriptor: dk.FileDescriptor,
+        limits: dk.ProcessingLimits,
+    ) -> Iterator[dk.ParsedChunk]:
+        assert isinstance(descriptor, dk.PDF)
+        assert content.byte_length <= limits.max_source_bytes
+        for num, text in ((1, "A"), (2, "gap"), (3, "B"), (3, "B")):
+            yield dk.ParsedChunk(text=text, page=num)
+
+
+async def test_chunks_have_page_relative_offsets_with_gap(tmp_path: Path) -> None:
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    _ = (inputs / "orders.pdf").write_bytes(ledger.report_pdf(pages=("A", "gap", "B B")))
+    client = dk.Client(
+        config=dk.ClientConfiguration(
+            base_dir=tmp_path, readers=[dk.FilesystemReader(name="inputs", root="inputs")]
+        ),
+        integrations=dk.ClientIntegrations(format_parsers={"pdf": _Spans()}),
+    )
+    project = await client.create_project(name="orders")
+    receipt = await project.ingest_document(document=dk.PDF(path="orders.pdf", pages=[1, 3]))
+    assert [e.locator for e in receipt.evidence] == [
+        dk.DocumentSpan(page=1, start=0, end=1),
+        dk.DocumentSpan(page=3, start=0, end=1),
+        dk.DocumentSpan(page=3, start=2, end=3),
+    ]
+    assert receipt.intake is not None
+    assert receipt.intake.omitted == (dk.DocumentSpan(page=2, start=0, end=3),)

@@ -6,11 +6,13 @@ import asyncio
 from dataclasses import replace
 from importlib.util import find_spec
 from io import BytesIO
+from threading import Event
 from typing import TYPE_CHECKING
 
 import pytest
 from pydantic import SecretStr
 
+import domain_kernel as dk
 from domain_kernel import (
     ProjectId,
     SourceId,
@@ -31,10 +33,16 @@ from domain_kernel.shared.errors.stale_state_error import StaleStateError
 from domain_kernel.shared.hashing import Hashing
 from domain_kernel.sources.application.contracts import ReaderLocation, SourceEntryKind
 from domain_kernel.sources.domain.models import ProcessingLimits
-from domain_kernel.sources.infrastructure.aws import AwsCredentialSnapshot, S3Connection
+from domain_kernel.sources.infrastructure.aws import (
+    AwsCredentialSnapshot,
+    S3Connection,
+    run_s3_request,
+)
+from tests.support.document_parser import TextParser
 
 if TYPE_CHECKING:
     from collections.abc import Generator
+    from pathlib import Path
 
     from httpx import Request, Response
     from mypy_boto3_s3 import S3Client
@@ -580,3 +588,173 @@ async def test_s3_graph_read_requires_exact_manifest(*, s3_api: S3Client) -> Non
             else:
                 assert store.get(artifact=artifact, max_bytes=len(_CONTENT)) == _CONTENT
         stub.assert_no_pending_responses()
+
+
+def _configured_sharepoint() -> SharePointReader:
+    return SharePointReader(
+        name="docs",
+        drive_id="drive",
+        root_item_id="approved",
+        credentials=EntraClientSecret(
+            tenant_id="tenant", client_id="client", client_secret=Env(env="GRAPH_TEST_SECRET")
+        ),
+    )
+
+
+async def test_configured_sharepoint_metadata_limit_is_offline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cap = 2 * 1024 * 1024
+    path = "reader.sharepoint.max_metadata_bytes"
+    monkeypatch.setenv("GRAPH_TEST_SECRET", "local-fixture")
+    configured = dk.Client(
+        config=dk.ClientConfiguration(base_dir=tmp_path, readers=[_configured_sharepoint()])
+    )
+    record = configured.inspect_configuration().limits[path]
+    assert record.origin is dk.LimitOrigin.READER
+    assert record.effective == cap
+    project = await configured.create_project(name="orders")
+    file = dk.Document(
+        kind=dk.DocumentFormat.MD, location=ReaderLocation(reader="docs", path="order.md")
+    )
+    applicable = project.inspect_document_limits(document=file)[path]
+    assert applicable == replace(record, operation="ingest_document")
+
+
+@pytest.mark.usefixtures("no_document_dispatch")
+@pytest.mark.parametrize("declared", [True, False])
+async def test_graph_metadata_limit_uses_distinct_bytes_and_typed_guidance(
+    tmp_path: Path, *, declared: bool
+) -> None:
+    if find_spec("httpx") is None:
+        pytest.skip("Install the sharepoint extra.")
+    import httpx  # noqa: PLC0415 - Optional provider fixture.
+
+    cap = 2 * 1024 * 1024
+    path = "reader.sharepoint.max_metadata_bytes"
+    calls: list[int] = []
+    requested = cap - 1
+
+    def serve(request: Request) -> Response:
+        assert request.url.host == "graph.microsoft.com"
+        raw = b'{"value":[]}'.ljust(requested)
+        calls.append(len(raw))
+        if declared:
+            return httpx.Response(200, content=raw)
+        return httpx.Response(200, stream=httpx.ByteStream(raw))
+
+    settings = _configured_sharepoint()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(serve)) as remote:
+        reader = dk.SharePointReaderAdapter(config=settings, credentials=_Token(), client=remote)
+        client = dk.Client(
+            config=dk.ClientConfiguration(
+                base_dir=tmp_path,
+                processing=dk.InMemoryProcessing(max_source_bytes=8),
+                readers=[dk.FilesystemReader(name="inputs", root="inputs")],
+            ),
+            integrations=dk.ClientIntegrations(
+                source_readers={"docs": reader}, format_parsers={"document": TextParser()}
+            ),
+        )
+        project = await client.create_project(name="orders")
+        descriptor = dk.Document(
+            kind=dk.DocumentFormat.MD, location=dk.ReaderLocation(reader="docs", path="report.md")
+        )
+        selection = dk.SourceFolder(location=dk.ReaderLocation(reader="docs", path="."))
+        inspected = project.inspect_document_limits(document=descriptor)
+        assert inspected[path].origin is dk.LimitOrigin.READER
+        local = dk.Document(kind=dk.DocumentFormat.MD, path="note.md")
+        assert all(item.path != path for item in project.inspect_document_limits(document=local))
+        assert not calls
+        for requested in (cap - 1, cap):
+            assert not (await project.ingest_documents(folder=selection)).failures
+            assert calls[-1] == requested
+        requested = cap + 1
+        (failure,) = (await project.ingest_documents(folder=selection)).failures
+        with pytest.raises(dk.ResourceLimitError) as refused:
+            _ = await project.ingest_document(document=descriptor)
+        assert calls == [cap - 1, cap, cap + 1, cap + 1]
+        assert refused.value.limit is not None
+        assert refused.value.limit == inspected[path]
+        assert client.inspect_configuration().limits[path].effective == cap
+        assert failure.limit is not None
+        for error in (failure, refused.value):
+            limit = error.limit
+            assert limit is not None
+            assert limit.path == path
+            assert limit.unit == "bytes"
+            assert limit.effective == cap
+            assert error.observed == cap + 1
+            assert "metadata" in limit.next_action.lower()
+        assert "report.md" not in str(refused.value)
+        assert not (await project.list_sources()).items
+        (tmp_path / "inputs").mkdir()
+        _ = (tmp_path / "inputs/note.md").write_text("Order")
+        result = await project.ingest_document(document=local)
+        assert result.intake is not None
+        assert all(item.path != path for item in result.intake.limits)
+        assert calls == [cap - 1, cap, cap + 1, cap + 1]
+
+
+@pytest.mark.parametrize("provider", ["s3", "graph"])
+async def test_repeated_cancellation_waits_for_blocking_reader(
+    provider: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    if provider == "graph" and find_spec("httpx") is None:
+        pytest.skip("Install the sharepoint extra.")
+    entered = Event()
+    release = Event()
+    finished = Event()
+
+    def hold() -> SecretStr:
+        entered.set()
+        try:
+            assert release.wait(timeout=15)
+            raise SourceReadError(message="The local provider stopped.")
+        finally:
+            finished.set()
+
+    class HeldProvider:
+        def get_token(self, *, scope: str) -> SecretStr:
+            assert scope == "https://graph.microsoft.com/.default"
+            return hold()
+
+    async def perform() -> None:
+        if provider == "s3":
+            _ = await run_s3_request(call=hold)
+            return
+        import httpx  # noqa: PLC0415 - Optional provider fixture.
+
+        config = SharePointReader(
+            name="evidence",
+            drive_id="drive",
+            root_item_id="approved",
+            credentials=EntraClientSecret(
+                tenant_id="tenant", client_id="client", client_secret=Env(env="GRAPH_TEST_SECRET")
+            ),
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _: httpx.Response(400))
+        ) as client:
+            reader = dk.SharePointReaderAdapter(
+                config=config, credentials=HeldProvider(), client=client
+            )
+            _ = await reader.list_children(
+                location=ReaderLocation(reader="evidence", path="."), limits=SourceSelectionLimits()
+            )
+
+    task = asyncio.create_task(perform())
+    try:
+        assert await asyncio.to_thread(entered.wait, 5)
+        for _attempt in range(3):
+            _ = task.cancel()
+            await asyncio.sleep(0)
+        departed = task.done()
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not departed
+    assert finished.is_set()
+    await asyncio.sleep(0)
+    assert "exception in shielded future" not in caplog.text

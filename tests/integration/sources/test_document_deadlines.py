@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+import multiprocessing
 import os
 import tempfile
 import time
+from multiprocessing.connection import wait
+from multiprocessing.process import BaseProcess
 from pathlib import Path
+from threading import Event
 from typing import TYPE_CHECKING, final
 
 import pytest
@@ -204,8 +209,96 @@ def _reaped(*, pid: int, scratch: Path) -> None:
             os.kill(pid, 0)
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX parser process groups")
+@pytest.mark.parametrize("deny_cleanup", [False, True])
+async def test_worker_group_lives_until_parent_collects_reply(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, deny_cleanup: bool
+) -> None:
+    project = await _client(
+        root=tmp_path, processing=dk.InMemoryProcessing(max_concurrent_sources=1)
+    ).create_project(name="orders")
+    stop = os.killpg
+    observed: list[int] = []
+
+    def observe(group: int, number: int) -> None:
+        # Delay the parent after receiving the reply. A worker that exits on send can
+        # lose its group before the parent can terminate and reap it.
+        (worker,) = (child for child in multiprocessing.active_children() if child.pid == group)
+        assert not wait((worker.sentinel,), timeout=0.25)
+        observed.append(group)
+        if deny_cleanup:
+            raise PermissionError(_PRIVATE)
+        stop(group, number)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "killpg", observe)
+        result = await project.ingest_documents(documents=[_input(root=tmp_path)])
+    ((pid, scratch),) = await _entries(root=tmp_path, count=1)
+    assert observed == [pid]
+    _reaped(pid=pid, scratch=scratch)
+    if deny_cleanup:
+        (failure,) = result.failures
+        assert failure.code == "missing_capability"
+        assert "cleanup" in failure.message
+        assert _PRIVATE not in failure.message
+        assert not (await project.list_sources()).items
+        assert (await project.ingest_document(document=_input(root=tmp_path))).intake is not None
+    else:
+        assert not result.failures
+        assert len(result.successes) == 1
+
+
+async def test_cancel_during_spawn_reaps_only_the_owned_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = await _client(
+        root=tmp_path,
+        processing=dk.InMemoryProcessing(max_concurrent_sources=1, parse_timeout_seconds=None),
+    ).create_project(name="orders")
+    launching = Event()
+    release = Event()
+    launched: list[int] = []
+    groups: list[int] = []
+    start = BaseProcess.start
+
+    def delayed(process: BaseProcess) -> None:
+        launching.set()
+        assert release.wait(timeout=15)
+        start(process)
+        assert process.pid is not None
+        launched.append(process.pid)
+
+    def no_dispatch(group: int, number: int) -> None:
+        del number
+        groups.append(group)
+        raise PermissionError(_PRIVATE)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(BaseProcess, "start", delayed)
+        if os.name == "posix":
+            patch.setattr(os, "killpg", no_dispatch)
+        task = asyncio.create_task(project.ingest_document(document=_input(root=tmp_path)))
+        try:
+            assert await asyncio.to_thread(launching.wait, 10)
+            _ = task.cancel()
+            await asyncio.sleep(0.1)
+            assert not task.done()
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            _ = await task
+    (pid,) = launched
+    assert not groups
+    assert not (tmp_path / "entries").exists()
+    assert all(child.pid != pid for child in multiprocessing.active_children())
+    assert not (await project.list_sources()).items
+    retry = await project.ingest_document(document=_input(root=tmp_path))
+    assert retry.intake is not None
+
+
 async def test_stalled_without_timer_is_cancelled_and_reaped_before_slot_reuse(
     tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     processing = dk.InMemoryProcessing(parse_timeout_seconds=None, max_concurrent_sources=1)
@@ -240,10 +333,16 @@ async def test_stalled_without_timer_is_cancelled_and_reaped_before_slot_reuse(
     reopened = await client.get_project(name="orders")
     assert await reopened.get_source(name="prior") == current
     assert (await reopened.get_evidence(evidence=first.evidence[0])).excerpt == "Order"
+    assert not [
+        record
+        for record in caplog.records
+        if record.name == "asyncio" and record.levelno >= logging.ERROR
+    ]
 
 
 async def test_real_expiry_discards_late_output_and_isolates_extension_failure(
     tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     # Include cold worker startup under subprocess coverage, then prove a stalled parser
     # actually entered. The exact boundary tests use a separate deterministic clock.
@@ -270,6 +369,11 @@ async def test_real_expiry_discards_late_output_and_isolates_extension_failure(
     assert result.items[0] == result.failures[0]
     assert _PRIVATE not in result.failures[0].message
     assert result.items[1] == result.successes[0]
+    assert not [
+        record
+        for record in caplog.records
+        if record.name == "asyncio" and record.levelno >= logging.ERROR
+    ]
 
 
 async def test_two_sequential_documents_get_separate_clocks_after_queue(
@@ -356,3 +460,47 @@ async def test_extension_incapable_of_cancellation_is_refused_before_read(tmp_pa
             document=dk.Document(path="absent.md", kind=dk.DocumentFormat.MD)
         )
     assert not (await project.list_sources()).items
+
+
+async def test_user_cancellation_during_expiry_is_not_swallowed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    limit = (
+        dk.Client(
+            config=dk.ClientConfiguration(
+                base_dir=tmp_path, processing=dk.InMemoryProcessing(parse_timeout_seconds=1)
+            )
+        )
+        .inspect_configuration()
+        .limits["processing.parse_timeout_seconds"]
+    )
+    cleaning = asyncio.Event()
+    release = asyncio.Event()
+    cleaned = asyncio.Event()
+    blocked = asyncio.Event()
+
+    async def stalled() -> None:
+        try:
+            _ = await blocked.wait()
+        finally:
+            cleaning.set()
+            _ = await release.wait()
+            cleaned.set()
+
+    # Supply a monotonic reading one millisecond late when the deadline wakes.
+    ticks = iter((0, 1_001_000_000))
+    monkeypatch.setattr(deadlines, "monotonic_ns", lambda: next(ticks, 1_001_000_000))
+    request = asyncio.create_task(deadlines.supervise(limit=limit, work=stalled()))
+    try:
+        _ = await asyncio.wait_for(cleaning.wait(), timeout=10)
+        _ = request.cancel()
+        await asyncio.sleep(0)
+        _ = request.cancel()
+        await asyncio.sleep(0)
+        assert not request.done()
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await request
+    assert cleaned.is_set()

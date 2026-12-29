@@ -202,11 +202,14 @@ class Project:
 
     def inspect_document_limits(self, *, document: SourceDescriptor) -> LimitReport:
         """Inspect the selected format without reading the document or opening a parser."""
-        limits = document_limits(limits=self.source_limits, operation="ingest_document")
-        if isinstance(document, (Statement, ParsedSource)):
-            return limits
         if self._source_runtime is None:
             raise MissingCapabilityError(message="Configure project source capabilities")
+        limits = self._source_runtime.applicable_limits(
+            source=document,
+            limits=document_limits(limits=self.source_limits, operation="ingest_document"),
+        )
+        if isinstance(document, (Statement, ParsedSource)):
+            return limits
         parser = self._source_runtime.parsers.get(document.format)
         return profile_limits(parser=parser, descriptor=document, limits=limits)
 

@@ -49,6 +49,27 @@ processing fingerprints. Check the exact citation on that processing. In the
 first process exits and the input directory is withdrawn. A second process
 recovers the original selection, page 8, and B3 for CSV and XLSX.
 
+### Office recovery controls
+
+The [recovery checks](../../tests/integration/sources/test_document_recovery.py)
+run each Office input through a recording extension around the native
+hierarchical parser. The first receipt completes at a simulated 300 seconds.
+The replacement arrives one millisecond late. Further attempts cancel after
+the first native output and interrupt storage at receipt insertion. Each
+failure preserves the first revision, ingestion and retained document.
+An authorized retry succeeds. Withdraw the originals and verify both records.
+
+| Structure | Original and replacement | Coordinate limits |
+|---|---|---|
+| Word heading | The second heading starts at character 17. Reopen €420 and then €480 at that heading. | Physical pages and individual spreadsheet cells are inapplicable. |
+| Excel row | Reopen order B at `Orders!A3` with €420 and then €480 at `Orders!B3`. | Physical pages and paragraph offsets are inapplicable. |
+
+The [replay checks](../../tests/integration/sources/test_document_selection.py)
+change only the recording extension version, the SDK timeout or the reported
+section ceiling. For each profile the changed setting must conflict and the
+restored settings must reproduce the receipt with zero new reads and parses.
+Only a fresh acquisition under a new key opens the file and parser again.
+
 ## Frozen profiles and bounds
 
 - Python 3.13 and 3.14 with the locked `documents` extra. The native parser is
@@ -69,7 +90,15 @@ recovers the original selection, page 8, and B3 for CSV and XLSX.
   concurrent sources and 300 seconds per document. Folders allow 1,000 files,
   10,000 visited entries including exclusions, 32 descendant levels and
   60 seconds for the whole traversal. One MiB equals 1,048,576 bytes.
-- Keep the 512-character section cap and 512 MiB result transport bound.
+- On the selected PDF pair, the native parser converts 72 UTF-8 bytes from
+  pages 4–8. Hierarchical chunks bring the total to 144. Test each figure
+  one byte below, exactly at and one byte above the required allowance.
+  The selected base text remains 36 bytes. A retained file excerpt counts
+  its normalized content independently of locator and envelope overhead.
+- Keep the 512-character section cap on evidence, unavailable and omitted
+  locations. The result transport bound is 512 MiB. SharePoint has an
+  independent 2 MiB metadata bound per response, checked with local
+  [declared and streamed responses](../../tests/integration/sources/infrastructure/test_remote_adapters.py).
   CSV and XLSX allow 16,384 columns. XLSX allows 1,048,576 rows.
   CSV has a 2,147,483,647-character field ceiling. The XML-only Office
   profiles allow 10,000 archive entries. Word also limits a member to

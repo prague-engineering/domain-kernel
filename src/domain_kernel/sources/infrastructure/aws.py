@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-import asyncio
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from http import HTTPStatus
@@ -12,6 +11,7 @@ from typing import TYPE_CHECKING, Literal, Protocol, final, override
 from domain_kernel.configuration import AwsProfile, AwsStatic
 from domain_kernel.shared.errors.missing_capability_error import MissingCapabilityError
 from domain_kernel.shared.errors.source_read_error import SourceReadError
+from domain_kernel.sources.application.deadlines import run_blocking
 from domain_kernel.sources.infrastructure.errors.s3_request_error import S3RequestError
 
 if TYPE_CHECKING:
@@ -97,13 +97,7 @@ def s3_request[T](*, call: Callable[[], T]) -> T:
 
 async def run_s3_request[T](*, call: Callable[[], T]) -> T:
     """Release the bounded provider operation before returning cancellation."""
-    work = asyncio.create_task(asyncio.to_thread(call))
-    try:
-        return await asyncio.shield(work)
-    except asyncio.CancelledError:
-        with suppress(Exception):
-            _ = await work
-        raise
+    return await run_blocking(call=call)
 
 
 @final

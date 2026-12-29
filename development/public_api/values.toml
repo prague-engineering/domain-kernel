@@ -272,7 +272,7 @@
 "LanguageTag" = { construction = "keywords", value = "str" }
 "LifecycleOperation" = { alias = "ReviseDefinition | RetireDefinition | RestoreDefinition" }
 "LimitConstraint" = { construction = "keywords", path = "str", value = "int | float | None", state = "LimitState = LimitState.KNOWN" }
-"LimitOrigin" = { DEFAULT = "'default'", PYTHON = "'python'", TOML = "'toml'", OVERRIDE = "'override'", HOST = "'host'", FORMAT = "'format'", PARSER = "'parser'" }
+"LimitOrigin" = { DEFAULT = "'default'", PYTHON = "'python'", TOML = "'toml'", OVERRIDE = "'override'", HOST = "'host'", FORMAT = "'format'", PARSER = "'parser'", READER = "'reader'" }
 "LimitRecord" = { construction = "keywords", path = "str", operation = "str", unit = "str", configured = "int | float | None", origin = "LimitOrigin", constraints = "tuple[LimitConstraint, ...]" }
 "LimitReport" = { construction = "keywords", records = "tuple[LimitRecord, ...]" }
 "LimitState" = { KNOWN = "'known'", UPPER_BOUND = "'upper_bound'", UNKNOWN = "'unknown'", DISABLED = "'disabled'", INAPPLICABLE = "'inapplicable'", EXHAUSTED = "'exhausted'" }

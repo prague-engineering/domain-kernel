@@ -5,7 +5,7 @@ the [complete DK1-023 matrix](../dk1-023-document-matrix.md), including the
 fixture hashes, parser versions, limits and exclusions.
 
 Expected matrix SHA-256 is
-`d3ec0c3038a7a60f8d5323fea33f1fbbca8eab48a9585c757945188ae00a0abb`.
+`34510e986c9d3217eba0a38396c2cc79f5c8330f38809fb66b80c8fbee62c015`.
 
 Use the approved artificial orders and [installed journey](../../../development/public_api/consumers/documents.py). Keep the simulated inputs visible, demonstrate the second location after restart and retain the Office limitations.
 

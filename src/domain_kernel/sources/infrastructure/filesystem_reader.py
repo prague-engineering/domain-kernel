@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import asyncio
 import os
 import stat
 from base64 import urlsafe_b64decode, urlsafe_b64encode
 from contextlib import ExitStack, asynccontextmanager, contextmanager
 from datetime import UTC, datetime
 from io import BytesIO
+from threading import Event
 from typing import TYPE_CHECKING, final, override
 
 from domain_kernel.reference_packs.application.catalog_reader import CatalogReader
@@ -19,6 +19,7 @@ from domain_kernel.shared.errors.source_read_error import SourceReadError
 from domain_kernel.shared.errors.stale_state_error import StaleStateError
 from domain_kernel.shared.hashing import Hashing
 from domain_kernel.sources.application.contracts import ReaderLocation, SourceEntry, SourceEntryKind
+from domain_kernel.sources.application.deadlines import run_blocking
 from domain_kernel.sources.application.ports import AcquiredSource, SourceBuffer, SourceReader
 from domain_kernel.sources.domain.bounds import BoundExceededError
 from domain_kernel.sources.domain.errors.source_not_found_error import SourceNotFoundError
@@ -171,7 +172,9 @@ class FilesystemSourceReader(SourceReader, CatalogReader):
         if type(max_bytes) is not int or max_bytes < 1:
             raise ValueError("Set a positive source byte limit")
         parts = PathValidation.relative_parts(path=relative_path)
-        content, _ = await asyncio.to_thread(self._capture, parts=parts, max_bytes=max_bytes)
+        content, _ = await run_blocking(
+            call=lambda: self._capture(parts=parts, max_bytes=max_bytes)
+        )
         return content
 
     def _capture(
@@ -206,10 +209,9 @@ class FilesystemSourceReader(SourceReader, CatalogReader):
         expected_entry: SourceEntry | None = None,
     ) -> AsyncGenerator[AcquiredSource]:
         self._require_binding(location=location)
-        content, metadata = await asyncio.to_thread(
-            self._capture,
-            parts=PathValidation.relative_parts(path=location.path),
-            max_bytes=limits.max_source_bytes,
+        parts = PathValidation.relative_parts(path=location.path)
+        content, metadata = await run_blocking(
+            call=lambda: self._capture(parts=parts, max_bytes=limits.max_source_bytes)
         )
         digest = Hashing.hash_bytes(content=content)
         version = FilesystemEntryMapper.version(metadata=metadata)
@@ -258,6 +260,7 @@ class FilesystemSourceReader(SourceReader, CatalogReader):
         *,
         parts: tuple[str, ...],
         maximum: int,
+        cancelled: Event,
     ) -> tuple[str, tuple[tuple[str, os.stat_result], ...]]:
         def inspect(
             *,
@@ -267,6 +270,8 @@ class FilesystemSourceReader(SourceReader, CatalogReader):
             entries: list[tuple[str, os.stat_result]] = []
             with os.scandir(origin) as children:
                 for child in children:
+                    if cancelled.is_set():
+                        raise SourceReadError(message="The folder listing was interrupted.")
                     if len(entries) == maximum:
                         raise BoundExceededError(
                             path="source_selection.max_listing_entries",
@@ -318,10 +323,13 @@ class FilesystemSourceReader(SourceReader, CatalogReader):
             limit = limits.max_listing_entries
         if type(limit) is not int or limit < 1:
             raise ValueError("Use a positive folder page size")
-        version, entries = await asyncio.to_thread(
-            self._list,
-            parts=PathValidation.relative_parts(path=location.path, allow_root=True),
-            maximum=limits.max_listing_entries,
+        parts = PathValidation.relative_parts(path=location.path, allow_root=True)
+        cancelled = Event()
+        version, entries = await run_blocking(
+            call=lambda: self._list(
+                parts=parts, maximum=limits.max_listing_entries, cancelled=cancelled
+            ),
+            stop=cancelled.set,
         )
         binding = Hashing.hash_json(value=(self._scope, location.path, version)).value
         after = _cursor_after(cursor=cursor, binding=binding)

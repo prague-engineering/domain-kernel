@@ -125,10 +125,24 @@ def _selection(*, job: DocumentJob, parsed: FileParsing) -> tuple[FileDescriptor
     )
     if not pages:
         raise SourceReadError(message="Use a PDF parser that accounts for physical pages.")
+    selected = (
+        descriptor.selected_pages(max_pages=job.limits.max_pages)
+        if isinstance(descriptor, PDF)
+        else None
+    )
+    if selected is None and (
+        len(pages) != pages[-1]
+        or any(
+            not isinstance(locator, DocumentSpan)
+            or locator.page is None
+            or locator.page > pages[-1]
+            for locator in parsed.omitted
+        )
+    ):
+        raise SourceReadError(message="Require coverage of every physical page in the PDF.")
+    if selected is not None and selected != pages:
+        raise SourceReadError(message="Select existing PDF pages with explicit coverage.")
     if isinstance(descriptor, PDF):
-        selected = descriptor.selected_pages(max_pages=job.limits.max_pages)
-        if selected is not None and selected != pages:
-            raise SourceReadError(message="Select existing PDF pages with explicit coverage.")
         descriptor = descriptor.model_copy(update={"pages": pages})
     return descriptor, pages
 
@@ -174,14 +188,19 @@ def normalize_document(*, job: DocumentJob, content: bytes) -> NormalizedFile:
     )
     profile, evidence = parsed.capture(processing=processing, descriptor=descriptor)
     available = {item.locator for item in evidence}
+    processed = {
+        unit.locator for unit in parsed.coverage if unit.status is CoverageStatus.PROCESSED
+    }
     unavailable = {
         unit.locator for unit in parsed.coverage if unit.status is not CoverageStatus.PROCESSED
     }
     if (
         not parsed.coverage
         or len(available) != len(evidence)
-        or available.intersection(unavailable)
-        or available.intersection(parsed.omitted)
+        or not processed.issubset(available)
+        or not available.isdisjoint(unavailable)
+        or not available.isdisjoint(parsed.omitted)
+        or not unavailable.isdisjoint(parsed.omitted)
     ):
         raise SourceReadError(
             message="Require distinct locations and consistent document coverage."

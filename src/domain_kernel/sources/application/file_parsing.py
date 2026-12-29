@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
-from contextlib import suppress
 from dataclasses import dataclass, replace
 from time import perf_counter
 from typing import TYPE_CHECKING, Literal
@@ -15,13 +13,14 @@ from domain_kernel.shared.hashing import Hashing
 from domain_kernel.shared.validators.runtime_type_validation import RuntimeTypeValidation
 from domain_kernel.shared.validators.text_validation import TextValidation
 from domain_kernel.sources.application.contracts import PDF, document_kind
+from domain_kernel.sources.application.deadlines import run_blocking
 from domain_kernel.sources.application.parsed_sources import (
     part_at,
     resolve_excerpt,
     resolved_content,
 )
 from domain_kernel.sources.application.ports import ParsedChunk
-from domain_kernel.sources.domain.bounds import SECTION_CHARACTERS, BoundExceededError
+from domain_kernel.sources.domain.bounds import SECTION_CHARACTERS, BoundExceededError, check_bound
 from domain_kernel.sources.domain.coverage import CoverageStatus, CoverageUnit
 from domain_kernel.sources.domain.document_formats import DocumentFormat
 from domain_kernel.sources.domain.errors.source_revision_mismatch_error import (
@@ -34,6 +33,7 @@ from domain_kernel.sources.domain.models import (
     RetainedExcerpt,
     SourceProfile,
 )
+from domain_kernel.sources.domain.normalized_budget import NormalizedBudget
 from domain_kernel.sources.domain.parsed import CellRange, DocumentSpan, ParsedTable, ParsedText
 from domain_kernel.sources.domain.tables import profile_table
 
@@ -47,7 +47,7 @@ if TYPE_CHECKING:
         ProcessingLimits,
         ProcessingRecord,
     )
-    from domain_kernel.sources.domain.parsed import EvidenceLocator, ParsedPart
+    from domain_kernel.sources.domain.parsed import EvidenceLocator
 
 
 _LOGGER = logging.getLogger(__name__)
@@ -182,57 +182,6 @@ def _cite(*, processing: ProcessingRecord, locator: EvidenceLocator) -> Evidence
     )
 
 
-def _text_bytes(*, text: str, remaining: int) -> int:
-    total = 0
-    for offset in range(0, len(text), 8192):
-        total += len(text[offset : offset + 8192].encode())
-        if total > remaining:
-            raise BoundExceededError(
-                path="processing.max_expanded_bytes",
-                observed=None,
-                message="Keep expanded content within the configured limit",
-            )
-    return total
-
-
-def _table_text_bytes(*, table: ParsedTable, remaining: int, include_header: bool = True) -> int:
-    total = 0
-    if include_header:
-        for name in table.columns:
-            total += _text_bytes(text=name, remaining=remaining - total)
-    for row in table.rows:
-        for cell in row:
-            if isinstance(cell, str):
-                total += _text_bytes(text=cell, remaining=remaining - total)
-    if total > remaining:
-        raise BoundExceededError(
-            path="processing.max_expanded_bytes",
-            observed=None,
-            message="Keep expanded content within the configured limit",
-        )
-    return total
-
-
-def check_retained_expansion(*, parts: Iterable[ParsedPart], limits: ProcessingLimits) -> None:
-    """Apply the parser's byte accounting to retained text and tables.
-
-    The parser requires distinct table names. Retained spreadsheet rows repeat
-    the same column names, so charge the header only once per table.
-    """
-    remaining = limits.max_expanded_bytes
-    tables: set[str] = set()
-    for part in parts:
-        if isinstance(part, ParsedText):
-            remaining -= _text_bytes(text=part.text, remaining=remaining)
-        elif isinstance(part, ParsedTable):
-            remaining -= _table_text_bytes(
-                table=part, remaining=remaining, include_header=part.name not in tables
-            )
-            tables.add(part.name)
-        else:
-            raise SourceRevisionMismatchError
-
-
 def _validate_table(*, table: ParsedTable, seen: Sequence[ParsedTable]) -> None:
     if isinstance(table.locator, CellRange):
         if len(table.row_locators) != len(table.rows) or any(
@@ -264,13 +213,6 @@ def _observe_location(
             )
         pages.add(page)
     if section is not None:
-        TextValidation.require_text(value=section, field="Parsed section")
-        if len(section) > SECTION_CHARACTERS:
-            raise BoundExceededError(
-                path="format.max_section_characters",
-                observed=len(section),
-                message="Use bounded labels for parsed sections",
-            )
         sections[section] = None
 
 
@@ -319,17 +261,25 @@ def _bounded_output(
     limits: ProcessingLimits,
 ) -> Iterator[ParsedChunk | ParsedText | ParsedTable | CoverageUnit]:
     """Charge all material produced by a parser, even when selection discards a gap."""
-    expanded = cells = tables = 0
+    budget = NormalizedBudget(limits=limits)
     for part in output:
-        remaining = limits.max_expanded_bytes - expanded
+        if isinstance(part, ParsedChunk):
+            section = part.section
+        else:
+            section = part.locator.section if isinstance(part.locator, DocumentSpan) else None
+        if section is not None:
+            TextValidation.require_text(value=section, field="Parsed section")
+            check_bound(
+                path="format.max_section_characters",
+                observed=len(section),
+                maximum=SECTION_CHARACTERS,
+                message="Use bounded labels for parsed sections.",
+            )
         if isinstance(part, ParsedTable):
-            cells += (len(part.rows) + 1) * len(part.columns)
-            tables += 1
-            _check_tables(cell_count=cells, count=tables, limits=limits)
-            expanded += _table_text_bytes(table=part, remaining=remaining)
+            budget.table(value=part)
         elif not isinstance(part, CoverageUnit):
             TextValidation.require_text(value=part.text, field="Parsed text")
-            expanded += _text_bytes(text=part.text, remaining=remaining)
+            budget.text(value=part.text)
         yield part
 
 
@@ -347,10 +297,13 @@ def _selected_output(
         else None
     )
     selected = frozenset(requested or ())
-    offset = 0
+    pdf = document_kind(descriptor=descriptor) is DocumentFormat.PDF
+    offsets: dict[int | None, int] = {}
     for item in output:
         part = item
         if isinstance(part, ParsedChunk):
+            scope = part.page if pdf else None
+            offset = offsets.get(scope, 0)
             end = offset + len(part.text)
             part = ParsedText(
                 text=part.text,
@@ -361,11 +314,11 @@ def _selected_output(
                     end=end,
                 ),
             )
-            offset = end + 1
+            offsets[scope] = end + 1
         if isinstance(part, CoverageUnit) and part.status is CoverageStatus.OMITTED:
             omitted.append(part.locator)
             continue
-        if document_kind(descriptor=descriptor) is DocumentFormat.PDF:
+        if pdf:
             locator = part.locator
             if not isinstance(locator, DocumentSpan) or locator.page is None:
                 raise SourceReadError(
@@ -381,21 +334,6 @@ def _selected_output(
                 omitted.append(locator)
                 continue
         yield part
-
-
-def _check_tables(*, cell_count: int, count: int, limits: ProcessingLimits) -> None:
-    if cell_count > limits.max_table_cells:
-        raise BoundExceededError(
-            path="processing.max_table_cells",
-            observed=cell_count,
-            message="Keep parsed cells within configured limits",
-        )
-    if count > limits.max_tables:
-        raise BoundExceededError(
-            path="processing.max_tables",
-            observed=count,
-            message="Keep parsed tables within configured limits",
-        )
 
 
 def parse_file(
@@ -458,14 +396,4 @@ def parse_file(
 
 async def run_parser[T](*, parse: Callable[[], T]) -> T:
     """Wait for the bounded parser to release the acquired buffer during cancellation."""
-    work = asyncio.create_task(asyncio.to_thread(parse))
-    try:
-        return await asyncio.shield(work)
-    except asyncio.CancelledError:
-        # Repeated cancellation must not release the acquired buffer under a running thread.
-        while not work.done():
-            with suppress(asyncio.CancelledError, Exception):
-                _ = await asyncio.shield(work)
-        if not work.cancelled():
-            _ = work.exception()
-        raise
+    return await run_blocking(call=parse)

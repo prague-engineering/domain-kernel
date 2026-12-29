@@ -29,6 +29,7 @@ from domain_kernel.shared.domain.policies.lookup_naming_policy import LookupNami
 from domain_kernel.shared.domain.value_objects.audit_resource import AuditResource
 from domain_kernel.shared.errors.missing_capability_error import MissingCapabilityError
 from domain_kernel.shared.errors.resource_limit_error import ResourceLimitError
+from domain_kernel.shared.errors.retention_denied_error import RetentionDeniedError
 from domain_kernel.shared.errors.source_read_error import SourceReadError
 from domain_kernel.shared.errors.stale_state_error import StaleStateError
 from domain_kernel.shared.hashing import Hashing
@@ -429,6 +430,11 @@ class SourceBatch:
                 )
             ordered, jobs = SourceBatch._documents(selected=selected)
         queue = deque(jobs)
+        item_errors = (
+            (*_FILE_ERRORS, RetentionDeniedError)
+            if self._document_limits is not None
+            else _FILE_ERRORS
+        )
 
         async def worker() -> None:
             while queue:
@@ -446,7 +452,7 @@ class SourceBatch:
                             if item is not acquired
                         ),
                     )
-                except _FILE_ERRORS as error:
+                except item_errors as error:
                     job.result = SourceBatch._failure(
                         selection=source_input,
                         stage=IngestionStage.INGESTION,

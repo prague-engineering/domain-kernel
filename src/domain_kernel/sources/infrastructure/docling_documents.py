@@ -28,6 +28,7 @@ from domain_kernel.sources.domain.document_formats import (
     DocumentFormat,
     document_extension,
 )
+from domain_kernel.sources.domain.normalized_budget import NormalizedBudget
 from domain_kernel.sources.domain.parsed import DocumentSpan, ExternalLocation
 from domain_kernel.sources.infrastructure.docling.conversion import _Conversion
 from domain_kernel.sources.infrastructure.docling_tables import (
@@ -531,6 +532,7 @@ class DoclingParser(FormatParser):
         *,
         document: object,
         selected_pages: Sequence[int],
+        budget: NormalizedBudget,
     ) -> Iterator[ParsedText]:
         from docling_core.transforms.chunker.hierarchical_chunker import HierarchicalChunker  # noqa: PLC0415 -- lazy optional chunking adapter
         from docling_core.types.doc.document import DoclingDocument  # noqa: PLC0415 -- lazy optional chunking adapter
@@ -556,6 +558,7 @@ class DoclingParser(FormatParser):
         yield from DoclingDocumentMapper.from_chunks(
             chunks=chunker.chunk(dl_doc=document),
             selected_pages=selected_pages,
+            budget=budget,
         )
 
     def _pdf_options(self, *, docling: _Docling, timeout: int | None) -> object:
@@ -657,14 +660,16 @@ class DoclingParser(FormatParser):
                     header_row=descriptor.header_row if isinstance(descriptor, (CSV, Excel)) else 1,
                 )
             return
-        yield from DoclingDocumentMapper.from_document(converted=converted, limits=limits)
+        # Account for the native conversion before the mapper discards unselected pages.
+        budget = NormalizedBudget(limits=limits)
+        yield from DoclingDocumentMapper.from_document(converted=converted, budget=budget)
         if converted.page_count is not None:
             yield from _omitted_pages(
                 converted=converted, total=converted.page_count, limits=limits
             )
         if self._chunking is not None and kind not in _TRANSCRIPTS:
             yield from self._chunks(
-                document=converted.document, selected_pages=converted.selected_pages
+                document=converted.document, selected_pages=converted.selected_pages, budget=budget
             )
 
     def _format_options(  # noqa: PLR0913 - Configuration for a selected conversion.

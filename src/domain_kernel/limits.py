@@ -33,6 +33,7 @@ class LimitOrigin(StrEnum):
     HOST = "host"
     FORMAT = "format"
     PARSER = "parser"
+    READER = "reader"
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -92,6 +93,8 @@ class LimitRecord:
     def _known_remedy(self) -> str:
         if self.path == "processing.parse_timeout_seconds" and self.effective is not None:
             return self._parser_remedy()
+        if self.origin is LimitOrigin.READER:
+            return "Reduce reader metadata by narrowing the folder or selecting a file directly."
         if self.path == "source_selection.listing_timeout_seconds":
             return "Select a smaller folder or increase source_selection.listing_timeout_seconds."
         if any(path.startswith(("format.", "parser.")) for path in self.controlling):

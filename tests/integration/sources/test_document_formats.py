@@ -421,3 +421,51 @@ async def test_pdf_rejects_nonexistent_physical_page_and_full_over_limit(tmp_pat
     assert allowed.intake is not None
     assert allowed.intake.selected_pages == (4, 7)
     assert dk.ExternalLocation(key="pdf/pages/8-8") in allowed.intake.omitted
+
+
+@pytest.mark.parametrize("chunks", [False, True])
+@pytest.mark.parametrize("margin", [-1, 0, 1])
+async def test_native_pdf_counts_text_and_chunks_before_page_selection(
+    tmp_path: Path, margin: int, *, chunks: bool
+) -> None:
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    original = ledger.report_pdf()
+    _ = (inputs / "report.pdf").write_bytes(original)
+    # Each ledger page has one paragraph, with one additional copy per native chunk.
+    span = sum(len(text.encode()) for text in ledger.PAGES[3:8])
+    expected = span * (2 if chunks else 1)
+    parser = (
+        dk.DoclingParser.for_discovery(chunking="hierarchical") if chunks else dk.DoclingParser()
+    )
+    project = await dk.Client(
+        config=dk.ClientConfiguration(
+            base_dir=tmp_path,
+            readers=[dk.FilesystemReader(name="inputs", root="inputs")],
+            processing=dk.InMemoryProcessing(max_expanded_bytes=expected + margin),
+        ),
+        integrations=dk.ClientIntegrations(format_parsers={"pdf": parser}),
+    ).create_project(name="orders")
+    chosen = dk.PDF(path="report.pdf", pages=[4, 8])
+    if margin < 0:
+        with pytest.raises(dk.ResourceLimitError) as refusal:
+            _ = await project.ingest_document(document=chosen)
+        assert (
+            refusal.value.limit
+            == project.inspect_document_limits(document=chosen)["processing.max_expanded_bytes"]
+        )
+        assert refusal.value.observed == expected
+        assert not (await project.list_sources()).items
+    else:
+        result = await project.ingest_document(document=chosen)
+        assert result.intake is not None
+        assert result.intake.selected_pages == (4, 8)
+        assert all(
+            isinstance(item.locator, dk.DocumentSpan) and item.locator.page in (4, 8)
+            for item in result.evidence
+        )
+        assert [
+            item.locator
+            for item in result.evidence
+            if isinstance(item.locator, dk.DocumentSpan) and item.locator.section is None
+        ] == [dk.DocumentSpan(page=p, start=0, end=len(ledger.DUPLICATE)) for p in (4, 8)]

@@ -6,6 +6,7 @@ import asyncio
 import os
 import sqlite3
 from contextlib import asynccontextmanager, closing
+from threading import Event
 from typing import TYPE_CHECKING
 
 import pytest
@@ -14,7 +15,10 @@ import domain_kernel as dk
 from domain_kernel.sources.application import deadlines
 from domain_kernel.sources.domain import bounds
 from domain_kernel.sources.infrastructure.filesystem_reader import FilesystemSourceReader
-from tests.support.document_parser import TextParser
+from domain_kernel.sources.infrastructure.mappers.filesystem_entry_mapper import (
+    FilesystemEntryMapper,
+)
+from tests.support.document_parser import ObservedOfficeParser, TextParser, office_input
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -234,7 +238,9 @@ async def test_independent_selection_bounds(tmp_path: Path, dimension: str, valu
         assert not reader.opened
         assert _durable(root=tmp_path) == (0, 0, 0, 0)
     else:
-        assert not result.failures
+        assert not result.failures, [
+            (item.stage, item.code, item.message) for item in result.failures
+        ]
         assert len(result.successes) == (value if dimension == "max_files" else 1)
 
 
@@ -291,18 +297,23 @@ def _source_rows(*, root: Path) -> tuple[str, ...]:
         )
 
 
+@pytest.mark.parametrize("kind", ["md", "docx", "xlsx"])
 @pytest.mark.parametrize(("version", "seconds"), [("2", 300), ("1", 600), ("1", 300)])
 async def test_key_replay_checks_all_pins_in_a_fresh_client_without_reading(
-    tmp_path: Path, version: str, seconds: int, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, kind: str, version: str, seconds: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     root = tmp_path / "inputs"
     root.mkdir()
-    original = root / "orders.md"
-    _ = original.write_text("Order total €420")
+    document: dk.FileDescriptor
+    if kind == "md":
+        _ = (root / "orders.md").write_text("Order total €420")
+        document = dk.Document(path="orders.md", kind=dk.DocumentFormat.MD)
+    else:
+        document = office_input(inputs=root, excel=kind == "xlsx")
+    path = document.resolved_location().path
     default_timeout = 300
     journal = tmp_path / "parser-entries"
     reader = _Reader(root=tmp_path)
-    document = dk.Document(path=original.name, kind=dk.DocumentFormat.MD)
     original_section_limit = bounds.SECTION_CHARACTERS
     changed_ceiling = version == "1" and seconds == default_timeout
 
@@ -313,9 +324,14 @@ async def test_key_replay_checks_all_pins_in_a_fresh_client_without_reading(
             "SECTION_CHARACTERS",
             original_section_limit - 1 if changed and changed_ceiling else original_section_limit,
         )
-        parser = TextParser()
-        parser.parser_version = version if changed else "1"
-        parser.counter = journal
+        parser: TextParser | ObservedOfficeParser
+        active_version = version if changed else "1"
+        if kind == "md":
+            parser = TextParser()
+            parser.parser_version = active_version
+            parser.counter = journal
+        else:
+            parser = ObservedOfficeParser(counter=journal, parser_version=active_version)
         return dk.Client(
             actor="clerk",
             config=dk.ClientConfiguration(
@@ -325,7 +341,7 @@ async def test_key_replay_checks_all_pins_in_a_fresh_client_without_reading(
                 else dk.InMemoryProcessing(),
             ),
             integrations=dk.ClientIntegrations(
-                source_readers={"inputs": reader}, format_parsers={"document": parser}
+                source_readers={"inputs": reader}, format_parsers={document.format: parser}
             ),
         )
 
@@ -345,7 +361,7 @@ async def test_key_replay_checks_all_pins_in_a_fresh_client_without_reading(
                 await project.ingest_document(document=document, idempotency_key="frozen") == first
             )
         assert _source_rows(root=tmp_path) == before
-        assert reader.opened == [("orders.md", None)]
+        assert reader.opened == [(path, None)]
         assert journal.read_text().splitlines() == ["1"]
     project = await fresh(changed=True).get_project(name="orders")
     new = await project.ingest_document_revision(
@@ -357,7 +373,7 @@ async def test_key_replay_checks_all_pins_in_a_fresh_client_without_reading(
     assert new.intake.processing.parser_version == version
     assert new.intake.limits["processing.parse_timeout_seconds"].effective == seconds
     assert journal.read_text().splitlines() == ["1", version]
-    assert reader.opened == [("orders.md", None)] * 2
+    assert reader.opened == [(path, None)] * 2
 
 
 async def test_single_and_folder_links_are_refused_with_no_target_reads(
@@ -461,3 +477,123 @@ async def test_listing_passes_remaining_budget_and_rejects_mixed_selectors_befor
     assert over.limit.path == "source_selection.max_listing_entries"
     assert over.observed == 4  # noqa: PLR2004 - Two directory entries at each level.
     assert len(reader.opened) == 1
+
+
+@pytest.mark.parametrize("expire", [False, True])
+async def test_release_folder_slot_only_after_filesystem_listing_finishes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, expire: bool
+) -> None:
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    client = dk.Client(
+        config=dk.ClientConfiguration(
+            base_dir=tmp_path,
+            readers=[dk.FilesystemReader(name="inputs", root="inputs")],
+            source_selection=dk.SourceSelectionLimits(listing_timeout_seconds=1),
+            processing=dk.InMemoryProcessing(max_concurrent_sources=1, parse_timeout_seconds=None),
+        ),
+        integrations=dk.ClientIntegrations(format_parsers={"document": TextParser()}),
+    )
+    project = await client.create_project(name="orders")
+    folder = dk.SourceFolder(location=dk.ReaderLocation(reader="inputs", path="."))
+    entered = Event()
+    release = Event()
+    exited = Event()
+    overlap = Event()
+    original = FilesystemEntryMapper.identity
+
+    def held(*, metadata: os.stat_result) -> str:
+        if not entered.is_set():
+            entered.set()
+            try:
+                assert release.wait(timeout=15)
+                return original(metadata=metadata)
+            finally:
+                exited.set()
+        if not exited.is_set():
+            overlap.set()
+        return original(metadata=metadata)
+
+    monkeypatch.setattr(FilesystemEntryMapper, "identity", staticmethod(held))
+    task = asyncio.create_task(project.ingest_documents(folder=folder))
+    try:
+        assert await asyncio.to_thread(entered.wait, 5)
+        if expire:
+            await asyncio.sleep(1.1)
+        else:
+            _ = task.cancel()
+            await asyncio.sleep(0)
+            _ = task.cancel()
+        retry = asyncio.create_task(project.ingest_documents(folder=folder))
+        await asyncio.sleep(0.25)
+        departed = task.done()
+    finally:
+        release.set()
+    if expire:
+        result = await task
+        assert result.failures[0].limit is not None
+        assert result.failures[0].limit.path == "source_selection.listing_timeout_seconds"
+    else:
+        with pytest.raises(asyncio.CancelledError):
+            _ = await task
+    assert not (await retry).failures
+    assert not departed
+    assert exited.is_set()
+    assert not overlap.is_set()
+
+
+async def test_cancelled_file_read_closes_descriptor_before_releasing_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    raw = b"Order"
+    _ = (inputs / "order.md").write_bytes(raw)
+    reader = _Reader(root=tmp_path)
+    config = dk.ClientConfiguration(
+        base_dir=tmp_path, processing=dk.InMemoryProcessing(max_concurrent_sources=1)
+    )
+    client = dk.Client(
+        config=config,
+        integrations=dk.ClientIntegrations(
+            source_readers={"inputs": reader}, format_parsers={"document": TextParser()}
+        ),
+    )
+    project = await client.create_project(name="orders")
+    entered = Event()
+    release = Event()
+    exited = Event()
+
+    def hold(*, descriptor: int, max_bytes: int) -> tuple[bytes, os.stat_result]:
+        before = os.fstat(descriptor)
+        entered.set()
+        try:
+            assert release.wait(timeout=15)
+            return os.read(descriptor, min(before.st_size, max_bytes)), before
+        finally:
+            exited.set()
+
+    document = dk.Document(kind=dk.DocumentFormat.MD, path="order.md")
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            "domain_kernel.sources.infrastructure.filesystem_reader._read_descriptor", hold
+        )
+        original = asyncio.create_task(project.ingest_document(document=document))
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            _ = original.cancel()
+            await asyncio.sleep(0)
+            _ = original.cancel()
+            retry = asyncio.create_task(project.ingest_document(document=document))
+            await asyncio.sleep(0.25)
+            departed = original.done()
+            outstanding = len(reader.opened)
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            _ = await original
+        assert exited.is_set()
+        assert (await retry).evidence
+    assert not departed
+    assert outstanding == 1
+    assert [s.name for s in (await project.list_sources()).items] == ["order"]

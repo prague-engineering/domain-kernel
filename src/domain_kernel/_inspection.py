@@ -320,6 +320,7 @@ def inspect_handling(
         ),
         configuration_limits(
             config=config,
+            sources=runtime.source_limits,
             source=LimitOrigin.TOML
             if settings.configuration_source.value == "toml"
             else LimitOrigin.PYTHON,

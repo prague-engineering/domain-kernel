@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING
 
 import pytest
 from pydantic import ValidationError
 
 import domain_kernel as dk
+from domain_kernel.sources.application import deadlines
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -118,3 +120,38 @@ def test_lazy_integer_sequences_check_final_position_before_allocation() -> None
         assert requested.selected_pages(max_pages=8) == (4, 6, 8)
         restored = dk.PDF.model_validate_json(requested.model_dump_json())
         assert restored.selected_pages(max_pages=8) == (4, 6, 8)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "setting", ["processing.parse_timeout_seconds", "source_selection.listing_timeout_seconds"]
+)
+@pytest.mark.parametrize("delta_ms", [-1, 0, 1])
+async def test_completed_work_excludes_time_until_supervisor_resumes(
+    monkeypatch: pytest.MonkeyPatch, setting: str, delta_ms: int
+) -> None:
+    limit = dk.Client().inspect_configuration().limits[setting]
+    assert isinstance(limit.effective, int)
+    completion = limit.effective * 1_000 + delta_ms
+    elapsed = 0
+    delivered: list[int] = []
+
+    def third_party_delay() -> None:
+        nonlocal elapsed
+        delivered.append(elapsed)
+        elapsed += 5
+
+    async def finish() -> str:
+        nonlocal elapsed
+        elapsed = completion
+        _ = asyncio.get_running_loop().call_soon(third_party_delay)
+        return "ready"
+
+    monkeypatch.setattr(deadlines, "monotonic_ns", lambda: elapsed * 1_000_000)
+    if delta_ms > 0:
+        with pytest.raises(dk.ResourceLimitError) as refusal:
+            _ = await deadlines.supervise(limit=limit, work=finish())
+        assert refusal.value.observed == completion / 1_000
+    else:
+        assert await deadlines.supervise(limit=limit, work=finish()) == "ready"
+    assert delivered == [completion]
