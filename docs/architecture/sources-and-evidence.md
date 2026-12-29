@@ -64,19 +64,137 @@ The `path` argument is shorthand for a location within the configured `inputs` r
 
 Use `ReaderLocation` when selecting a particular reader explicitly.
 
+### Document intake
+
+Use the [installed example](../../examples/config/document-intake.md) to
+choose a local parser, check its assets, run a capture and reopen a repeated
+amount after restart. The [qualification matrix](../evidence/dk1-023-document-matrix.md)
+identifies the exact digital structures, byte hashes and exclusions.
+
+| [Project operation](../../src/domain_kernel/project.py) | Contract |
+|---|---|
+| `ingest_document(document=...)` | Create one catalog source and return an exact `IngestedSource`. |
+| `ingest_document_revision(source=inspected, document=...)` | Pass the `Source` from `get_source`. Match the project, ID and current version before acquisition and at commit. A renamed file retains both existing catalog names. |
+| `ingest_documents(documents=...)` | Preserve explicit order. Use descriptors or `SourceInput` with per-item names, retention choices and retry keys. |
+| `ingest_documents(folder=...)` | Commit the complete guarded selection before opening children. Return individual results sorted by normalized relative path. |
+
+Bind the actor on `Client`. Supply exactly one batch selector. A file requires
+one relative `path` or a `ReaderLocation`. Paths use the configured `inputs`
+reader. The lookup name derives from the normalized relative path without
+its final extension. The display label defaults to the filename stem. For
+`Year 26/Net.Fees.md` these are `year-26-net-fees` and `Net.Fees`.
+Override either independently. Supply distinct names for colliding files.
+Use an explicit list when folder defaults would collide.
+
+A `Statement` or `ParsedSource` needs at least one name on creation.
+`name="order-27"` alone supplies both fields. `display_name="Order 27"`
+alone derives `order-27`. Supply a valid lookup name explicitly if the
+label cannot yield one. The revision operation takes neither naming argument.
+
+For a file, register the selected local parser. The document operations
+require normalized coverage. The older `ingest_source` route still permits
+original-only acquisition where supported. The document operations support
+the checked Markdown, CSV, PDF and conditional Office profiles. Keep ontology
+and other format families on their existing routes.
+
+#### Selection and receipt
+
+A PDF uses one-based physical page numbers. Omission and `None` select the
+whole document. `4`, `[4]` and `PageRange(start=4, end=4)` are equivalent.
+`[8, 4]` selects 4 and 8. `PageRange(start=4, end=8)` includes 5, 6 and 7
+as well. Sequences may combine individual numbers and disjoint inclusive
+ranges. The [descriptor](../../src/domain_kernel/sources/application/contracts.py)
+rejects non-integers, booleans, empty, nonpositive, reversed, duplicate and
+overlapping selections. The service checks the highest requested position
+before expanding ranges. Conversion checks physical existence. A folder
+always requests the full PDF. Exclude it from the folder when using an
+explicit subset.
+
+The [document receipt](../../src/domain_kernel/sources/domain/models.py)
+distinguishes four questions.
+
+1. `revision` identifies the source, original SHA-256, byte length and first
+   acquisition. For authored and host-normalized inputs the hash covers the
+   canonical supplied payload.
+2. `intake.processing` records the parser ID, version, normalized options
+   and processing fingerprint. Equivalent PDF sets share one selection for
+   the same input and profile. `intake.policy_fingerprint` separately binds
+   the processing and retention policy for replay.
+3. `intake.coverage` records processed, empty, unsupported, unreadable and
+   deferred locations. `intake.selected_pages` records the actual PDF set.
+   `intake.omitted` describes portions excluded from that set or table
+   selection. Only addressable material receives citations. A parser span
+   across a gap cannot admit unselected text through a derived chunk.
+4. A later [evidence reader](discovery-and-reconciliation.md#bounded-evidence-access)
+   can narrow a capture further. Intake creates no discovery run and makes
+   no inference request. An application must explicitly authorize a later use.
+
+Open the original `Evidence` with `get_evidence(evidence=citation)`.
+`EvidenceContent.occurrences(text=...)` returns all zero-based character
+offsets in that resolved passage, including overlaps. Resolve an exact row
+before calling `cell(locator=CellRange(sheet="csv", cells="B3"))`. The
+column and row must both belong to the cited sheet and record. Passage
+offsets refer to normalized characters. CSV row numbers count logical
+records including the header. See [position checks](../../tests/integration/sources/test_document_formats.py)
+and [authored and cell checks](../../tests/integration/sources/test_document_intake.py).
+
+#### Inclusive resource controls
+
+Inspect `client.inspect_configuration().limits` for setting origins,
+`dk.inspect_limits(operation=project.ingest_documents, max_files=4)` for a
+batch, and `project.inspect_document_limits(document=descriptor)` for
+applicable parser and format ceilings. Successful document receipts carry
+`intake.limits`. A resource refusal carries `limit` and `observed` when
+known, including on an individual batch failure. Reading `explanation`
+uses the detached facts and requires no access to the original.
+
+| Setting under `processing` | Default | Charged work |
+|---|---:|---|
+| `max_source_bytes` | 64 MiB | Original file or canonical supplied input |
+| `max_expanded_bytes` | 256 MiB | Cumulative archive expansion and normalized content checked at their respective boundaries. Statement text uses UTF-8 bytes. |
+| `max_pages` | 1,000 | Selected count and highest physical position, including gaps in an interval |
+| `max_table_cells` | 1,000,000 | Processed table extents, including headers |
+| `max_tables` | 128 | Tables in one input |
+| `max_concurrent_sources` | 2 | Shared client slots. Excess work queues. |
+| `parse_timeout_seconds` | 300 | One monotonic deadline from parser submission through normalization |
+
+One MiB is 1,048,576 bytes. Check the [format bounds](../../src/domain_kernel/sources/domain/bounds.py)
+for Office archive sizes, table dimensions, section labels and result
+transport. A caller override must be a positive integer. Python `None`
+disables the SDK parsing timer only. Folder traversal has its own 60-second
+clock. Neither waiting for a slot nor listing spends a document's time.
+A new page or internal retry does not restart the document clock.
+The [supervisor](../../src/domain_kernel/sources/application/deadlines.py)
+accepts exact equality and discards late results.
+
+The [worker](../../src/domain_kernel/sources/infrastructure/parser_process.py)
+owns one terminable parser process and temporary directory. It joins the
+worker before returning its slot. Host cancellation propagates separately
+from `ResourceLimitError`. The process inherits host privileges. The
+[host isolation and retention rules](data-handling.md#provision-local-assets)
+still apply. Extensions must support process spawning. Their declared
+`parse_timeout_seconds` ceiling, if any, remains binding when the SDK
+clock is disabled. See the [clock and cancellation checks](../../tests/integration/sources/test_document_deadlines.py).
+
+A keyed retry compares the active parser identity, options, source guard
+and processing policy before another acquisition. Restore the exact
+settings for a replay. Use an intentional new acquisition and fresh key for
+a changed policy. A failed parse issues no new revision. A prior receipt
+remains addressable subject to [retention and availability](#retention-and-availability).
+The [folder replay checks](../../tests/integration/sources/test_document_selection.py)
+exercise first-listing failure, changed directories and subset retries.
+
 ### Ingest a file
 
 ```python id="4n8mxk"
 from domain_kernel import PDF, Excel, ReaderLocation
 
 components = await project.ingest_source(
-    actor="user:model-editor",
     source=Excel(path="components.xlsx"),
     display_name="Components",
 )
 
 policy = await project.ingest_source(
-    actor="user:model-editor",
     source=PDF(
         location=ReaderLocation(
             reader="inputs",
@@ -103,7 +221,6 @@ For example, a component spreadsheet may contain columns for component numbers, 
 
 ```python id="ug8kn2"
 profile = await project.profile_source(
-    actor="user:model-editor",
     revision=components.revision,
 )
 
@@ -155,7 +272,7 @@ Normalized PDF evidence spans use offsets within the extracted text of a page.
 
 Word evidence spans use offsets in document order and may identify a heading or table.
 
-Enable `Retention(extracted_text=True)` to preserve normalized document content for subsequent evidence inspection.
+Enable `DataRetentionPolicy(extracted_text=True)` to preserve normalized document content for subsequent evidence inspection.
 
 SQLite schema version 10 introduces the retained-document table. Upgrading earlier supported schemas remains an explicit deployment operation.
 
@@ -170,7 +287,7 @@ Applications can ingest several independently named sources or select files from
 - `SourceInput` groups a source descriptor with its naming, retention and retry arguments.
 - `SourceFolder` expands a folder or storage prefix into individual sources.
 
-Bare file descriptors are not valid batch entries. The batch actor applies to every item.
+Use typed entries for `ingest_sources()`. The [document batch](#document-intake) also accepts bare descriptors in its explicit list. The client actor applies to every item.
 
 A folder is a selection mechanism rather than a combined document. Every selected file retains its own source identity and revision.
 
@@ -190,7 +307,6 @@ from domain_kernel import (
 )
 
 batch = await project.ingest_sources(
-    actor="user:model-editor",
     sources=[
         SourceInput(
             display_name="Suppliers",
@@ -330,7 +446,7 @@ IDs remain independently generated by the SDK.
 
 Invalid names and collisions fail rather than receiving suffixes.
 
-Equivalent overlapping selections referring to the same reader and provider identity are coalesced, linking their retry keys to one outcome.
+For `ingest_sources()`, equivalent overlapping selections referring to the same reader and provider identity are coalesced, linking their retry keys to one outcome. The explicit document list preserves independently named captures of the same file.
 
 Conflicting naming choices, descriptor options or provider pins fail explicitly.
 
@@ -353,7 +469,7 @@ Positive per-call overrides may lower these ceilings but cannot exceed the confi
 
 A fixed worker pool shares the client's processing capacity across simultaneous batch and individual ingestion operations.
 
-Listing budgets apply across the entire call, including entries removed by filters. The selected-file limit counts files after deduplication, including files whose formats are unsupported.
+Listing budgets apply across the entire call, including entries removed by filters. The selected-file limit includes unsupported formats and counts each independently named document. The general source batch counts files after deduplication.
 
 The SDK expands and checks selections before reading their contents.
 
@@ -439,11 +555,11 @@ Omitting a key creates fresh invocation intent without a cross-call replay guara
 
 A folder listing is not an atomic snapshot of a live storage system. The SDK hashes file bytes during acquisition and must honor available provider pins or fail.
 
-A new scan does not silently update or remove existing sources. Changed content requires `ingest_source_revision()`.
+A new scan does not silently update or remove existing sources. For changed content use `ingest_document_revision()` with the inspected source or the corresponding `ingest_source_revision()` route.
 
 ### Single-source transaction guarantees
 
-Individual ingestion commands require an actor and support scoped idempotency.
+Individual ingestion commands use the client actor and support scoped idempotency.
 
 A matching retry returns the recorded result before duplicate-name checks or another read of the input. Changed request content under the same key produces a conflict.
 
@@ -461,7 +577,6 @@ The application decides whether to proceed with the successfully captured revisi
 
 ```python id="hdpx4f"
 run = await model.discover(
-    actor="user:model-editor",
     sources=batch.revisions,
 )
 ```
@@ -596,7 +711,6 @@ owner = Person(
 )
 
 statement = await project.ingest_source(
-    actor="user:model-editor",
     display_name="Component identifier meaning",
     source=Statement(
         text=("Component numbers identify catalog entries, not individual physical units."),
@@ -693,7 +807,6 @@ from domain_kernel import (
 )
 
 capture = await project.ingest_source(
-    actor="user:model-editor",
     display_name="Parsed catalog policy",
     source=ParsedSource(
         origin=ParsedSourceOrigin(
@@ -748,7 +861,6 @@ Once captured, host-parsed revisions can participate in the ordinary discovery w
 
 ```python id="h2nx7j"
 run = await model.discover(
-    actor="user:model-editor",
     sources=[capture.revision],
 )
 ```

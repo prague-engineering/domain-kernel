@@ -2,16 +2,14 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import TYPE_CHECKING
 
-from domain_kernel.discovery.domain.policies.schema_discovery_policy import SchemaDiscoveryPolicy
+from domain_kernel.shared.domain.policies.limit_policy import scope_budget
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
-
-    from domain_kernel.configuration import ClientConfiguration, ConfigurationModel
 
 
 class LimitState(StrEnum):
@@ -33,6 +31,8 @@ class LimitOrigin(StrEnum):
     TOML = "toml"
     OVERRIDE = "override"
     HOST = "host"
+    FORMAT = "format"
+    PARSER = "parser"
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -87,7 +87,38 @@ class LimitRecord:
             return "No separate cap is set here. Check the other limits for this operation."
         if self.state in {LimitState.UNKNOWN, LimitState.UPPER_BOUND}:
             return "Confirm the gateway or host ceiling before increasing the SDK setting."
+        return self._known_remedy()
+
+    def _known_remedy(self) -> str:
+        if self.path == "processing.parse_timeout_seconds" and self.effective is not None:
+            return self._parser_remedy()
+        if self.path == "source_selection.listing_timeout_seconds":
+            return "Select a smaller folder or increase source_selection.listing_timeout_seconds."
+        if any(path.startswith(("format.", "parser.")) for path in self.controlling):
+            return (
+                "Reduce the input to fit the format or parser ceiling before changing SDK settings."
+            )
         return "Reduce the requested work or review the controlling settings."
+
+    def _parser_remedy(self) -> str:
+        others = tuple(path for path in self.controlling if path != self.path)
+        if others:
+            remedy = f"Reduce the input or change {', '.join(others)} first."
+            if self.path in self.controlling:
+                return f"{remedy} Disabling the SDK timer leaves the external limit in place."
+            return remedy
+        if type(self.configured) is not int:
+            return "Inspect the controlling parser limit."
+        larger = self.configured * 2
+        external = [
+            c.value for c in self.constraints if c.path != self.path and type(c.value) is int
+        ]
+        if external:
+            larger = min(larger, *external)
+        return (
+            f"Increase processing.parse_timeout_seconds to {larger} or set "
+            "parse_timeout_seconds=None in Python to disable the SDK parsing timeout."
+        )
 
     @property
     def explanation(self) -> str:
@@ -148,9 +179,6 @@ class LimitReport:
         return self["page_size"]
 
 
-_HOST = LimitConstraint(path="host", value=None, state=LimitState.UNKNOWN)
-
-
 def limit_unit(name: str, /) -> str:
     """Identify the numeric unit independently of the configured amount."""
     if name.endswith("_ms"):
@@ -162,133 +190,34 @@ def limit_unit(name: str, /) -> str:
     return "count"
 
 
-def _settings(
+def document_limits(
     *,
-    group: ConfigurationModel,
-    prefix: str,
-    source: LimitOrigin,
-    gateway_limits: tuple[LimitRecord, ...] = (),
-) -> Iterator[LimitRecord]:
-    values = group.model_dump()
-    for name in type(group).model_fields:
-        value: object = values.get(name)
-        if type(value) is not int and type(value) is not float:
-            continue
-        path = f"{prefix}.{name}"
-        constraints = (LimitConstraint(path=path, value=value),)
-        if prefix == "inference":
-            constraints += (_HOST,)
-            if name == "timeout_seconds":
-                constraints += tuple(
-                    c
-                    for entry in gateway_limits
-                    if entry.path == "gateway.standalone_timeout"
-                    for c in entry.constraints
-                )
-        yield LimitRecord(
-            path=path,
-            operation="extract_proposals" if prefix == "inference" else "ingest_sources",
-            unit=limit_unit(name),
-            configured=value,
-            origin=source if name in group.model_fields_set else LimitOrigin.DEFAULT,
-            constraints=constraints,
-        )
-
-
-def source_limits(*, config: ClientConfiguration, source: LimitOrigin) -> LimitReport:
-    """Capture source ceilings independently of gateway selection."""
-    return LimitReport(
-        records=(
-            *_settings(group=config.processing, prefix="processing", source=source),
-            *_settings(group=config.source_selection, prefix="source_selection", source=source),
-        )
-    )
-
-
-def configuration_limits(
-    *, config: ClientConfiguration, source: LimitOrigin, gateway_limits: tuple[LimitRecord, ...]
+    limits: LimitReport,
+    operation: str,
+    max_files: int | None = None,
+    max_concurrent_sources: int | None = None,
 ) -> LimitReport:
-    """Capture client settings, then add coordinated scopes without fabricating a run clock."""
-    records = [
-        *source_limits(config=config, source=source),
-        *_settings(
-            group=config.inference, prefix="inference", source=source, gateway_limits=gateway_limits
-        ),
-        *gateway_limits,
-    ]
-    policy = config.inference
-    explicit = frozenset(policy.model_fields_set)
-    budget, output, proposals = SchemaDiscoveryPolicy.consolidation_limits(
-        explicit=explicit,
-        timeout=policy.timeout_seconds,
-        output=policy.max_output_bytes,
-        proposals=policy.max_proposals,
-    )
-    for name, setting, value in (
-        ("consolidation_timeout", "timeout_seconds", budget),
-        ("max_output_bytes", "max_output_bytes", output),
-        ("max_proposals", "max_proposals", proposals),
-        ("max_attempts", "max_attempts", SchemaDiscoveryPolicy.DISCOVERY_STAGE_ATTEMPTS),
-    ):
-        original = next(item for item in records if item.path == f"inference.{setting}")
-        path = f"discovery.{name}"
-        constraints = (LimitConstraint(path=path, value=value),)
-        if name == "max_attempts":
-            if setting in explicit:
-                constraints += original.constraints[:1]
-            constraints += tuple(
-                c
-                for entry in gateway_limits
-                if entry.path == "gateway.stage_max_attempts"
-                for c in entry.constraints
+    """Bind the applicable configuration and any narrower dispatch ceilings."""
+    overrides = {
+        "source_selection.max_files": max_files,
+        "processing.max_concurrent_sources": max_concurrent_sources,
+    }
+    records: list[LimitRecord] = []
+    for setting in limits:
+        if operation != "ingest_documents" and setting.path.startswith("source_selection."):
+            continue
+        selected = replace(setting, operation=operation)
+        override = overrides.get(setting.path)
+        if override is not None:
+            if type(setting.configured) is not int:
+                raise TypeError("Inspect a configured source limit")
+            field = setting.path.split(".")[-1]
+            resolved = scope_budget(override=override, configured=setting.configured, field=field)
+            selected = replace(
+                selected,
+                configured=resolved,
+                origin=LimitOrigin.OVERRIDE,
+                constraints=(LimitConstraint(path=field, value=resolved), *setting.constraints),
             )
-        records.append(
-            LimitRecord(
-                path=path,
-                operation="discover",
-                unit=original.unit,
-                configured=original.configured,
-                origin=original.origin,
-                constraints=constraints,
-            )
-        )
-    clock = next(item for item in records if item.path == "inference.timeout_seconds")
-    records.append(
-        LimitRecord(
-            path="discovery.call_timeout",
-            operation="discover",
-            unit="seconds",
-            configured=clock.configured,
-            origin=clock.origin,
-            constraints=(
-                LimitConstraint(
-                    path="discovery.remaining_consolidation",
-                    value=budget,
-                    state=LimitState.UPPER_BOUND,
-                ),
-                LimitConstraint(
-                    path="discovery.handoff",
-                    value=SchemaDiscoveryPolicy.DISCOVERY_STAGE_TIMEOUT_SECONDS,
-                ),
-                *(
-                    c
-                    for entry in gateway_limits
-                    if entry.path == "gateway.stage_timeout_seconds"
-                    for c in entry.constraints
-                ),
-                _HOST,
-            ),
-        )
-    )
-    records.extend(
-        LimitRecord(
-            path=path,
-            operation="discover",
-            unit="seconds",
-            configured=None,
-            origin=LimitOrigin.DEFAULT,
-            constraints=(LimitConstraint(path=path, value=None, state=LimitState.INAPPLICABLE),),
-        )
-        for path in ("discovery.stage_timeout", "discovery.run_timeout")
-    )
+        records.append(selected)
     return LimitReport(records=tuple(records))

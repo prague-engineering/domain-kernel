@@ -53,7 +53,10 @@ from domain_kernel.sources.application.contracts import (
     SourceInput,
     Statement,
     Word,
+    document_input,
+    document_names,
 )
+from domain_kernel.sources.application.deadlines import supervise
 from domain_kernel.sources.application.manifests import (
     ManifestItem,
     ManifestPayload,
@@ -61,6 +64,7 @@ from domain_kernel.sources.application.manifests import (
     child_request_key,
 )
 from domain_kernel.sources.application.service import CaptureRequest, source_transaction
+from domain_kernel.sources.domain.bounds import BoundExceededError
 from domain_kernel.sources.domain.document_formats import (
     DocumentFormat,
     document_extension,
@@ -74,11 +78,12 @@ from domain_kernel.sources.domain.errors.source_revision_mismatch_error import (
 from domain_kernel.sources.domain.errors.source_unavailable_error import SourceUnavailableError
 from domain_kernel.sources.domain.identifiers.source_manifest_id import SourceManifestId
 from domain_kernel.sources.domain.parsed_codec import canonical_capture
-from domain_kernel.sources.domain.paths import matches_globs
+from domain_kernel.sources.domain.paths import excluded_folder, matches_globs
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    from domain_kernel.limits import LimitReport
     from domain_kernel.shared.application.protocols.transaction import Transaction
     from domain_kernel.shared.application.protocols.unit_of_work_factory import UnitOfWorkFactory
     from domain_kernel.shared.errors.domain_kernel_error import DomainKernelError
@@ -110,15 +115,31 @@ _LIST_ERRORS = (
 )
 
 
+_DEFAULT_PAGE_SIZE = 100
+
+
 @dataclass(slots=True)
 class _ListingBudget:
     maximum: int
+    files: int | None
     used: int = 0
 
     def account(self, *, size: int) -> None:
         self.used += size
         if self.used > self.maximum:
-            raise ResourceLimitError(message="Choose a folder selection with fewer entries")
+            raise BoundExceededError(
+                path="source_selection.max_listing_entries",
+                observed=self.used,
+                message="Choose a folder selection with fewer entries",
+            )
+
+    def matched(self, *, count: int) -> None:
+        if self.files is not None and count > self.files:
+            raise BoundExceededError(
+                path="source_selection.max_files",
+                observed=count,
+                message="Select fewer files in this batch.",
+            )
 
 
 _FILE_FORMATS: dict[DocumentFormat, type[PDF | CSV | Word | Excel]] = {
@@ -141,7 +162,7 @@ class _Selected:
     input: SourceInput
     entry: SourceEntry | None = None
 
-    def capture(self) -> CaptureRequest:
+    def capture(self, *, limits: LimitReport | None) -> CaptureRequest:
         return CaptureRequest(
             source=self.input.source,
             name=self.input.name,
@@ -149,6 +170,7 @@ class _Selected:
             retain_original=self.input.retain_original,
             idempotency_key=self.input.idempotency_key,
             expected_entry=self.entry,
+            document_limits=limits,
         )
 
 
@@ -170,12 +192,14 @@ class SourceBatch:
         resources: UnitOfWorkFactory[Transaction],
         runtime: SourceRuntime,
         sources: Sources,
+        document_limits: LimitReport | None = None,
     ) -> None:
         """Share the client's reader gates and the project ingestion service."""
         self._project_id = project_id
         self._resources = resources
         self._runtime = runtime
         self._sources = sources
+        self._document_limits = document_limits
 
     async def _manifest(
         self,
@@ -191,7 +215,11 @@ class SourceBatch:
             actor=actor,
             operation="capture_source_manifest",
             key=folder.idempotency_key,
-            intent=(reader.provider_scope, folder.model_dump_json(exclude={"idempotency_key"})),
+            intent=(
+                reader.provider_scope,
+                folder.model_dump_json(exclude={"idempotency_key"}),
+                *(("documents",) if self._document_limits is not None else ()),
+            ),
         )
         async with source_transaction(resources=self._resources) as transaction:
             async with transaction.begin():
@@ -209,12 +237,20 @@ class SourceBatch:
                         raise StaleStateError(
                             message="Reload the original complete folder manifest"
                         )
+                    budget.matched(count=len(manifest.items))
                     return manifest
             try:
-                entries = await SourceBatch._expand(
-                    selection=folder, reader=reader, runtime=self._runtime, budget=budget
+                limits = self._document_limits or self._runtime.source_limits
+                async with self._runtime.gate:
+                    entries = await supervise(
+                        limit=limits["source_selection.listing_timeout_seconds"],
+                        work=SourceBatch._expand(
+                            selection=folder, reader=reader, runtime=self._runtime, budget=budget
+                        ),
+                    )
+                identity = SourceManifestId(
+                    value=("document-" if self._document_limits else "") + uuid4().hex
                 )
-                identity = SourceManifestId(value=uuid4().hex)
                 content = ManifestPayload(
                     id=identity,
                     project_id=self._project_id,
@@ -224,7 +260,7 @@ class SourceBatch:
                     request_hash=request.request_hash,
                     created_at=datetime.now(tz=UTC),
                     items=tuple(
-                        SourceBatch._folder_item(entry=item, folder=folder, manifest_id=identity)
+                        self._folder_item(entry=item, folder=folder, manifest_id=identity)
                         for item in entries
                     ),
                 )
@@ -290,12 +326,21 @@ class SourceBatch:
         *,
         actor: str,
         sources: Sequence[SourceInput | SourceFolder],
+        limit: int,
     ) -> tuple[_Selected | IngestionFailure, ...]:
-        budget = _ListingBudget(maximum=self._runtime.selection.max_listing_entries)
+        budget = _ListingBudget(
+            maximum=self._runtime.selection.max_listing_entries,
+            files=limit if self._document_limits else None,
+        )
         result: list[_Selected | IngestionFailure] = []
         for item in sources:
             if isinstance(item, SourceInput):
-                result.append(_Selected(input=item))
+                selected = (
+                    document_input(item=item)
+                    if item.name is None and item.display_name is None
+                    else item
+                )
+                result.append(_Selected(input=selected))
                 continue
             try:
                 manifest = await self._manifest(actor=actor, folder=item, budget=budget)
@@ -304,7 +349,11 @@ class SourceBatch:
                     SourceBatch._failure(
                         selection=item,
                         stage=IngestionStage.LISTING,
-                        error=error,
+                        error=error.reported(
+                            limits=self._document_limits or self._runtime.source_limits
+                        )
+                        if isinstance(error, BoundExceededError)
+                        else error,
                         location=item.location,
                     )
                 )
@@ -366,10 +415,19 @@ class SourceBatch:
             configured=self._runtime.selection.max_files,
             field="Files",
         )
-        selected = await self._selection(actor=actor, sources=tuple(inputs))
-        ordered, jobs = SourceBatch._plan(
-            selected=selected, limit=limit, processing=self._runtime.limits, actor=actor
-        )
+        selected = await self._selection(actor=actor, sources=tuple(inputs), limit=limit)
+        if self._document_limits is None:
+            ordered, jobs = SourceBatch._plan(
+                selected=selected, limit=limit, processing=self._runtime.limits, actor=actor
+            )
+        else:
+            if len(selected) > limit:
+                raise ResourceLimitError(
+                    message="Select fewer files in this batch.",
+                    limit=self._document_limits["source_selection.max_files"],
+                    observed=len(selected),
+                )
+            ordered, jobs = SourceBatch._documents(selected=selected)
         queue = deque(jobs)
 
         async def worker() -> None:
@@ -381,8 +439,12 @@ class SourceBatch:
                 try:
                     result = await self._sources.ingest(
                         actor=actor,
-                        request=acquired.capture(),
-                        aliases=tuple(item.capture() for item in items if item is not acquired),
+                        request=acquired.capture(limits=self._document_limits),
+                        aliases=tuple(
+                            item.capture(limits=self._document_limits)
+                            for item in items
+                            if item is not acquired
+                        ),
                     )
                 except _FILE_ERRORS as error:
                     job.result = SourceBatch._failure(
@@ -424,8 +486,8 @@ class SourceBatch:
             else file_type(location=location)
         )
 
-    @staticmethod
     def _folder_item(
+        self,
         *,
         entry: SourceEntry,
         folder: SourceFolder,
@@ -450,7 +512,10 @@ class SourceBatch:
             )
         stem = PurePosixPath(entry.location.path).stem
         try:
-            name, label = LookupNamingPolicy.resolve_names(name=None, display_name=stem)
+            if self._document_limits is not None:
+                name, label = document_names(source=descriptor, name=None, display_name=None)
+            else:
+                name, label = LookupNamingPolicy.resolve_names(name=None, display_name=stem)
             resolved = name if folder.name_prefix is None else f"{folder.name_prefix}-{name}"
             return ManifestItem(
                 file=entry,
@@ -485,10 +550,25 @@ class SourceBatch:
         found: dict[str, SourceEntry] = {}
         cursors: set[str] = set()
         cursor = None
+        # Freeze the page size for query-bound cursors. Leave one probe when only an
+        # empty directory can still fit. Count all pages against the traversal total.
+        previous = budget.used
+        remaining = max(1, budget.maximum - previous)
+        limits = runtime.selection.model_copy(update={"max_listing_entries": remaining})
         while True:
-            page = await reader.list_children(
-                location=folder, limits=runtime.selection, cursor=cursor
-            )
+            try:
+                if remaining < _DEFAULT_PAGE_SIZE:
+                    page = await reader.list_children(
+                        location=folder, limits=limits, limit=remaining, cursor=cursor
+                    )
+                else:
+                    page = await reader.list_children(location=folder, limits=limits, cursor=cursor)
+            except BoundExceededError as error:
+                if error.path != "source_selection.max_listing_entries" or error.observed is None:
+                    raise
+                raise BoundExceededError(
+                    path=error.path, observed=previous + int(error.observed), message=str(error)
+                ) from None
             budget.account(size=len(page.items))
             for item in page.items:
                 if (
@@ -520,25 +600,28 @@ class SourceBatch:
         origin = PurePosixPath(selection.location.path)
         pending = deque([(selection.location, 0)])
         result: list[SourceEntry] = []
-        async with runtime.gate, asyncio.timeout(runtime.selection.listing_timeout_seconds):
-            while pending:
-                location, depth = pending.popleft()
-                for item in await SourceBatch._children(
-                    reader=reader, folder=location, runtime=runtime, budget=budget
-                ):
-                    if item.kind is SourceEntryKind.FOLDER:
-                        if selection.recursive:
-                            if depth >= runtime.selection.max_listing_depth:
-                                raise ResourceLimitError(message="Select a shallower folder tree.")
-                            pending.append((item.location, depth + 1))
+        exclude = tuple(selection.exclude)
+        while pending:
+            location, depth = pending.popleft()
+            for item in await SourceBatch._children(
+                reader=reader, folder=location, runtime=runtime, budget=budget
+            ):
+                relative = PurePosixPath(item.location.path).relative_to(origin).as_posix()
+                if item.kind is SourceEntryKind.FOLDER:
+                    if not selection.recursive or excluded_folder(path=relative, exclude=exclude):
                         continue
-                    relative = PurePosixPath(item.location.path).relative_to(origin).as_posix()
-                    if matches_globs(
-                        path=relative,
-                        include=tuple(selection.include),
-                        exclude=tuple(selection.exclude),
-                    ):
-                        result.append(item)
+                    if depth >= runtime.selection.max_listing_depth:
+                        raise BoundExceededError(
+                            path="source_selection.max_listing_depth",
+                            observed=depth + 1,
+                            message="Select a shallower folder tree.",
+                        )
+                    pending.append((item.location, depth + 1))
+                elif matches_globs(
+                    path=relative, include=tuple(selection.include), exclude=exclude
+                ):
+                    budget.matched(count=len(result) + 1)
+                    result.append(item)
         return tuple(sorted(result, key=lambda entry: entry.location.path))
 
     @staticmethod
@@ -556,6 +639,8 @@ class SourceBatch:
             location=location,
             issue=Issue(code=error.code, path=(), message=str(error)),
             retryable=error.retryable,
+            limit=error.limit if isinstance(error, ResourceLimitError) else None,
+            observed=error.observed if isinstance(error, ResourceLimitError) else None,
         )
 
     @staticmethod
@@ -611,9 +696,31 @@ class SourceBatch:
                     "recorded_by": actor if existing.recorded_by is None else existing.recorded_by
                 },
             )
+        if isinstance(current, PDF) and isinstance(existing, PDF):
+            return current.expected_hash == existing.expected_hash and current.selected_pages(
+                max_pages=processing.max_pages
+            ) == existing.selected_pages(max_pages=processing.max_pages)
         return current.model_dump_json(exclude={"path", "location"}) == existing.model_dump_json(
             exclude={"path", "location"},
         )
+
+    @staticmethod
+    def _documents(
+        *, selected: Sequence[_Selected | IngestionFailure]
+    ) -> tuple[tuple[_Job | IngestionFailure, ...], tuple[_Job, ...]]:
+        """Keep separately named captures of a path distinct and preserve input order."""
+        names: set[str] = set()
+        ordered: list[_Job | IngestionFailure] = []
+        for item in selected:
+            if isinstance(item, IngestionFailure):
+                ordered.append(item)
+                continue
+            name = item.input.name
+            if name is None or name in names:
+                raise SourceAlreadyExistsError
+            names.add(name)
+            ordered.append(_Job(selected=item))
+        return tuple(ordered), tuple(job for job in ordered if isinstance(job, _Job))
 
     @staticmethod
     def _plan(

@@ -6,9 +6,9 @@ from collections import defaultdict
 from typing import TYPE_CHECKING, final
 
 from domain_kernel.shared.canonical_json import CanonicalJson
-from domain_kernel.shared.errors.resource_limit_error import ResourceLimitError
 from domain_kernel.shared.errors.source_read_error import SourceReadError
 from domain_kernel.shared.hashing import Hashing
+from domain_kernel.sources.domain.bounds import BoundExceededError
 from domain_kernel.sources.domain.coverage import CoverageStatus, CoverageUnit
 from domain_kernel.sources.domain.parsed import DocumentSpan, ParsedTable, ParsedText
 from domain_kernel.sources.infrastructure.docling.media_item import _MediaItem
@@ -61,8 +61,10 @@ class DoclingDocumentMapper:
         """Map table cells and retain the original page provenance."""
         data = table.data
         if data.num_rows * data.num_cols > limits.max_table_cells:
-            raise ResourceLimitError(
-                message="Keep document table cells within the configured limit."
+            raise BoundExceededError(
+                path="processing.max_table_cells",
+                observed=data.num_rows * data.num_cols,
+                message="Keep document table cells within the configured limit.",
             )
         grid = data.grid
         width = data.num_cols
@@ -173,8 +175,12 @@ class DoclingDocumentMapper:
                 if not text:
                     continue
                 page = DoclingDocumentMapper._page(document_item=item)
-                if selected and page is not None:
-                    if page in selected:
+                if selected:
+                    if (
+                        page is not None
+                        and page in selected
+                        and all(p.page_no in selected for p in item.prov)
+                    ):
                         pages.setdefault(page, []).append(text)
                     continue
                 if item.label in {"section_header", "title"}:
@@ -191,12 +197,16 @@ class DoclingDocumentMapper:
                 offset += len(text) + 1
             elif isinstance(item, _Table):
                 page = DoclingDocumentMapper._page(document_item=item)
-                if selected and page not in selected:
+                if selected and (
+                    page not in selected or not all(p.page_no in selected for p in item.prov)
+                ):
                     continue
                 table_number += 1
                 if table_number > limits.max_tables:
-                    raise ResourceLimitError(
-                        message="Keep document tables within the configured limit."
+                    raise BoundExceededError(
+                        path="processing.max_tables",
+                        observed=table_number,
+                        message="Keep document tables within the configured limit.",
                     )
                 if page is not None:
                     table_pages.add(page)
@@ -204,7 +214,11 @@ class DoclingDocumentMapper:
                     table=item, number=table_number, limits=limits
                 )
             elif isinstance(item, KeyValueItem):
-                yield from DoclingDocumentMapper._key_value_parts(item=item)
+                for part in DoclingDocumentMapper._key_value_parts(item=item):
+                    if not selected or (
+                        isinstance(part.locator, DocumentSpan) and part.locator.page in selected
+                    ):
+                        yield part
             elif isinstance(item, _Region) and item.label in {"picture", "formula"}:
                 page = DoclingDocumentMapper._page(document_item=item)
                 if not selected or page in selected:
@@ -259,12 +273,16 @@ class DoclingDocumentMapper:
             if not items:
                 raise SourceReadError(message="Docling chunk is missing its source document items.")
             pages = sorted({p.page_no for item in items for p in item.prov})
-            if selected and (not pages or not selected.issuperset(pages)):
+            if selected and (
+                len(pages) != 1
+                or not selected.issuperset(pages)
+                or any(not item.prov for item in items)
+            ):
                 continue
             digest = Hashing.hash_json(value=tuple(item.self_ref for item in items))
             refs = f"{items[0].self_ref}..{items[-1].self_ref}/{digest.value}"
             section = f"docling-chunk/{index}/pages/{','.join(map(str, pages))}/items/{refs}"
-            if chunk.meta.headings:
+            if chunk.meta.headings and not selected:
                 section = (section + "/heading/" + " / ".join(chunk.meta.headings))[:512]
             yield ParsedText(
                 text=chunk.text,

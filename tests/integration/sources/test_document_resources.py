@@ -1,0 +1,420 @@
+"""Independent per-document byte, page and table controls at the public boundary."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from hashlib import sha256
+from typing import TYPE_CHECKING
+
+import pytest
+
+import domain_kernel as dk
+from domain_kernel.configuration import FilesystemReader
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+    from pathlib import Path
+
+
+pytestmark = [
+    pytest.mark.integration,
+    pytest.mark.asyncio,
+    pytest.mark.usefixtures("no_document_dispatch"),
+]
+_CAP = 3
+_DIMENSIONS = (
+    "max_source_bytes",
+    "max_expanded_bytes",
+    "max_pages",
+    "max_table_cells",
+    "max_tables",
+)
+
+
+@dataclass(frozen=True, kw_only=True)
+class _Meter:
+    dimension: str
+    count: int
+    log: Path
+    parser_id: str = "meter"
+    parser_version: str = "1"
+
+    def parse(
+        self,
+        *,
+        content: dk.AcquiredSource,
+        descriptor: dk.FileDescriptor,
+        limits: dk.ProcessingLimits,
+    ) -> Iterator[dk.ParsedText | dk.ParsedTable]:
+        assert descriptor.format == "document"
+        assert limits.parse_timeout_seconds is None
+        raw = content.stream.read()
+        _ = self.log.write_text(sha256(raw).hexdigest())
+        if self.dimension in ("max_tables", "max_table_cells"):
+            for index in range(self.count if self.dimension == "max_tables" else 1):
+                rows = self.count - 1 if self.dimension == "max_table_cells" else 1
+                yield dk.ParsedTable(
+                    name=f"t{index}",
+                    columns=("n",),
+                    rows=tuple(("v",) for _ in range(rows)),
+                    locator=dk.DocumentSpan(start=index, end=index + 1),
+                )
+        else:
+            amount = self.count if self.dimension == "max_expanded_bytes" else 1
+            for index in range(amount):
+                yield dk.ParsedText(
+                    text="x",
+                    locator=dk.DocumentSpan(
+                        start=index,
+                        end=index + 1,
+                        page=self.count if self.dimension == "max_pages" else None,
+                        section="€" * self.count
+                        if self.dimension == "max_section_characters"
+                        else None,
+                    ),
+                )
+
+
+@pytest.mark.parametrize("size", [511, 512, 513])
+async def test_exact_section_character_cap(tmp_path: Path, size: int) -> None:
+    root = tmp_path / "inputs"
+    root.mkdir()
+    _ = (root / "orders.md").write_text("Order")
+    parser = _Meter(dimension="max_section_characters", count=size, log=tmp_path / "parser")
+    project = await dk.Client(
+        config=dk.ClientConfiguration(
+            base_dir=tmp_path,
+            readers=[FilesystemReader(name="inputs", root="inputs")],
+            processing=dk.InMemoryProcessing(parse_timeout_seconds=None),
+        ),
+        integrations=dk.ClientIntegrations(format_parsers={"document": parser}),
+    ).create_project(name="orders")
+    document = dk.Document(kind=dk.DocumentFormat.MD, path="orders.md")
+    limit = project.inspect_document_limits(document=document)["format.max_section_characters"]
+    cap = 512
+    assert limit.effective == cap
+    if size > cap:
+        with pytest.raises(dk.ResourceLimitError) as caught:
+            _ = await project.ingest_document(document=document)
+        assert caught.value.limit == limit
+        assert caught.value.observed == size
+        assert limit.explanation in str(caught.value)
+    else:
+        receipt = await project.ingest_document(document=document)
+        assert receipt.evidence[0].locator == dk.DocumentSpan(start=0, end=1, section="€" * size)
+
+
+@pytest.mark.parametrize("dimension", _DIMENSIONS)
+@pytest.mark.parametrize("count", [_CAP - 1, _CAP, _CAP + 1])
+async def test_exact_independent_processing_bounds(
+    tmp_path: Path, dimension: str, count: int
+) -> None:
+    root = tmp_path / "inputs"
+    root.mkdir()
+    raw = b"x" * count if dimension == "max_source_bytes" else b"x"
+    path = root / "private.md"
+    _ = path.write_bytes(raw)
+    log = tmp_path / "parser"
+    limits = dk.InMemoryProcessing.model_validate({dimension: _CAP, "parse_timeout_seconds": None})
+    project = await dk.Client(
+        config=dk.ClientConfiguration(
+            base_dir=tmp_path,
+            readers=[FilesystemReader(name="inputs", root="inputs")],
+            processing=limits,
+        ),
+        integrations=dk.ClientIntegrations(
+            format_parsers={"document": _Meter(dimension=dimension, count=count, log=log)}
+        ),
+    ).create_project(name="orders")
+    document = dk.Document(path=path.name, kind=dk.DocumentFormat.MD)
+    key = f"processing.{dimension}"
+    inspected = dk.inspect_limits(operation=project.ingest_document)[key]
+    assert inspected.origin is dk.LimitOrigin.PYTHON
+    assert inspected.effective == _CAP
+    if count > _CAP:
+        with pytest.raises(dk.ResourceLimitError) as caught:
+            _ = await project.ingest_document(document=document)
+        failure = caught.value
+        assert failure.limit == inspected
+        assert failure.observed == count
+        path.unlink()
+        assert inspected.explanation in str(failure)
+        assert "parse_timeout_seconds" not in str(failure)
+        assert "private" not in str(failure)
+        assert not (await project.list_sources()).items
+    else:
+        receipt = await project.ingest_document(document=document)
+        assert receipt.intake is not None
+        path.unlink()
+        assert receipt.intake.limits[key] == inspected
+        assert receipt.revision_id.value == "sha256:" + sha256(raw).hexdigest()
+    if count > _CAP and dimension == "max_source_bytes":
+        assert not log.exists()
+    else:
+        assert log.read_text() == sha256(raw).hexdigest()
+
+
+@pytest.mark.parametrize("count", [_CAP - 1, _CAP, _CAP + 1])
+async def test_charge_decoded_markdown_even_if_extension_ignores_it(
+    tmp_path: Path, count: int
+) -> None:
+    root = tmp_path / "inputs"
+    root.mkdir()
+    raw = ("é" + "x" * (count - 2)).encode()
+    assert len(raw) == count
+    _ = (root / "orders.md").write_bytes(raw)
+    log = tmp_path / "parser"
+    client = dk.Client(
+        config=dk.ClientConfiguration(
+            base_dir=tmp_path,
+            readers=[FilesystemReader(name="inputs", root="inputs")],
+            processing=dk.InMemoryProcessing(max_expanded_bytes=_CAP, parse_timeout_seconds=None),
+        ),
+        integrations=dk.ClientIntegrations(
+            format_parsers={"document": _Meter(dimension="max_expanded_bytes", count=1, log=log)}
+        ),
+    )
+    project = await client.create_project(name="orders")
+    document = dk.Document(kind=dk.DocumentFormat.MD, path="orders.md")
+    if count > _CAP:
+        with pytest.raises(dk.ResourceLimitError) as caught:
+            _ = await project.ingest_document(document=document)
+        assert (
+            caught.value.limit
+            == project.inspect_document_limits(document=document)["processing.max_expanded_bytes"]
+        )
+        assert caught.value.observed == count
+        assert not log.exists()
+        assert not (await project.list_sources()).items
+    else:
+        receipt = await project.ingest_document(document=document)
+        assert receipt.evidence
+        assert log.read_text() == sha256(raw).hexdigest()
+
+
+async def test_explicit_descriptor_limit_rejects_before_acquisition(tmp_path: Path) -> None:
+    project = await dk.Client(
+        config=dk.ClientConfiguration(
+            base_dir=tmp_path, processing=dk.InMemoryProcessing(max_pages=_CAP)
+        )
+    ).create_project(name="orders")
+    expected = dk.inspect_limits(operation=project.ingest_document)["processing.max_pages"]
+    for pages in (
+        dk.PageRange(start=1, end=_CAP + 1),
+        dk.PageRange(start=_CAP + 1, end=1_000_000_000_000_000_000_000_000_000_000),
+    ):
+        with pytest.raises(dk.ResourceLimitError) as caught:
+            _ = await project.ingest_document(document=dk.PDF(path="absent.pdf", pages=pages))
+        assert caught.value.limit == expected
+        assert caught.value.observed == pages.end
+
+
+async def test_inspect_stricter_format_ceiling_without_opening_source(tmp_path: Path) -> None:
+    mib = 1024 * 1024
+    project = await dk.Client(
+        config=dk.ClientConfiguration(
+            base_dir=tmp_path, processing=dk.InMemoryProcessing(max_expanded_bytes=600 * mib)
+        ),
+        integrations=dk.ClientIntegrations(format_parsers={"word": dk.DoclingParser()}),
+    ).create_project(name="orders")
+    selected = project.inspect_document_limits(document=dk.Word(path="absent.docx"))
+    limit = selected["processing.max_expanded_bytes"]
+    assert limit.configured == 600 * mib
+    assert limit.effective == 512 * mib
+    assert limit.controlling == ("format.docx.max_total_bytes",)
+    assert "format" in limit.next_action
+    assert selected["format.max_member_bytes"].effective == 128 * mib
+    entries = 10_000
+    assert selected["format.max_archive_entries"].effective == entries
+
+
+@dataclass(frozen=True, kw_only=True)
+class _Interval:
+    parser_id: str = "outer-interval"
+    parser_version: str = "1"
+
+    def parse(
+        self,
+        *,
+        content: dk.AcquiredSource,
+        descriptor: dk.FileDescriptor,
+        limits: dk.ProcessingLimits,
+    ) -> Iterator[dk.ParsedText]:
+        assert descriptor.format == "pdf"
+        assert limits.max_pages >= 3  # noqa: PLR2004 - Interval ends on page three.
+        assert content.stream.read().startswith(b"%PDF-")
+        for page, value in ((1, "x"), (2, "yz"), (3, "x")):
+            yield dk.ParsedText(
+                text=value, locator=dk.DocumentSpan(page=page, start=0, end=len(value))
+            )
+
+
+@pytest.mark.parametrize("maximum", [3, 4, 5])
+async def test_budget_counts_discarded_gap_without_releasing_it_as_evidence(
+    tmp_path: Path, maximum: int
+) -> None:
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    _ = (inputs / "orders.pdf").write_bytes(b"%PDF-1.7\n% recorded\n%%EOF")
+    project = await dk.Client(
+        config=dk.ClientConfiguration(
+            base_dir=tmp_path,
+            readers=[dk.FilesystemReader(name="inputs", root="inputs")],
+            processing=dk.InMemoryProcessing(max_expanded_bytes=maximum),
+        ),
+        integrations=dk.ClientIntegrations(format_parsers={"pdf": _Interval()}),
+    ).create_project(name="orders")
+    chosen = dk.PDF(path="orders.pdf", pages=[1, 3])
+    amount = len(b"xyzx")
+    if amount > maximum:
+        with pytest.raises(dk.ResourceLimitError) as caught:
+            _ = await project.ingest_document(document=chosen)
+        assert caught.value.limit is not None
+        assert caught.value.limit.path == "processing.max_expanded_bytes"
+        assert caught.value.observed == amount
+        assert not (await project.list_sources()).items
+    else:
+        result = await project.ingest_document(document=chosen)
+        assert result.intake is not None
+        assert result.intake.selected_pages == (1, 3)
+        assert result.intake.omitted == (dk.DocumentSpan(page=2, start=0, end=2),)
+        assert tuple(e.locator for e in result.evidence) == tuple(
+            dk.DocumentSpan(page=page, start=0, end=1) for page in (1, 3)
+        )
+
+
+async def test_independent_limit_inventory_and_batch_overrides(tmp_path: Path) -> None:
+    mib = 1024 * 1024
+    expected = {
+        "processing.max_source_bytes": (64 * mib, "bytes"),
+        "processing.max_expanded_bytes": (256 * mib, "bytes"),
+        "processing.max_pages": (1000, "count"),
+        "processing.max_table_cells": (1_000_000, "count"),
+        "processing.max_tables": (128, "count"),
+        "processing.max_concurrent_sources": (2, "count"),
+        "processing.parse_timeout_seconds": (300, "seconds"),
+        "source_selection.max_files": (1000, "count"),
+        "source_selection.max_listing_entries": (10_000, "count"),
+        "source_selection.max_listing_depth": (32, "count"),
+        "source_selection.listing_timeout_seconds": (60, "seconds"),
+    }
+    client = dk.Client(config=dk.ClientConfiguration(base_dir=tmp_path))
+    project = await client.create_project(name="orders")
+    all_settings = client.inspect_configuration().limits
+    batch = dk.inspect_limits(operation=project.ingest_documents)
+    assert {record.path for record in batch} == set(expected)
+    for path, (number, unit) in expected.items():
+        for report in (all_settings, batch):
+            record = report[path]
+            assert record.origin is dk.LimitOrigin.DEFAULT
+            assert record.configured == record.effective == number
+            assert record.unit == unit
+            assert record.controlling == (path,)
+            assert all(
+                fact in record.explanation
+                for fact in (path, str(number), unit, "default", record.next_action)
+            )
+    overridden = dk.inspect_limits(
+        operation=project.ingest_documents, max_files=2, max_concurrent_sources=1
+    )
+    for path in ("source_selection.max_files", "processing.max_concurrent_sources"):
+        ceiling = overridden[path]
+        assert ceiling.origin is dk.LimitOrigin.OVERRIDE
+        assert ceiling.controlling == (path.split(".")[-1],)
+        assert tuple(c.value for c in ceiling.constraints) == (ceiling.effective, expected[path][0])
+    files = ("format.max_section_characters", "parser.max_result_bytes")
+    common = {files[0]: (512, "characters"), files[1]: (512 * mib, "bytes")}
+    archive = {"format.max_archive_entries": (10_000, "count")}
+    column = {"format.max_columns": (16_384, "count")}
+    for descriptor, specific in (
+        (dk.PDF(path="absent.pdf"), {}),
+        (dk.Document(path="absent.md", kind=dk.DocumentFormat.MD), {}),
+        (dk.Word(path="absent.docx"), {**archive, "format.max_member_bytes": (128 * mib, "bytes")}),
+        (
+            dk.Excel(path="absent.xlsx"),
+            {**archive, **column, "format.max_rows": (1_048_576, "count")},
+        ),
+        (
+            dk.CSV(path="absent.csv"),
+            {**column, "format.max_field_characters": (2**31 - 1, "characters")},
+        ),
+    ):
+        profile = project.inspect_document_limits(document=descriptor)
+        host = profile["host.parse_timeout_seconds"]
+        assert host.state is dk.LimitState.UNKNOWN
+        assert host.origin is dk.LimitOrigin.HOST
+        observed = {
+            item.path: (item.effective, item.unit)
+            for item in profile
+            if item.origin in (dk.LimitOrigin.PARSER, dk.LimitOrigin.FORMAT)
+        }
+        assert observed == common | specific
+        for path, (value, unit) in observed.items():
+            facts = profile[path].explanation
+            assert all(word in facts for word in (path, unit, str(value), "format or parser"))
+
+
+@dataclass(frozen=True, kw_only=True)
+class _Coverage:
+    parser_id: str = "fixture-coverage"
+    parser_version: str = "1"
+
+    def parse(
+        self,
+        *,
+        content: dk.AcquiredSource,
+        descriptor: dk.FileDescriptor,
+        limits: dk.ProcessingLimits,
+    ) -> Iterator[dk.ParsedText | dk.CoverageUnit]:
+        assert isinstance(descriptor, dk.PDF)
+        assert content.byte_length <= limits.max_source_bytes
+        one = dk.DocumentSpan(page=1, start=0, end=1)
+        yield dk.ParsedText(text="a", locator=one)
+        for page, status in enumerate(
+            (
+                dk.CoverageStatus.EMPTY,
+                dk.CoverageStatus.UNSUPPORTED,
+                dk.CoverageStatus.UNREADABLE,
+                dk.CoverageStatus.DEFERRED,
+                dk.CoverageStatus.OMITTED,
+            ),
+            start=2,
+        ):
+            yield dk.CoverageUnit(locator=dk.DocumentSpan(page=page, start=0, end=1), status=status)
+        if content.stream.read().endswith(b"conflict"):
+            yield dk.CoverageUnit(locator=one, status=dk.CoverageStatus.UNREADABLE)
+
+
+async def test_partial_coverage_survives_reopen_and_contradictions_cannot_replace_it(
+    tmp_path: Path,
+) -> None:
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    path = inputs / "report.pdf"
+    _ = path.write_bytes(b"%PDF-1.7\n% recorded\n%%EOF")
+    config = dk.ClientConfiguration(
+        base_dir=tmp_path,
+        readers=[dk.FilesystemReader(name="inputs", root="inputs")],
+        retention=dk.DataRetentionPolicy.confidential().with_changes(extracted_text=True),
+    )
+    adapters = dk.ClientIntegrations(format_parsers={"pdf": _Coverage()})
+    project = await dk.Client(config=config, integrations=adapters).create_project(name="orders")
+    chosen = dk.PDF(path=path.name, pages=dk.PageRange(start=1, end=5))
+    result = await project.ingest_document(document=chosen, idempotency_key="partial")
+    assert result.intake is not None
+    assert result.intake.selected_pages == (1, 2, 3, 4, 5)
+    assert result.intake.omitted == (dk.DocumentSpan(page=6, start=0, end=1),)
+    assert {
+        item.locator.page: item.status.value
+        for item in result.intake.coverage
+        if isinstance(item.locator, dk.DocumentSpan)
+    } == {1: "processed", 2: "empty", 3: "unsupported", 4: "unreadable", 5: "deferred"}
+    (citation,) = result.evidence
+    prior = await project.get_source(source_id=result.source_id)
+    _ = path.write_bytes(b"%PDF-1.7\n% recorded\n%%EOF\n%conflict")
+    with pytest.raises(dk.SourceReadError):
+        _ = await project.ingest_document_revision(source=prior, document=chosen)
+    reopened = await dk.Client(config=config, integrations=adapters).get_project(name="orders")
+    assert await reopened.get_source(source_id=prior.id) == prior
+    assert await reopened.ingest_document(document=chosen, idempotency_key="partial") == result
+    assert (await reopened.get_evidence(evidence=citation)).excerpt == "a"

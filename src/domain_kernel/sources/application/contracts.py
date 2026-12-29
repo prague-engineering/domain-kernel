@@ -2,14 +2,21 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence  # noqa: TC003 - Pydantic resolves descriptor schemas.
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime  # noqa: TC003 - Pydantic resolves statement fields.
 from enum import StrEnum, unique
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Annotated, Literal, Self, overload
 
-from pydantic import Field, StrictBool, field_validator, model_validator
+from pydantic import (
+    Field,
+    StrictBool,
+    ValidationInfo,
+    field_serializer,
+    field_validator,
+    model_validator,
+)
 
 from domain_kernel.configuration import ConfigurationModel, NonEmpty, PositiveInt
 from domain_kernel.shared.diagnostics.issue import Issue
@@ -20,6 +27,7 @@ from domain_kernel.shared.json_value import JsonValue  # noqa: TC001 - Pydantic 
 from domain_kernel.shared.validators.runtime_type_validation import RuntimeTypeValidation
 from domain_kernel.shared.validators.sequence_validation import SequenceValidation
 from domain_kernel.shared.validators.text_validation import TextValidation
+from domain_kernel.sources.domain.bounds import BoundExceededError
 from domain_kernel.sources.domain.document_formats import DocumentFormat
 from domain_kernel.sources.domain.models import IngestedSource
 from domain_kernel.sources.domain.parsed import ParsedPart, ParsedPayload, ParsedSourceOrigin
@@ -32,6 +40,9 @@ from domain_kernel.sources.domain.statements import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from domain_kernel.limits import LimitRecord
     from domain_kernel.shared.diagnostics.issue_severity import IssueSeverity
     from domain_kernel.sources.domain.models import SourceRevision
 
@@ -100,6 +111,30 @@ class FileInput(ConfigurationModel):
         )
 
 
+class PageRange(ConfigurationModel):
+    """Select consecutive one-based physical PDF pages, including both endpoints."""
+
+    start: PositiveInt
+    end: PositiveInt
+
+    @field_validator("start", "end", mode="before")
+    @classmethod
+    def _integer(cls, value: object) -> int:
+        if type(value) is not int:
+            raise ValueError("Supply exact integer page numbers")
+        return value
+
+    @model_validator(mode="after")
+    def _ordered(self) -> Self:
+        if self.end < self.start:
+            raise ValueError("Select pages in ascending order within each range")
+        return self
+
+
+def _page_start(choice: int | PageRange, /) -> int:
+    return choice if isinstance(choice, int) else choice.start
+
+
 class PDF(FileInput):
     """Acquire a PDF, with optional one-based pages for an installed parser."""
 
@@ -112,7 +147,7 @@ class PDF(FileInput):
             path: str | Path,
             location: None = None,
             expected_hash: ContentHash | None = None,
-            pages: Sequence[int] | None = None,
+            pages: int | PageRange | Sequence[int | PageRange] | None = None,
         ) -> None: ...
 
         @overload
@@ -122,7 +157,7 @@ class PDF(FileInput):
             location: ReaderLocation,
             path: None = None,
             expected_hash: ContentHash | None = None,
-            pages: Sequence[int] | None = None,
+            pages: int | PageRange | Sequence[int | PageRange] | None = None,
         ) -> None: ...
 
         def __init__(self, **data: object) -> None:
@@ -130,17 +165,80 @@ class PDF(FileInput):
             ConfigurationModel.__init__(self, **data)
 
     format: Literal["pdf"] = Field(default="pdf", init=False)
-    pages: Sequence[PositiveInt] | None = None
+    pages: Sequence[PositiveInt | PageRange] | None = None
+
+    @field_validator("pages", mode="before")
+    @classmethod
+    def _choices(cls, value: object, info: ValidationInfo) -> object:
+        if value is None:
+            return None
+        if type(value) in (int, PageRange):
+            return (value,)
+        if not isinstance(value, Sequence) or not SequenceValidation.is_non_string_sequence(
+            value=value
+        ):
+            raise ValueError("Select one page, an inclusive range or a sequence of either")
+        choices: tuple[object, ...] = tuple(value)
+        if not choices or any(
+            type(item) not in (int, PageRange) and not (info.mode == "json" and type(item) is dict)
+            for item in choices
+        ):
+            raise ValueError("Select positive integer pages or inclusive page ranges")
+        return list(choices)
 
     @field_validator("pages")
     @classmethod
-    def _pages(cls, value: Sequence[int] | None) -> tuple[int, ...] | None:
+    def _pages(cls, value: Sequence[int | PageRange] | None) -> tuple[int | PageRange, ...] | None:
         if value is None:
             return None
-        pages = tuple(value)
-        if not pages or len(set(pages)) != len(pages):
-            raise ValueError("Select distinct positive page numbers")
+        pages = tuple(sorted(value, key=_page_start))
+        end = 0
+        for choice in pages:
+            if _page_start(choice) <= end:
+                raise ValueError("Select distinct pages without overlapping ranges")
+            end = choice if isinstance(choice, int) else choice.end
         return pages
+
+    @field_validator("pages", mode="wrap")
+    @classmethod
+    def _lazy_pages(cls, value: object, validate: Callable[[object], object]) -> object:
+        # A Python range can exceed even the platform's length type. Inspect its endpoints
+        # and retain a constant-space, ascending sequence until the operation applies its cap.
+        if not isinstance(value, range):
+            return validate(value)
+        if not value or min(value[0], value[-1]) < 1:
+            raise ValueError("Select one or more positive page numbers")
+        first, last = sorted((value[0], value[-1]))
+        if abs(value.step) == 1:
+            return (PageRange(start=first, end=last),)
+        return range(first, last + 1, abs(value.step))
+
+    @field_serializer("pages")
+    def _wire_pages(
+        self, value: Sequence[int | PageRange] | None
+    ) -> tuple[int | PageRange, ...] | None:
+        return None if value is None else tuple(value)
+
+    def selected_pages(self, *, max_pages: int) -> tuple[int, ...] | None:
+        """Check the highest position before expanding any disjoint ranges."""
+        if type(max_pages) is not int or max_pages < 1:
+            raise ValueError("Supply a positive PDF page limit")
+        if self.pages is None:
+            return None
+        last = self.pages[-1]
+        if (last if isinstance(last, int) else last.end) > max_pages:
+            raise BoundExceededError(
+                path="processing.max_pages",
+                observed=last if isinstance(last, int) else last.end,
+                message="Select PDF pages within processing.max_pages.",
+            )
+        return tuple(
+            page
+            for choice in self.pages
+            for page in (
+                (choice,) if isinstance(choice, int) else range(choice.start, choice.end + 1)
+            )
+        )
 
 
 class CSV(FileInput):
@@ -401,6 +499,21 @@ class CopyTo(ConfigurationModel):
     store: NonEmpty
 
 
+def document_names(
+    *, source: SourceDescriptor, name: str | None, display_name: str | None
+) -> tuple[str, str]:
+    """Resolve the lookup path and human label independently for reader files."""
+    if isinstance(source, FileInput):
+        path = PurePosixPath(source.resolved_location().path)
+        if name is None:
+            name, _ = LookupNamingPolicy.resolve_names(
+                name=None, display_name=path.with_suffix("").as_posix()
+            )
+        if display_name is None:
+            display_name = path.stem
+    return LookupNamingPolicy.resolve_names(name=name, display_name=display_name)
+
+
 class SourceInput(ConfigurationModel):
     """One independently committed item in a batch source selection."""
 
@@ -412,8 +525,17 @@ class SourceInput(ConfigurationModel):
 
     @model_validator(mode="after")
     def _names(self) -> Self:
-        _ = LookupNamingPolicy.resolve_names(name=self.name, display_name=self.display_name)
+        _ = document_names(source=self.source, name=self.name, display_name=self.display_name)
         return self
+
+
+def document_input(*, item: SourceInput | SourceDescriptor) -> SourceInput:
+    """Resolve this item's lookup path and label before selection."""
+    selected = item if isinstance(item, SourceInput) else SourceInput(source=item)
+    name, display_name = document_names(
+        source=selected.source, name=selected.name, display_name=selected.display_name
+    )
+    return selected.model_copy(update={"name": name, "display_name": display_name})
 
 
 class SourceFolder(ConfigurationModel):
@@ -510,6 +632,8 @@ class IngestionFailure:
     issue: Issue
     retryable: bool
     location: ReaderLocation | None = None
+    limit: LimitRecord | None = None
+    observed: int | float | None = None
 
     def __post_init__(self) -> None:
         """Keep location and diagnostics as structured values."""

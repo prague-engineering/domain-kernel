@@ -110,6 +110,34 @@ class CellRange:
             raise ValueError("Use an A1 cell range and the declared locator kind")
 
 
+def _cell_address(*, value: str) -> tuple[int, str]:
+    match = re.fullmatch(r"\$?([A-Z]{1,3})\$?([1-9][0-9]*)", value)
+    if match is None:
+        raise ValueError("Select one cell using a supported A1 address")
+    position = 0
+    for letter in match[1]:
+        position = position * 26 + ord(letter) - ord("A") + 1
+    return position, match[2]
+
+
+def cell_offset(*, record: CellRange, width: int, locator: CellRange) -> int:
+    """Verify a single cell against the cited record, including non-A start columns."""
+    if record.sheet != locator.sheet:
+        raise ValueError("Select a cell on the cited sheet")
+    first, _, last = record.cells.partition(":")
+    left, first_row = _cell_address(value=first)
+    right, last_row = _cell_address(value=last or first)
+    position, row = _cell_address(value=locator.cells)
+    if (
+        first_row != row
+        or last_row != row
+        or not left <= position <= right
+        or right - left + 1 != width
+    ):
+        raise ValueError("Select one cell in the exact cited row")
+    return position - left
+
+
 @dataclass(frozen=True, kw_only=True)
 class StatementSpan:
     """Character offsets within the captured statement."""

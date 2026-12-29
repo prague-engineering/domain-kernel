@@ -1,0 +1,201 @@
+"""Normalize one document inside the lifetime of a single, stoppable parser job."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from io import BytesIO
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
+
+from domain_kernel.shared.domain.codecs.record_codec import RecordCodec
+from domain_kernel.shared.errors.missing_capability_error import MissingCapabilityError
+from domain_kernel.shared.errors.source_read_error import SourceReadError
+from domain_kernel.shared.hashing import Hashing
+from domain_kernel.sources.application.contracts import PDF, document_kind
+from domain_kernel.sources.application.document_inputs import check_payload
+from domain_kernel.sources.application.evidence_integrity import evidence_digest
+from domain_kernel.sources.application.file_parsing import FileParsing, parse_file
+from domain_kernel.sources.application.parsed_sources import iter_excerpts
+from domain_kernel.sources.application.ports import AcquiredSource, SourceBuffer
+from domain_kernel.sources.domain.bounds import applied_limits
+from domain_kernel.sources.domain.coverage import CoverageStatus
+from domain_kernel.sources.domain.document_formats import DocumentFormat
+from domain_kernel.sources.domain.models import ProcessingRecord
+from domain_kernel.sources.domain.parsed import DocumentSpan
+
+if TYPE_CHECKING:
+    from domain_kernel.limits import LimitReport
+    from domain_kernel.shared.identifiers.content_hash import ContentHash
+    from domain_kernel.sources.application.contracts import FileDescriptor
+    from domain_kernel.sources.application.ports import FormatParser
+    from domain_kernel.sources.domain.models import (
+        Evidence,
+        FileOrigin,
+        ProcessingLimits,
+        SourceProfile,
+        SourceRevision,
+    )
+    from domain_kernel.sources.domain.parsed import EvidenceLocator, ParsedTable, ParsedText
+
+
+DOCUMENT_FINGERPRINT = "document-v1/"
+
+
+@runtime_checkable
+class _ParserClock(Protocol):
+    @property
+    def parse_timeout_seconds(self) -> int | None: ...
+
+
+def profile_limits(
+    *, parser: FormatParser | None, descriptor: FileDescriptor, limits: LimitReport
+) -> LimitReport:
+    """Preserve both independent clocks, including ties and explicit SDK disablement."""
+    ceiling = parser.parse_timeout_seconds if isinstance(parser, _ParserClock) else None
+    if ceiling is not None and (type(ceiling) is not int or ceiling <= 0):
+        raise MissingCapabilityError(
+            message="Declare a positive parser.parse_timeout_seconds ceiling or None."
+        )
+    return applied_limits(
+        limits=limits, kind=document_kind(descriptor=descriptor), parser_timeout=ceiling
+    )
+
+
+@dataclass(frozen=True, kw_only=True)
+class DocumentJob:
+    """Only trusted host parser configuration and verified file identity cross this boundary."""
+
+    parser: FormatParser
+    descriptor: FileDescriptor
+    limits: ProcessingLimits
+    revision: SourceRevision
+    origin: FileOrigin
+    digest: ContentHash
+    implementation: tuple[str, str]
+    reparse: bool = False
+
+
+@dataclass(frozen=True, kw_only=True)
+class NormalizedFile:
+    """One typed, detached result, without the input buffer or parser state."""
+
+    profile: SourceProfile
+    evidence: tuple[Evidence, ...]
+    normalized_digest: ContentHash
+    texts: tuple[ParsedText, ...]
+    tables: tuple[ParsedTable, ...]
+    selected_pages: tuple[int, ...]
+    omitted: tuple[EvidenceLocator, ...]
+
+    def parsed(self) -> FileParsing:
+        """Recover the normalized parts for permitted retention or exact resolution."""
+        return FileParsing(
+            pages=self.profile.page_count,
+            sections=tuple(self.profile.sections),
+            tables=self.tables,
+            texts=self.texts,
+            coverage=tuple(self.profile.coverage),
+            omitted=self.omitted,
+        )
+
+
+class DocumentWorker(Protocol):
+    """Stop, drain and reclaim temporary resources before a process slot is released."""
+
+    def require(self, *, parser: FormatParser) -> None:
+        """Refuse an extension that cannot run with a cancellable lifetime."""
+        ...
+
+    async def normalize(self, *, job: DocumentJob, content: bytes) -> NormalizedFile:
+        """Run all parsing stages under the same deadline."""
+        ...
+
+
+def _selection(*, job: DocumentJob, parsed: FileParsing) -> tuple[FileDescriptor, tuple[int, ...]]:
+    descriptor = job.descriptor
+    if document_kind(descriptor=descriptor) is not DocumentFormat.PDF:
+        return descriptor, ()
+    pages = tuple(
+        sorted(
+            {
+                unit.locator.page
+                for unit in parsed.coverage
+                if isinstance(unit.locator, DocumentSpan) and unit.locator.page is not None
+            }
+        )
+    )
+    if not pages:
+        raise SourceReadError(message="Use a PDF parser that accounts for physical pages.")
+    if isinstance(descriptor, PDF):
+        selected = descriptor.selected_pages(max_pages=job.limits.max_pages)
+        if selected is not None and selected != pages:
+            raise SourceReadError(message="Select existing PDF pages with explicit coverage.")
+        descriptor = descriptor.model_copy(update={"pages": pages})
+    return descriptor, pages
+
+
+def normalize_document(*, job: DocumentJob, content: bytes) -> NormalizedFile:
+    """Capture normalized content, selection and evidence digest in the owned process."""
+    if (job.parser.parser_id, job.parser.parser_version) != job.implementation:
+        raise MissingCapabilityError(message="Restore the inspected parser version and assets.")
+    check_payload(descriptor=job.descriptor, content=content, limits=job.limits)
+    with BytesIO(content) as stream:
+        parsed = parse_file(
+            parser=job.parser,
+            acquired=AcquiredSource(
+                stream=SourceBuffer(data=stream),
+                origin=job.origin,
+                byte_length=len(content),
+                content_hash=job.digest,
+            ),
+            descriptor=job.descriptor,
+            limits=job.limits,
+            mode="reopen" if job.reparse else "document",
+        )
+    descriptor, pages = _selection(job=job, parsed=parsed)
+    options = descriptor.model_dump_json(exclude={"path", "location", "expected_hash"})
+    fingerprint = Hashing.hash_bytes(
+        content=RecordCodec.encode(
+            value=(
+                options,
+                job.implementation,
+                parsed.coverage,
+                parsed.omitted,
+                parsed.texts,
+                parsed.tables,
+            )
+        )
+    )
+    processing = ProcessingRecord(
+        source=job.revision,
+        parser_id=job.implementation[0],
+        parser_version=job.implementation[1],
+        parser_options=options,
+        fingerprint=DOCUMENT_FINGERPRINT + fingerprint.value,
+    )
+    profile, evidence = parsed.capture(processing=processing, descriptor=descriptor)
+    available = {item.locator for item in evidence}
+    unavailable = {
+        unit.locator for unit in parsed.coverage if unit.status is not CoverageStatus.PROCESSED
+    }
+    if (
+        not parsed.coverage
+        or len(available) != len(evidence)
+        or available.intersection(unavailable)
+        or available.intersection(parsed.omitted)
+    ):
+        raise SourceReadError(
+            message="Require distinct locations and consistent document coverage."
+        )
+    digest = evidence_digest(
+        profile=profile,
+        excerpts=iter_excerpts(evidence=evidence, parts=(*parsed.texts, *parsed.tables)),
+    )
+    return NormalizedFile(
+        profile=profile,
+        evidence=evidence,
+        normalized_digest=digest,
+        texts=parsed.texts,
+        tables=parsed.tables,
+        selected_pages=pages,
+        omitted=parsed.omitted,
+    )

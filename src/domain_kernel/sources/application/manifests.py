@@ -24,6 +24,8 @@ from domain_kernel.sources.application.contracts import (
 )
 from domain_kernel.sources.domain.identifiers.source_manifest_id import SourceManifestId  # noqa: TC001 - Runtime manifest schema.
 
+DOCUMENT_KEY = "dk-document-entry-"
+
 
 class ManifestItem(ConfigurationModel):
     """One selected file or its structured planning issue."""
@@ -100,7 +102,7 @@ class SourceManifest(ManifestPayload):
 
 def child_request_key(*, manifest_id: SourceManifestId, entry: SourceEntry) -> str:
     """Bind one child request to its manifest and exact selected provider entry."""
-    return Hashing.hash_json(
+    digest = Hashing.hash_json(
         value=(
             "source-manifest-entry-v1",
             manifest_id.value,
@@ -110,3 +112,4 @@ def child_request_key(*, manifest_id: SourceManifestId, entry: SourceEntry) -> s
             entry.provider_version,
         )
     ).value
+    return DOCUMENT_KEY + digest if manifest_id.value.startswith("document-") else digest

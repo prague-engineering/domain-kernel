@@ -9,11 +9,11 @@ from typing import TYPE_CHECKING, final, override
 
 from domain_kernel.shared.application.results.page import Page
 from domain_kernel.shared.domain.validators.path_validation import PathValidation
-from domain_kernel.shared.errors.resource_limit_error import ResourceLimitError
 from domain_kernel.shared.errors.source_read_error import SourceReadError
 from domain_kernel.shared.hashing import Hashing
 from domain_kernel.sources.application.contracts import ReaderLocation, SourceEntry, SourceEntryKind
 from domain_kernel.sources.application.ports import AcquiredSource, SourceBuffer, SourceReader
+from domain_kernel.sources.domain.bounds import BoundExceededError
 from domain_kernel.sources.domain.errors.source_revision_mismatch_error import (
     SourceRevisionMismatchError,
 )
@@ -60,10 +60,18 @@ def read_s3_body(*, response: GetObjectOutputTypeDef, limit: int) -> bytes:
     with closing(response["Body"]) as stream:
         length = response.get("ContentLength", -1)
         if length > limit:
-            raise ResourceLimitError(message="Select an S3 object within the byte limit.")
+            raise BoundExceededError(
+                path="processing.max_source_bytes",
+                observed=length,
+                message="Select an S3 object within the byte limit.",
+            )
         data = stream.read(limit + 1)
     if len(data) > limit:
-        raise ResourceLimitError(message="Select an S3 object within the byte limit.")
+        raise BoundExceededError(
+            path="processing.max_source_bytes",
+            observed=len(data),
+            message="Select an S3 object within the byte limit.",
+        )
     if len(data) != length:
         raise SourceReadError(message="Retry an incomplete S3 object read.", retryable=True)
     return data
@@ -166,7 +174,11 @@ class S3ReaderAdapter(SourceReader):
             ):
                 raise SourceRevisionMismatchError
             if head.get("ContentLength", 0) > limit:
-                raise ResourceLimitError(message="Select an S3 object within the byte limit.")
+                raise BoundExceededError(
+                    path="processing.max_source_bytes",
+                    observed=head["ContentLength"],
+                    message="Select an S3 object within the byte limit.",
+                )
             request: GetObjectRequestTypeDef = {"Bucket": self._config.bucket, "Key": key}
             if version and version != "null":
                 request["VersionId"] = version

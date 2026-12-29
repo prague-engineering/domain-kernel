@@ -1,0 +1,385 @@
+"""Exercise the public document journey against independent, local source records."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import replace
+from datetime import UTC, datetime
+from hashlib import sha256
+from typing import TYPE_CHECKING
+
+import pytest
+
+import domain_kernel as dk
+from domain_kernel.configuration import FilesystemReader, Retention
+from tests.support.document_parser import TextParser
+from tests.support.evidence_reader import OfflineResolver
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+
+pytestmark = [
+    pytest.mark.integration,
+    pytest.mark.asyncio,
+    pytest.mark.usefixtures("no_document_dispatch"),
+]
+_DEFAULT_TIMEOUT = 300
+_LONG_TIMEOUT = 600
+_ORDER = "Order 27, €420. Order 27, €420."
+
+
+def _client(*, root: Path, version: str = "1", timeout: int | None = 300) -> dk.Client:
+    parser = TextParser()
+    parser.parser_version = version
+    return dk.Client(
+        actor="recorder",
+        config=dk.ClientConfiguration(
+            base_dir=root,
+            readers=[FilesystemReader(name="inputs", root="inputs")],
+            processing=dk.InMemoryProcessing(parse_timeout_seconds=timeout),
+            retention=Retention(extracted_text=True),
+        ),
+        integrations=dk.ClientIntegrations(
+            format_parsers={"document": parser},
+            parsed_source_providers=[
+                dk.ParsedSourceProvider(name="ledger", resolver=OfflineResolver())
+            ],
+        ),
+    )
+
+
+def _authored(*, statement: bool, text: str) -> dk.Statement | dk.ParsedSource:
+    if statement:
+        return dk.Statement(
+            text=text,
+            speaker=dk.Person(id=dk.PersonId("clerk"), name="Ava", role="Buyer"),
+            context="Invoice review",
+            form=dk.StatementForm.QUOTATION,
+            intent=dk.StatementIntent.ASSERTION,
+        )
+    return dk.ParsedSource(
+        origin=dk.ParsedSourceOrigin(
+            provider="ledger",
+            document_id="orders",
+            document_revision="1" if text == _ORDER else "2",
+            captured_at=datetime(2026, 12, 1, tzinfo=UTC),
+        ),
+        parts=(dk.ParsedText(text=text, locator=dk.ExternalLocation(key="order-27")),),
+    )
+
+
+@pytest.mark.parametrize("statement", [True, False])
+@pytest.mark.parametrize(
+    ("name", "display", "expected"),
+    [
+        ("order-27", None, ("order-27", "order-27")),
+        (None, "Order 27", ("order-27", "Order 27")),
+        ("order-copy", "Order 27", ("order-copy", "Order 27")),
+        ("order-copy", "27", ("order-copy", "27")),
+    ],
+)
+async def test_authored_identity_survives_revision_and_restart(
+    tmp_path: Path,
+    *,
+    statement: bool,
+    name: str | None,
+    display: str | None,
+    expected: tuple[str, str],
+) -> None:
+    project = await _client(root=tmp_path).create_project(name="orders")
+    document = _authored(statement=statement, text=_ORDER)
+    with pytest.raises(ValueError, match="display name or an explicit name"):
+        _ = await project.ingest_document(document=document)
+    with pytest.raises(ValueError, match="explicit name"):
+        _ = await project.ingest_document(document=document, display_name="27")
+    assert not (await project.list_sources()).items
+    first = await project.ingest_document(
+        document=document, name=name, display_name=display, idempotency_key="original"
+    )
+    assert first.revision_id.value == _authored_digest(statement=statement)
+    assert first.intake is not None
+    (item,) = first.evidence
+    assert first.intake.processing == item.processing
+    assert first.intake.coverage == (
+        dk.CoverageUnit(locator=item.locator, status=dk.CoverageStatus.PROCESSED),
+    )
+    inspected = await project.get_source(name=expected[0])
+    assert (inspected.name, inspected.display_name) == expected
+    updated = await project.ingest_document_revision(
+        source=inspected, document=_authored(statement=statement, text="Corrected order.")
+    )
+    assert updated.revision_id != first.revision_id
+    reopened = await _client(root=tmp_path).get_project(name="orders")
+    current = await reopened.get_source(source_id=first.source_id)
+    assert current == replace(inspected, version=2)
+    assert updated.source_id == first.source_id
+    assert (
+        await reopened.ingest_document(
+            document=document, name=name, display_name=display, idempotency_key="original"
+        )
+        == first
+    )
+    exact = await reopened.get_evidence(evidence=item)
+    assert exact.excerpt == _ORDER
+    if statement:
+        assert isinstance(exact.origin, dk.StatementOrigin)
+        assert exact.origin.recorded_by == "recorder"
+        assert exact.origin.speaker.role == "Buyer"
+        assert item.locator == dk.StatementSpan(start=0, end=len(_ORDER))
+    else:
+        assert item.locator == dk.ExternalLocation(key="order-27")
+    with pytest.raises(dk.StaleStateError):
+        _ = await reopened.ingest_document_revision(source=inspected, document=document)
+    assert await reopened.get_source(name=expected[0]) == current
+
+
+def _markdown(*, path: str) -> dk.Document:
+    return dk.Document(path=path, kind=dk.DocumentFormat.MD)
+
+
+async def test_path_names_order_and_exclusive_folder_selector(tmp_path: Path) -> None:
+    root = tmp_path / "inputs" / "Year 26"
+    root.mkdir(parents=True)
+    for filename in ("Net.Fees.md", "Alpha.md"):
+        _ = (root / filename).write_text(_ORDER)
+    client = _client(root=tmp_path)
+    project = await client.create_project(name="orders")
+    folder = dk.SourceFolder(location=dk.ReaderLocation(reader="inputs", path="Year 26"))
+    one = _markdown(path="Year 26/Net.Fees.md")
+    with pytest.raises(ValueError, match="exactly one"):
+        _ = await project.ingest_documents()
+    with pytest.raises(ValueError, match="exactly one"):
+        _ = await project.ingest_documents(documents=[one], folder=folder)
+    assert not (await project.list_sources()).items
+    first = await project.ingest_document(document=one)
+    assert first.revision_id.value == "sha256:" + sha256(_ORDER.encode()).hexdigest()
+    assert first.intake is not None
+    assert first.intake.processing.parser_id == "fixture-prose"
+    assert first.intake.processing.parser_version == "1"
+    assert first.intake.limits["processing.parse_timeout_seconds"].configured == _DEFAULT_TIMEOUT
+    inspected = await project.get_source(name="year-26-net-fees")
+    assert inspected.display_name == "Net.Fees"
+    with pytest.raises(dk.SourceAlreadyExistsError):
+        _ = await project.ingest_document(document=one, display_name="Another label")
+    batch = await project.ingest_documents(
+        documents=[
+            dk.SourceInput(source=one, name="fees"),
+            _markdown(path="other.md"),
+            dk.SourceInput(
+                source=dk.Document(
+                    location=dk.ReaderLocation(reader="inputs", path="Year 26/Alpha.md"),
+                    kind=dk.DocumentFormat.MD,
+                ),
+                display_name="27",
+            ),
+            dk.SourceInput(source=one, name="copy", display_name="A copy"),
+        ],
+    )
+    assert [item.input.name for item in batch.successes] == ["fees", "year-26-alpha", "copy"]
+    assert batch.items[1] == batch.failures[0]
+    assert [item.input.display_name for item in batch.successes] == ["Net.Fees", "27", "A copy"]
+    assert batch.successes[0].ingested_source.processing_fingerprint == first.processing_fingerprint
+    scanned = await (await client.create_project(name="folder")).ingest_documents(folder=folder)
+    assert [item.input.name for item in scanned.successes] == ["year-26-alpha", "year-26-net-fees"]
+    _ = (root / "Renamed.md").write_text("New text")
+    next_version = await project.ingest_document_revision(
+        source=inspected, document=_markdown(path="Year 26/Renamed.md")
+    )
+    assert next_version.source_id == first.source_id
+    with pytest.raises(dk.StaleStateError):
+        _ = await project.ingest_document_revision(
+            source=inspected, document=_markdown(path="not-present.md")
+        )
+    reopened = await _client(root=tmp_path).get_project(name="orders")
+    assert await reopened.get_source(name=inspected.name) == replace(inspected, version=2)
+    assert (await reopened.get_evidence(evidence=first.evidence[0])).excerpt == _ORDER
+
+
+async def test_changed_parser_or_policy_requires_reacquisition_before_any_read(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "inputs"
+    root.mkdir()
+    original = root / "orders.md"
+    _ = original.write_text(_ORDER)
+    document = _markdown(path=original.name)
+    project = await _client(root=tmp_path).create_project(name="orders")
+    first = await project.ingest_document(document=document, idempotency_key="frozen")
+    original.unlink()
+    for version, timeout in (("2", 300), ("1", 600), ("1", None)):
+        other = await _client(root=tmp_path, version=version, timeout=timeout).get_project(
+            name="orders"
+        )
+        with pytest.raises(dk.IdempotencyConflictError, match="reacquire"):
+            _ = await other.ingest_document(document=document, idempotency_key="frozen")
+    restored = await _client(root=tmp_path).get_project(name="orders")
+    assert await restored.ingest_document(document=document, idempotency_key="frozen") == first
+    _ = original.write_text("Corrected order")
+    changed = await _client(root=tmp_path, timeout=600).get_project(name="orders")
+    revised = await changed.ingest_document_revision(
+        source=await changed.get_source(name="orders"), document=document, idempotency_key="fresh"
+    )
+    assert revised.source_id == first.source_id
+    assert revised.revision_id != first.revision_id
+    assert revised.intake is not None
+    assert revised.intake.limits["processing.parse_timeout_seconds"].effective == _LONG_TIMEOUT
+
+
+async def test_exact_row_and_cell_coordinates_and_passage_occurrences(tmp_path: Path) -> None:
+    project = await _client(root=tmp_path).create_project(name="orders")
+    input_text = _authored(statement=False, text=_ORDER)
+    assert isinstance(input_text, dk.ParsedSource)
+    table = dk.ParsedTable(
+        name="orders",
+        columns=("Order", "Amount"),
+        rows=(("A", "€420"), ("B", "€420")),
+        locator=dk.CellRange(sheet="Amounts", cells="Z7:AA9"),
+        row_locators=(
+            dk.CellRange(sheet="Amounts", cells="Z8:AA8"),
+            dk.CellRange(sheet="Amounts", cells="Z9:AA9"),
+        ),
+    )
+    document = dk.ParsedSource(origin=input_text.origin, parts=(*input_text.parts, table))
+    captured = await project.ingest_document(document=document, name="orders")
+    text, _, first, second = captured.evidence
+    assert first.id != second.id
+    assert (first.locator, second.locator) == table.row_locators
+    new_client = await _client(root=tmp_path).get_project(name="orders")
+    exact = await new_client.get_evidence(evidence=text)
+    assert exact.occurrences(text="€420") == (10, 26)
+    assert exact.occurrences(text="absent") == ()
+    with pytest.raises(ValueError, match="nonblank"):
+        _ = exact.occurrences(text="")
+    for citation, row, order in ((first, 8, "A"), (second, 9, "B")):
+        record = await new_client.get_evidence(evidence=citation)
+        assert record.cell(locator=dk.CellRange(sheet="Amounts", cells=f"Z{row}")) == order
+        assert record.cell(locator=dk.CellRange(sheet="Amounts", cells=f"AA{row}")) == "€420"
+    for wrong in (
+        dk.CellRange(sheet="Amounts", cells="AA8"),
+        dk.CellRange(sheet="Amounts", cells="AB9"),
+        dk.CellRange(sheet="Other", cells="AA9"),
+        dk.CellRange(sheet="Amounts", cells="Z9:AA9"),
+    ):
+        with pytest.raises(ValueError, match="cell"):
+            _ = record.cell(locator=wrong)
+
+
+def _authored_digest(*, statement: bool) -> str:
+    """Reconstruct the controlled public canonical input without the SDK codec."""
+    original: dict[str, object]
+    if statement:
+        original = {
+            "kind": "statement",
+            "version": 1,
+            "text": _ORDER,
+            "stated_at": None,
+            "speaker": {"id": "clerk", "name": "Ava", "role": "Buyer"},
+            "recorded_by": "recorder",
+            "context": "Invoice review",
+            "form": "quotation",
+            "intent": "assertion",
+        }
+    else:
+        original = {
+            "format": "normalized",
+            "schema_version": 1,
+            "origin": {
+                "kind": "supplied",
+                "provider": "ledger",
+                "document_id": "orders",
+                "document_revision": "1",
+                "claimed_original_digest": None,
+            },
+            "parts": [
+                {"kind": "text", "locator": {"kind": "external", "key": "order-27"}, "text": _ORDER}
+            ],
+        }
+    wire = json.dumps(original, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+    return "sha256:" + sha256(wire).hexdigest()
+
+
+async def test_authored_list_is_ordered_attributed_and_individually_guarded(tmp_path: Path) -> None:
+    project = await _client(root=tmp_path).create_project(name="orders")
+    chosen = [
+        dk.SourceInput(source=_authored(statement=statement, text=_ORDER), display_name=display)
+        for statement, display in ((True, "Statement A"), (False, "Supplied B"))
+    ]
+    batch = await project.ingest_documents(documents=chosen)
+    assert not batch.failures
+    opened = await _client(root=tmp_path).get_project(name="orders")
+    for item, statement, name in zip(
+        batch.successes, (True, False), ("statement-a", "supplied-b"), strict=True
+    ):
+        assert item.input.name == name
+        receipt = item.ingested_source
+        assert receipt.revision_id.value == _authored_digest(statement=statement)
+        assert (await opened.get_source(name=name)).id == receipt.source_id
+        (citation,) = receipt.evidence
+        assert (await opened.get_evidence(evidence=citation)).excerpt == _ORDER
+
+
+async def test_host_tables_charge_all_cells_and_tables_before_issuance(tmp_path: Path) -> None:
+    original = _authored(statement=False, text=_ORDER)
+    assert isinstance(original, dk.ParsedSource)
+    parts = tuple(
+        dk.ParsedTable(
+            name=sheet,
+            columns=("Order", "Amount"),
+            rows=(("B", "€420"),),
+            locator=dk.CellRange(sheet=sheet, cells="A1:B2"),
+            row_locators=(dk.CellRange(sheet=sheet, cells="A2:B2"),),
+        )
+        for sheet in ("orders", "copy")
+    )
+    document = dk.ParsedSource(origin=original.origin, parts=parts)
+    for field, charge in (("max_table_cells", 8), ("max_tables", 2)):
+        for margin in (-1, 0, 1):
+            processing = dk.InMemoryProcessing.model_validate({field: charge + margin})
+            client = dk.Client(
+                config=dk.ClientConfiguration(base_dir=tmp_path, processing=processing),
+                integrations=dk.ClientIntegrations(
+                    parsed_source_providers=[
+                        dk.ParsedSourceProvider(name="ledger", resolver=OfflineResolver())
+                    ]
+                ),
+            )
+            project = await client.create_project(name=f"orders-{charge}-{margin + 1}")
+            if margin < 0:
+                with pytest.raises(dk.ResourceLimitError) as caught:
+                    _ = await project.ingest_document(document=document, name="marked")
+                assert (
+                    caught.value.limit
+                    == project.inspect_document_limits(document=document)[f"processing.{field}"]
+                )
+                assert caught.value.observed == charge
+                assert not (await project.list_sources()).items
+            else:
+                result = await project.ingest_document(document=document, name="marked")
+                assert tuple(c.locator for c in result.evidence) == tuple(
+                    item for part in parts for item in (part.locator, *part.row_locators)
+                )
+
+
+@pytest.mark.parametrize("maximum", [4, 5, 6])
+async def test_attributed_statement_expansion_counts_utf8_prose_only(
+    tmp_path: Path, maximum: int
+) -> None:
+    project = await dk.Client(
+        actor="clerk",
+        config=dk.ClientConfiguration(
+            base_dir=tmp_path, processing=dk.InMemoryProcessing(max_expanded_bytes=maximum)
+        ),
+    ).create_project(name="orders")
+    document = _authored(statement=True, text="café")
+    length = len("café".encode())
+    if length > maximum:
+        with pytest.raises(dk.ResourceLimitError) as caught:
+            _ = await project.ingest_document(document=document, name="order")
+        assert caught.value.limit is not None
+        assert caught.value.limit.path == "processing.max_expanded_bytes"
+        assert caught.value.observed == length
+        assert not (await project.list_sources()).items
+    else:
+        receipt = await project.ingest_document(document=document, name="order")
+        assert (await project.get_evidence(evidence=receipt.evidence[0])).excerpt == "café"

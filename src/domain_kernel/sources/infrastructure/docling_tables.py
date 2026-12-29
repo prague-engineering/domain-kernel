@@ -13,6 +13,12 @@ from zipfile import ZipFile
 from domain_kernel.shared.errors.missing_capability_error import MissingCapabilityError
 from domain_kernel.shared.errors.resource_limit_error import ResourceLimitError
 from domain_kernel.shared.errors.source_read_error import SourceReadError
+from domain_kernel.sources.domain.bounds import (
+    MAX_COLUMNS,
+    XLSX_ROWS,
+    BoundExceededError,
+    check_bound,
+)
 from domain_kernel.sources.domain.coverage import CoverageStatus, CoverageUnit
 from domain_kernel.sources.infrastructure.mappers.tabular_data_mapper import TabularDataMapper
 
@@ -27,8 +33,6 @@ if TYPE_CHECKING:
     from domain_kernel.sources.domain.models import ProcessingLimits
     from domain_kernel.sources.domain.parsed import CellValue, ParsedTable
 
-_XLSX_ROW_CAP = 1_048_576
-_XLSX_COLUMN_CAP = 16_384
 _CELL = re.compile(r"([A-Z]{1,3})([1-9][0-9]{0,6})")
 _WORKSHEET = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 _QUOTED_EMPTY = "\0"
@@ -65,7 +69,9 @@ def _cell_column(*, element: Element, row: int, previous: int) -> int:
     return column
 
 
-def _sheet_extent(*, events: Iterator[tuple[str, Element]], limit: int) -> tuple[bool, int]:
+def _sheet_extent(
+    *, events: Iterator[tuple[str, Element]], limit: int, previous_cells: int
+) -> tuple[bool, int]:
     first = next(events, None)
     is_sheet = first is not None and first[1].tag == f"{_WORKSHEET}worksheet"
     last_row = width = row = column = 0
@@ -79,9 +85,11 @@ def _sheet_extent(*, events: Iterator[tuple[str, Element]], limit: int) -> tuple
             next_row = int(element.get("r", str(row + 1)))
             if next_row <= row:
                 raise ValueError("Use ascending Excel row coordinates.")
-            if next_row > _XLSX_ROW_CAP:
-                raise ResourceLimitError(
-                    message="Keep Excel row coordinates within worksheet limits."
+            if next_row > XLSX_ROWS:
+                raise BoundExceededError(
+                    path="format.max_rows",
+                    observed=next_row,
+                    message="Keep Excel row coordinates within worksheet limits.",
                 )
             row = next_row
             last_row = max(last_row, row)
@@ -89,10 +97,18 @@ def _sheet_extent(*, events: Iterator[tuple[str, Element]], limit: int) -> tuple
         if element.tag == f"{_WORKSHEET}c":
             column = _cell_column(element=element, row=row, previous=column)
             width = max(width, column)
-        if width > _XLSX_COLUMN_CAP or max(1, last_row) * max(1, width) > limit:
-            raise ResourceLimitError(
-                message="Keep Excel cells within the configured worksheet limit."
-            )
+        check_bound(
+            path="format.max_columns",
+            observed=width,
+            maximum=MAX_COLUMNS,
+            message="Keep Excel columns within worksheet limits.",
+        )
+        check_bound(
+            path="processing.max_table_cells",
+            observed=previous_cells + max(1, last_row) * max(1, width),
+            maximum=limit,
+            message="Keep Excel cells within the configured worksheet limit.",
+        )
     return is_sheet, max(1, last_row) * max(1, width) if is_sheet else 0
 
 
@@ -116,14 +132,23 @@ def check_workbook(*, raw: bytes, limits: ProcessingLimits) -> None:
             with package.open(entry) as part:
                 is_sheet, extent = _sheet_extent(
                     events=xml.iterparse(source=part, events=("start", "end"), forbid_dtd=True),
-                    limit=limits.max_table_cells - cells,
+                    limit=limits.max_table_cells,
+                    previous_cells=cells,
                 )
             sheets += is_sheet
             cells += extent
-            if sheets > limits.max_tables or cells > limits.max_table_cells:
-                raise ResourceLimitError(
-                    message="Keep workbook sheets and cells within configured limits."
-                )
+            check_bound(
+                path="processing.max_tables",
+                observed=sheets,
+                maximum=limits.max_tables,
+                message="Keep workbook sheets within configured limits.",
+            )
+            check_bound(
+                path="processing.max_table_cells",
+                observed=cells,
+                maximum=limits.max_table_cells,
+                message="Keep Excel cells within configured limits.",
+            )
 
 
 def _excel_value(*, value: object) -> CellValue:
@@ -141,12 +166,15 @@ def _excel_value(*, value: object) -> CellValue:
             raise ValueError("Use supported Excel scalar cell values.")
 
 
-def _excel_table(*, sheet: _Sheet, header_row: int, limits: ProcessingLimits) -> ParsedTable:
-    if header_row > min(_XLSX_ROW_CAP, limits.max_table_cells):
+def _excel_table(
+    *, sheet: _Sheet, header_row: int, limits: ProcessingLimits, coverage: list[CoverageUnit]
+) -> ParsedTable:
+    if header_row > min(XLSX_ROWS, limits.max_table_cells):
         raise ResourceLimitError(message="Select an Excel header within worksheet limits.")
     header: Sequence[CellValue] = ()
     rows: list[tuple[int, Sequence[CellValue]]] = []
     width = count = 0
+    blank: list[tuple[int, int]] = []
     for number, raw in enumerate(sheet.iter_rows(values_only=True), start=1):
         count = number
         width = max(width, len(raw))
@@ -161,6 +189,19 @@ def _excel_table(*, sheet: _Sheet, header_row: int, limits: ProcessingLimits) ->
             header = values
         elif any(value is not None for value in values):
             rows.append((number, values))
+        elif blank and blank[-1][1] == number - 1:
+            blank[-1] = (blank[-1][0], number)
+        else:
+            blank.append((number, number))
+    coverage.extend(
+        CoverageUnit(
+            locator=TabularDataMapper.cell_range(
+                name=sheet.title, start=first, stop=last, width=max(1, width)
+            ),
+            status=CoverageStatus.EMPTY,
+        )
+        for first, last in blank
+    )
     if header_row > max(1, count):
         raise ValueError("Select an existing Excel header row.")
     return TabularDataMapper.from_cells(
@@ -184,6 +225,7 @@ def excel_options(
     header_row: int,
     limits: ProcessingLimits,
     tables: list[ParsedTable],
+    coverage: list[CoverageUnit],
 ) -> object:
     """Project typed values from the same workbook Docling has already opened."""
     from docling.backend.msexcel_backend import MsExcelDocumentBackend  # noqa: PLC0415
@@ -204,8 +246,23 @@ def excel_options(
                 raise ResourceLimitError(
                     message="Keep workbook sheets within the configured limit."
                 )
+            for name, sheet in available.items():
+                if name not in selected:
+                    coverage.append(
+                        CoverageUnit(
+                            locator=TabularDataMapper.cell_range(
+                                name=name,
+                                start=1,
+                                stop=sheet.max_row or 1,
+                                width=sheet.max_column or 1,
+                            ),
+                            status=CoverageStatus.OMITTED,
+                        )
+                    )
             tables.extend(
-                _excel_table(sheet=available[name], header_row=header_row, limits=limits)
+                _excel_table(
+                    sheet=available[name], header_row=header_row, limits=limits, coverage=coverage
+                )
                 for name in selected
             )
             return document
@@ -247,10 +304,8 @@ def csv_payload(*, raw: bytes, descriptor: CSV, limits: ProcessingLimits) -> byt
         decoded = quoted_field.sub(
             lambda match: f'"{_QUOTED_EMPTY}"' if match[0] == '""' else match[0], decoded
         )
-    payload = f"sep={descriptor.delimiter}\n{decoded}".encode()
-    if len(payload) > limits.max_expanded_bytes:
-        raise ResourceLimitError(message="Keep decoded CSV bytes within the configured limit.")
-    return payload
+    # The injected directive is adapter control data, outside the user's decoded bytes.
+    return f"sep={descriptor.delimiter}\n{decoded}".encode()
 
 
 def csv_table(
@@ -265,7 +320,7 @@ def csv_table(
         raise SourceReadError(message="Select an existing CSV header record.")
     header = selected[0] if selected else ()
     width = len(header) or 1
-    if width > _XLSX_COLUMN_CAP or width * max(1, len(selected)) > limits.max_table_cells:
+    if width > MAX_COLUMNS or width * max(1, len(selected)) > limits.max_table_cells:
         raise ResourceLimitError(message="Keep CSV cells within the configured limit.")
     if any(len(row) != width for row in selected):
         raise SourceReadError(message="Use a consistent number of fields in each CSV record.")
@@ -311,7 +366,14 @@ def csv_options(
     )
 
 
-def empty_table_unit(*, table: ParsedTable) -> Iterator[CoverageUnit]:
+def empty_table_unit(*, table: ParsedTable, header_row: int) -> Iterator[CoverageUnit]:
     """Account for a selected worksheet or CSV header with no data rows."""
+    if header_row > 1:
+        yield CoverageUnit(
+            locator=TabularDataMapper.cell_range(
+                name=table.name, start=1, stop=header_row - 1, width=len(table.columns)
+            ),
+            status=CoverageStatus.OMITTED,
+        )
     if not table.rows:
         yield CoverageUnit(locator=table.locator, status=CoverageStatus.EMPTY)

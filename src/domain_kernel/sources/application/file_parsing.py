@@ -7,19 +7,21 @@ import logging
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from time import perf_counter
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from domain_kernel.shared.domain.codecs.record_codec import RecordCodec
-from domain_kernel.shared.errors.resource_limit_error import ResourceLimitError
+from domain_kernel.shared.errors.source_read_error import SourceReadError
 from domain_kernel.shared.hashing import Hashing
 from domain_kernel.shared.validators.runtime_type_validation import RuntimeTypeValidation
 from domain_kernel.shared.validators.text_validation import TextValidation
-from domain_kernel.sources.application.contracts import document_kind
+from domain_kernel.sources.application.contracts import PDF, document_kind
 from domain_kernel.sources.application.parsed_sources import (
     part_at,
     resolve_excerpt,
     resolved_content,
 )
+from domain_kernel.sources.application.ports import ParsedChunk
+from domain_kernel.sources.domain.bounds import SECTION_CHARACTERS, BoundExceededError
 from domain_kernel.sources.domain.coverage import CoverageStatus, CoverageUnit
 from domain_kernel.sources.domain.document_formats import DocumentFormat
 from domain_kernel.sources.domain.errors.source_revision_mismatch_error import (
@@ -36,7 +38,7 @@ from domain_kernel.sources.domain.parsed import CellRange, DocumentSpan, ParsedT
 from domain_kernel.sources.domain.tables import profile_table
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Sequence
+    from collections.abc import Callable, Iterable, Iterator, Sequence
 
     from domain_kernel.sources.application.contracts import FileDescriptor
     from domain_kernel.sources.application.ports import AcquiredSource, FormatParser
@@ -48,7 +50,6 @@ if TYPE_CHECKING:
     from domain_kernel.sources.domain.parsed import EvidenceLocator, ParsedPart
 
 
-_MAX_SECTION_LABEL = 512
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -61,6 +62,7 @@ class FileParsing:
     tables: tuple[ParsedTable, ...]
     texts: tuple[ParsedText, ...]
     coverage: tuple[CoverageUnit, ...]
+    omitted: tuple[EvidenceLocator, ...] = ()
 
     def capture_fingerprint(self, *, configuration_fingerprint: str) -> str:
         """Give interrupted captures an identity distinct from a complete reprocessing."""
@@ -185,7 +187,11 @@ def _text_bytes(*, text: str, remaining: int) -> int:
     for offset in range(0, len(text), 8192):
         total += len(text[offset : offset + 8192].encode())
         if total > remaining:
-            raise ResourceLimitError(message="Keep expanded content within the configured limit")
+            raise BoundExceededError(
+                path="processing.max_expanded_bytes",
+                observed=None,
+                message="Keep expanded content within the configured limit",
+            )
     return total
 
 
@@ -199,7 +205,11 @@ def _table_text_bytes(*, table: ParsedTable, remaining: int, include_header: boo
             if isinstance(cell, str):
                 total += _text_bytes(text=cell, remaining=remaining - total)
     if total > remaining:
-        raise ResourceLimitError(message="Keep expanded content within the configured limit")
+        raise BoundExceededError(
+            path="processing.max_expanded_bytes",
+            observed=None,
+            message="Keep expanded content within the configured limit",
+        )
     return total
 
 
@@ -247,13 +257,38 @@ def _observe_location(
     if page is not None:
         RuntimeTypeValidation.require_exact(value=page, expected=int, field="Parsed page")
         if page < 1 or page > limits.max_pages:
-            raise ResourceLimitError(message="Keep parsed pages within the configured limit")
+            raise BoundExceededError(
+                path="processing.max_pages",
+                observed=page,
+                message="Keep parsed pages within the configured limit",
+            )
         pages.add(page)
     if section is not None:
         TextValidation.require_text(value=section, field="Parsed section")
-        if len(section) > _MAX_SECTION_LABEL:
-            raise ResourceLimitError(message="Use bounded labels for parsed sections")
+        if len(section) > SECTION_CHARACTERS:
+            raise BoundExceededError(
+                path="format.max_section_characters",
+                observed=len(section),
+                message="Use bounded labels for parsed sections",
+            )
         sections[section] = None
+
+
+def _observe_part(
+    *,
+    part: ParsedChunk | ParsedText | ParsedTable | CoverageUnit,
+    limits: ProcessingLimits,
+    pages: set[int],
+    sections: dict[str, None],
+) -> None:
+    if isinstance(part, ParsedChunk):
+        page, section = part.page, part.section
+    elif isinstance(part.locator, DocumentSpan):
+        page = part.locator.page
+        section = None if isinstance(part, CoverageUnit) else part.locator.section
+    else:
+        return
+    _observe_location(page=page, section=section, limits=limits, pages=pages, sections=sections)
 
 
 def _complete_coverage(
@@ -278,74 +313,130 @@ def _complete_coverage(
     return tuple(explicit.values())
 
 
+def _bounded_output(
+    *,
+    output: Iterable[ParsedChunk | ParsedText | ParsedTable | CoverageUnit],
+    limits: ProcessingLimits,
+) -> Iterator[ParsedChunk | ParsedText | ParsedTable | CoverageUnit]:
+    """Charge all material produced by a parser, even when selection discards a gap."""
+    expanded = cells = tables = 0
+    for part in output:
+        remaining = limits.max_expanded_bytes - expanded
+        if isinstance(part, ParsedTable):
+            cells += (len(part.rows) + 1) * len(part.columns)
+            tables += 1
+            _check_tables(cell_count=cells, count=tables, limits=limits)
+            expanded += _table_text_bytes(table=part, remaining=remaining)
+        elif not isinstance(part, CoverageUnit):
+            TextValidation.require_text(value=part.text, field="Parsed text")
+            expanded += _text_bytes(text=part.text, remaining=remaining)
+        yield part
+
+
+def _selected_output(
+    *,
+    output: Iterable[ParsedChunk | ParsedText | ParsedTable | CoverageUnit],
+    descriptor: FileDescriptor,
+    limits: ProcessingLimits,
+    omitted: list[EvidenceLocator],
+) -> Iterator[ParsedText | ParsedTable | CoverageUnit]:
+    """Filter provider spans independently of the parser's outer page interval."""
+    requested = (
+        descriptor.selected_pages(max_pages=limits.max_pages)
+        if isinstance(descriptor, PDF)
+        else None
+    )
+    selected = frozenset(requested or ())
+    offset = 0
+    for item in output:
+        part = item
+        if isinstance(part, ParsedChunk):
+            end = offset + len(part.text)
+            part = ParsedText(
+                text=part.text,
+                locator=DocumentSpan(
+                    page=part.page,
+                    section=part.section,
+                    start=offset,
+                    end=end,
+                ),
+            )
+            offset = end + 1
+        if isinstance(part, CoverageUnit) and part.status is CoverageStatus.OMITTED:
+            omitted.append(part.locator)
+            continue
+        if document_kind(descriptor=descriptor) is DocumentFormat.PDF:
+            locator = part.locator
+            if not isinstance(locator, DocumentSpan) or locator.page is None:
+                raise SourceReadError(
+                    message="Require physical page attribution for selected PDF evidence."
+                )
+            if locator.page > limits.max_pages:
+                raise BoundExceededError(
+                    path="processing.max_pages",
+                    observed=locator.page,
+                    message="Keep parsed pages within the configured limit.",
+                )
+            if selected and locator.page not in selected:
+                omitted.append(locator)
+                continue
+        yield part
+
+
+def _check_tables(*, cell_count: int, count: int, limits: ProcessingLimits) -> None:
+    if cell_count > limits.max_table_cells:
+        raise BoundExceededError(
+            path="processing.max_table_cells",
+            observed=cell_count,
+            message="Keep parsed cells within configured limits",
+        )
+    if count > limits.max_tables:
+        raise BoundExceededError(
+            path="processing.max_tables",
+            observed=count,
+            message="Keep parsed tables within configured limits",
+        )
+
+
 def parse_file(
     *,
     parser: FormatParser,
     acquired: AcquiredSource,
     descriptor: FileDescriptor,
     limits: ProcessingLimits,
-    reparse: bool = False,
+    mode: Literal["source", "reparse", "document", "reopen"] = "source",
 ) -> FileParsing:
     """Apply shared limits to all configured parser implementations."""
     started = perf_counter()
-    expanded = cell_count = 0
     pages: set[int] = set()
     sections: dict[str, None] = {}
     tables: list[ParsedTable] = []
     texts: list[ParsedText] = []
     explicit: dict[EvidenceLocator, CoverageUnit] = {}
-    for chunk in parser.parse(content=acquired, descriptor=descriptor, limits=limits):
+    omitted: list[EvidenceLocator] = []
+    output = _bounded_output(
+        output=parser.parse(content=acquired, descriptor=descriptor, limits=limits),
+        limits=limits,
+    )
+    if mode in ("document", "reopen"):
+        output = _selected_output(
+            output=output, descriptor=descriptor, limits=limits, omitted=omitted
+        )
+    for chunk in output:
         if isinstance(chunk, CoverageUnit):
+            if chunk.status is CoverageStatus.OMITTED:
+                continue
+            if mode in ("document", "reopen") and explicit.get(chunk.locator, chunk) != chunk:
+                raise SourceReadError(message="Require one coverage status per location.")
             explicit[chunk.locator] = chunk
-            if isinstance(chunk.locator, DocumentSpan):
-                _observe_location(
-                    page=chunk.locator.page,
-                    section=None,
-                    limits=limits,
-                    pages=pages,
-                    sections=sections,
-                )
-            continue
-        if isinstance(chunk, ParsedTable):
+        elif isinstance(chunk, ParsedTable):
             _validate_table(table=chunk, seen=tables)
-            if isinstance(chunk.locator, DocumentSpan):
-                _observe_location(
-                    page=chunk.locator.page,
-                    section=chunk.locator.section,
-                    limits=limits,
-                    pages=pages,
-                    sections=sections,
-                )
-            cell_count += (len(chunk.rows) + 1) * len(chunk.columns)
-            if cell_count > limits.max_table_cells or len(tables) >= limits.max_tables:
-                raise ResourceLimitError(message="Keep parsed tables within configured limits")
-            expanded += _table_text_bytes(
-                table=chunk, remaining=limits.max_expanded_bytes - expanded
-            )
             tables.append(chunk)
-            continue
-        TextValidation.require_text(value=chunk.text, field="Parsed text")
-        expanded += _text_bytes(text=chunk.text, remaining=limits.max_expanded_bytes - expanded)
-        if isinstance(chunk, ParsedText):
-            locator = chunk.locator
-            if not isinstance(locator, DocumentSpan):
+        elif isinstance(chunk, ParsedText):
+            if not isinstance(chunk.locator, DocumentSpan):
                 raise TypeError("Use an exact document span for parsed text")
-            _observe_location(
-                page=locator.page,
-                section=locator.section,
-                limits=limits,
-                pages=pages,
-                sections=sections,
-            )
             texts.append(chunk)
-        else:
-            _observe_location(
-                page=chunk.page,
-                section=chunk.section,
-                limits=limits,
-                pages=pages,
-                sections=sections,
-            )
+        _observe_part(part=chunk, limits=limits, pages=pages, sections=sections)
     coverage = _complete_coverage(explicit=explicit, texts=texts, tables=tables)
     _LOGGER.debug(
         "Parsed %s in %.3f seconds with %d/%d processed units (reparse=%s)",
@@ -353,7 +444,7 @@ def parse_file(
         perf_counter() - started,
         sum(unit.status is CoverageStatus.PROCESSED for unit in coverage),
         len(coverage),
-        reparse,
+        mode in ("reparse", "reopen"),
     )
     return FileParsing(
         pages=len(pages) or None,
@@ -361,6 +452,7 @@ def parse_file(
         tables=tuple(tables),
         texts=tuple(texts),
         coverage=coverage,
+        omitted=tuple(dict.fromkeys(omitted)),
     )
 
 

@@ -6,7 +6,14 @@ from types import FunctionType, MethodType
 from domain_kernel.composition import compose_models, slice_model
 from domain_kernel.discovery.api.evidence_reader import EvidenceReader
 from domain_kernel.interchange import load_linkml
-from domain_kernel.limits import LimitConstraint, LimitOrigin, LimitRecord, LimitReport, limit_unit
+from domain_kernel.limits import (
+    LimitConstraint,
+    LimitOrigin,
+    LimitRecord,
+    LimitReport,
+    document_limits,
+    limit_unit,
+)
 from domain_kernel.modeling.application.reasoning import reason_ontology
 from domain_kernel.modeling.domain.portable.bundle import BUNDLE_MAX_BYTES, DomainModelBundle
 from domain_kernel.ontologies import load_ontology, serialize_ontology, transcode_ontology
@@ -93,7 +100,19 @@ def inspect_limits(*, operation: object, **options: int | OntologyLimits | None)
         if function is slice_model:
             defaults.update(max_definitions=10_000, max_hops=0)
         return _independent_limits(name=name, options=numeric, defaults=defaults)
-    if function is Project.ingest_sources and type(owner) is Project and isinstance(owner, Project):
+    if (
+        type(owner) is Project
+        and isinstance(owner, Project)
+        and any(
+            function is f
+            for f in (
+                Project.ingest_sources,
+                Project.ingest_document,
+                Project.ingest_document_revision,
+                Project.ingest_documents,
+            )
+        )
+    ):
         return _source_limits(name=name, maxima=owner.source_limits, numeric=numeric)
     if function is DomainModelBundle.deserialize.__func__ and owner is DomainModelBundle:
         return _bundle_limits(name=name, options=numeric)
@@ -125,6 +144,15 @@ def _source_limits(
 ) -> LimitReport:
     if numeric.keys() - {"max_files", "max_concurrent_sources"}:
         raise TypeError("Supply source selection limits only")
+    if name != "ingest_sources":
+        if name != "ingest_documents" and numeric:
+            raise TypeError("Only a batch accepts document limits")
+        return document_limits(
+            limits=maxima,
+            operation=name,
+            max_files=numeric.get("max_files"),
+            max_concurrent_sources=numeric.get("max_concurrent_sources"),
+        )
     records: list[LimitRecord] = []
     for path in ("source_selection.max_files", "processing.max_concurrent_sources"):
         field = path.split(".")[-1]

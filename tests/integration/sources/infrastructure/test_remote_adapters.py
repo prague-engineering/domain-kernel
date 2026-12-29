@@ -202,6 +202,18 @@ async def test_graph_download_keeps_credentials_at_graph(*, outside_host: bool) 
             )
         if resource.endswith("/items/record/versions"):
             return httpx.Response(200, json={"value": [{"id": "4.0" if updated else "3.0"}]})
+        if resource.endswith("/items/approved:/shortcut.pdf"):
+            return httpx.Response(
+                200,
+                json={
+                    "id": "shortcut",
+                    "name": "shortcut.pdf",
+                    "eTag": _ETAG,
+                    "size": len(_CONTENT),
+                    "remoteItem": {"id": "record", "parentReference": {"driveId": "drive"}},
+                    "parentReference": {"driveId": "drive", "id": "approved"},
+                },
+            )
         assert resource.endswith("/items/approved:/ai-act.pdf")
         return httpx.Response(
             200,
@@ -252,6 +264,14 @@ async def test_graph_download_keeps_credentials_at_graph(*, outside_host: bool) 
                 assert historical.stream.read() == _CONTENT
                 assert historical.origin.provider_version == acquired.origin.provider_version
             assert paths[-1].endswith("/items/record/versions/3.0/content")
+        before_link = len(paths)
+        with pytest.raises(SourceReadError, match="shortcuts"):
+            async with reader.open(
+                location=ReaderLocation(reader="evidence", path="shortcut.pdf"), limits=_LIMITS
+            ):
+                pytest.fail("A shortcut cannot authorize opening its target.")
+        assert len(paths) == before_link + 1
+        assert paths[-1].endswith("/items/approved:/shortcut.pdf")
         assert not client.is_closed
     assert received.count("publisher.sharepoint.com") == (0 if outside_host else 2)
     assert "other.sharepoint.com" not in received

@@ -259,6 +259,9 @@ class OutcomeLinks:
                     names=(subject.name, subject.display_name),
                     digest=row.revision_id,
                     source_id=None,
+                    guard=None
+                    if capture.intake is None
+                    else (capture.intake.policy_fingerprint.value, None),
                 ),
             )
             if invocation.request_hash.value != request.request_hash:

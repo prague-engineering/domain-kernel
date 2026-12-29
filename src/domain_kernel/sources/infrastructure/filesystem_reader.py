@@ -15,12 +15,12 @@ from domain_kernel.reference_packs.application.catalog_reader import CatalogRead
 from domain_kernel.shared.application.results.page import Page
 from domain_kernel.shared.application.results.page_cursor import PageCursor
 from domain_kernel.shared.domain.validators.path_validation import PathValidation
-from domain_kernel.shared.errors.resource_limit_error import ResourceLimitError
 from domain_kernel.shared.errors.source_read_error import SourceReadError
 from domain_kernel.shared.errors.stale_state_error import StaleStateError
 from domain_kernel.shared.hashing import Hashing
 from domain_kernel.sources.application.contracts import ReaderLocation, SourceEntry, SourceEntryKind
 from domain_kernel.sources.application.ports import AcquiredSource, SourceBuffer, SourceReader
+from domain_kernel.sources.domain.bounds import BoundExceededError
 from domain_kernel.sources.domain.errors.source_not_found_error import SourceNotFoundError
 from domain_kernel.sources.domain.errors.source_revision_mismatch_error import (
     SourceRevisionMismatchError,
@@ -43,13 +43,21 @@ def _read_descriptor(*, descriptor: int, max_bytes: int) -> tuple[bytes, os.stat
     if not stat.S_ISREG(before.st_mode):
         raise SourceReadError(message="Supply a regular file in this reader.")
     if before.st_size > max_bytes:
-        raise ResourceLimitError
+        raise BoundExceededError(
+            path="processing.max_source_bytes",
+            observed=before.st_size,
+            message="Select a smaller original file.",
+        )
     with os.fdopen(descriptor, "rb", closefd=False) as source:
         # Size the allocation to this opened file. One extra byte detects growth.
         content = source.read(before.st_size + 1)
     after = os.fstat(descriptor)
     if len(content) > max_bytes:
-        raise ResourceLimitError
+        raise BoundExceededError(
+            path="processing.max_source_bytes",
+            observed=len(content),
+            message="Select a smaller original file.",
+        )
     if len(content) != before.st_size or (
         before.st_size,
         before.st_mtime_ns,
@@ -67,9 +75,11 @@ def _read_descriptor(*, descriptor: int, max_bytes: int) -> tuple[bytes, os.stat
 def _directory(*, root: Path, parts: tuple[str, ...]) -> Generator[int]:
     """Hold every opened directory beneath the approved root until the operation finishes."""
     with ExitStack() as close_fds:
-        directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+        # NOFOLLOW covers only the final component of each open, including the root.
+        directory = os.open(root.anchor or ".", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         _ = close_fds.callback(os.close, directory)
-        for name in parts:
+        components = root.parts[1:] if root.anchor else root.parts
+        for name in (*components, *parts):
             directory = os.open(
                 name,
                 os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
@@ -96,6 +106,8 @@ def _read_relative(
 
 
 def _portable_path(*, root: Path, parts: tuple[str, ...]) -> Path:
+    if any(path.is_symlink() or path.is_junction() for path in (*reversed(root.parents), root)):
+        raise SourceReadError(message="Select an approved root without links.")
     origin = root.resolve(strict=True)
     file = origin
     for name in parts:
@@ -256,7 +268,11 @@ class FilesystemSourceReader(SourceReader, CatalogReader):
             with os.scandir(origin) as children:
                 for child in children:
                     if len(entries) == maximum:
-                        raise ResourceLimitError(message="Select a smaller folder.")
+                        raise BoundExceededError(
+                            path="source_selection.max_listing_entries",
+                            observed=maximum + 1,
+                            message="Select a smaller folder.",
+                        )
                     entries.append((child.name, child.stat(follow_symlinks=False)))
             after = os.fstat(origin) if isinstance(origin, int) else origin.stat()
             if not os.path.samestat(before, after) or FilesystemEntryMapper.version(
@@ -293,10 +309,13 @@ class FilesystemSourceReader(SourceReader, CatalogReader):
         *,
         location: ReaderLocation,
         limits: SourceSelectionLimits,
-        limit: int = 100,
+        limit: int | None = None,
         cursor: PageCursor | None = None,
     ) -> Page[SourceEntry]:
         self._require_binding(location=location)
+        # A local sort visits the whole directory. Return it once for a bounded scan.
+        if limit is None:
+            limit = limits.max_listing_entries
         if type(limit) is not int or limit < 1:
             raise ValueError("Use a positive folder page size")
         version, entries = await asyncio.to_thread(

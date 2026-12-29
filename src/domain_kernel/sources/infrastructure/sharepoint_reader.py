@@ -20,6 +20,7 @@ from domain_kernel.shared.errors.source_read_error import SourceReadError
 from domain_kernel.shared.hashing import Hashing
 from domain_kernel.sources.application.contracts import ReaderLocation, SourceEntry, SourceEntryKind
 from domain_kernel.sources.application.ports import AcquiredSource, SourceBuffer, SourceReader
+from domain_kernel.sources.domain.bounds import BoundExceededError
 from domain_kernel.sources.domain.errors.source_revision_mismatch_error import (
     SourceRevisionMismatchError,
 )
@@ -96,12 +97,19 @@ def _header(*, response: Response, name: str) -> str | None:
 
 async def _read(*, response: Response, limit: int) -> bytes:
     length = _header(response=response, name="content-length")
-    if length is not None and (not length.isdecimal() or int(length) > limit):
-        raise ResourceLimitError(message="Select a SharePoint response within the byte limit.")
+    if length is not None and not length.isdecimal():
+        raise SourceReadError(message="Require a valid SharePoint response length.")
+    if length is not None and int(length) > limit:
+        raise ResourceLimitError(
+            message="Select a SharePoint response within the byte limit.", observed=int(length)
+        )
     payload = bytearray()
     async for chunk in response.aiter_bytes(chunk_size=65_536):
         if len(payload) + len(chunk) > limit:
-            raise ResourceLimitError(message="Select a SharePoint response within the byte limit.")
+            raise ResourceLimitError(
+                message="Select a SharePoint response within the byte limit.",
+                observed=len(payload) + len(chunk),
+            )
         payload.extend(chunk)
     return bytes(payload)
 
@@ -174,7 +182,16 @@ async def _request(  # noqa: PLR0913 - Bind the exact URL, auth and resource lim
                 return b"", redirect
             if response.status_code != HTTPStatus.OK:
                 raise _GraphRequestError(status=response.status_code)
-            return await _read(response=response, limit=limit), None
+            try:
+                return await _read(response=response, limit=limit), None
+            except ResourceLimitError as error:
+                if allow_redirect or token is None:
+                    raise BoundExceededError(
+                        path="processing.max_source_bytes",
+                        observed=error.observed if isinstance(error.observed, int) else None,
+                        message="Select a SharePoint document within the byte limit.",
+                    ) from None
+                raise
     except TransportError:
         raise SourceReadError(
             message="Retry the bounded request to the configured SharePoint service.",
@@ -259,6 +276,10 @@ class SharePointReaderAdapter(SourceReader):
             )
             item = _decode(payload=payload, model=_Item)
             self._require_child(item=item, parent_id=parent)
+            if item.kind is SourceEntryKind.LINK:
+                raise SourceReadError(
+                    message="SharePoint shortcuts and links are unsupported. Select the original."
+                )
             if item.name != name or (
                 index + 1 < len(parts) and item.kind is not SourceEntryKind.FOLDER
             ):
@@ -354,7 +375,11 @@ class SharePointReaderAdapter(SourceReader):
                 raise SourceRevisionMismatchError
             route += "/versions/" + quote(selected.version_id, safe="")
         elif item.size > limit:
-            raise ResourceLimitError(message="Select a SharePoint document within the byte limit.")
+            raise BoundExceededError(
+                path="processing.max_source_bytes",
+                observed=item.size,
+                message="Select a SharePoint document within the byte limit.",
+            )
         payload, redirect = await _request(
             client=connection,
             url=_GRAPH + route + "/content",

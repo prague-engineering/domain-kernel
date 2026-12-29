@@ -62,6 +62,13 @@ def matches_profile(*, result: IngestedSource, profile: SourceProfile | None) ->
     return (
         result.normalized_evidence_digest is not None
         and profile.source == result.revision
+        and (
+            result.intake is None
+            or (
+                result.intake.processing == profile.processing
+                and result.intake.coverage == profile.coverage
+            )
+        )
         and profile.processing.fingerprint == result.processing_fingerprint
         and all(item.processing == profile.processing for item in result.evidence)
         # Without citations the profile alone commits the whole coverage inventory.

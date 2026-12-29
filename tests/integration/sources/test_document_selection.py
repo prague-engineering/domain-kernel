@@ -1,0 +1,463 @@
+"""Observe folder I/O, committed guards and byte acquisition with an independent reader."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import sqlite3
+from contextlib import asynccontextmanager, closing
+from typing import TYPE_CHECKING
+
+import pytest
+
+import domain_kernel as dk
+from domain_kernel.sources.application import deadlines
+from domain_kernel.sources.domain import bounds
+from domain_kernel.sources.infrastructure.filesystem_reader import FilesystemSourceReader
+from tests.support.document_parser import TextParser
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator
+    from pathlib import Path
+
+
+pytestmark = [
+    pytest.mark.integration,
+    pytest.mark.asyncio,
+    pytest.mark.usefixtures("no_document_dispatch"),
+]
+_TIMER = "source_selection.listing_timeout_seconds"
+_ROOT = dk.ReaderLocation(reader="inputs", path="Reports")
+
+
+def _durable(*, root: Path) -> tuple[int, int, int, int]:
+    with closing(sqlite3.connect(database=root / ".domain-kernel/state.sqlite3")) as db:
+        rows: list[tuple[int, int, int, int]] = db.execute(
+            """SELECT
+               (SELECT count(*) FROM dk_source_manifest),
+               (SELECT count(*) FROM dk_source_manifest_entry),
+               (SELECT count(*) FROM dk_audit
+                  WHERE action='capture_source_manifest' AND actor='clerk'),
+               (SELECT count(*) FROM dk_operation WHERE result_kind='source_manifest@1')"""
+        ).fetchall()
+        return rows[0]
+
+
+class _Reader:
+    def __init__(self, *, root: Path) -> None:
+        self.root: Path = root
+        self.local: dk.SourceReader = FilesystemSourceReader(root=root / "inputs")
+        self.listed: list[str] = []
+        self.page_sizes: list[tuple[int, int]] = []
+        self.opened: list[tuple[str, dk.SourceEntry | None]] = []
+        self.durable: list[tuple[int, int, int, int]] = []
+        self.interrupt: bool = False
+        self.stall: bool = False
+        self.closed: bool = False
+        self.unavailable: set[str] = set()
+
+    @property
+    def provider_scope(self) -> str:
+        return self.local.provider_scope
+
+    @asynccontextmanager
+    async def open(
+        self,
+        *,
+        location: dk.ReaderLocation,
+        limits: dk.ProcessingLimits,
+        expected: dk.SourceRevision | None = None,
+        expected_entry: dk.SourceEntry | None = None,
+    ) -> AsyncGenerator[dk.AcquiredSource]:
+        self.durable.append(_durable(root=self.root))
+        self.opened.append((location.path, expected_entry))
+        if location.path in self.unavailable:
+            raise dk.SourceReadError(message="Restore the selected input.")
+        async with self.local.open(
+            location=location, limits=limits, expected=expected, expected_entry=expected_entry
+        ) as acquired:
+            yield acquired
+
+    async def list_children(
+        self,
+        *,
+        location: dk.ReaderLocation,
+        limits: dk.SourceSelectionLimits,
+        limit: int = 100,
+        cursor: dk.PageCursor | None = None,
+    ) -> dk.Page[dk.SourceEntry]:
+        self.listed.append(location.path)
+        self.page_sizes.append((limit, limits.max_listing_entries))
+        if self.stall:
+            try:
+                _ = await asyncio.Event().wait()
+            finally:
+                self.closed = True
+        if self.interrupt and cursor is not None:
+            raise dk.SourceReadError(message="Listing interrupted.")
+        return await self.local.list_children(
+            location=location, limits=limits, limit=min(limit, 1), cursor=cursor
+        )
+
+
+def _client(*, reader: _Reader, limits: dk.SourceSelectionLimits | None = None) -> dk.Client:
+    return dk.Client(
+        actor="clerk",
+        config=dk.ClientConfiguration(
+            base_dir=reader.root,
+            source_selection=limits or dk.SourceSelectionLimits(),
+            processing=dk.InMemoryProcessing(parse_timeout_seconds=None),
+        ),
+        integrations=dk.ClientIntegrations(
+            source_readers={"inputs": reader}, format_parsers={"document": TextParser()}
+        ),
+    )
+
+
+async def _interrupted_listing(
+    *, project: dk.Project, reader: _Reader, folder: dk.SourceFolder
+) -> None:
+    with pytest.raises(ValueError, match="exactly one"):
+        _ = await project.ingest_documents(folder=folder, documents=[])
+    with pytest.raises(ValueError, match="exactly one"):
+        _ = await project.ingest_documents()
+    assert not reader.opened
+    assert not reader.listed
+    reader.interrupt = True
+    failed = await project.ingest_documents(folder=folder)
+    assert failed.failures[0].stage is dk.IngestionStage.LISTING
+    assert reader.listed == ["Reports", "Reports"]
+    assert not reader.opened
+    assert _durable(root=reader.root) == (0, 0, 0, 0)
+    reader.interrupt = False
+
+
+async def test_visible_manifest_before_first_read_and_frozen_child_retries(tmp_path: Path) -> None:
+    reports = tmp_path / "inputs" / "Reports"
+    (reports / "Skip").mkdir(parents=True)
+    (reports / "Nested").mkdir()
+    for path in ("a.md", "b.md", "c.MD", "Skip/ignored.md", "Nested/d.md", "Nested/e.md"):
+        _ = (reports / path).write_text("Order")
+    folder = dk.SourceFolder(
+        location=_ROOT,
+        recursive=True,
+        include=("**/*.md",),
+        exclude=("Skip/**", "**/e.md"),
+        idempotency_key="selection",
+    )
+    reader = _Reader(root=tmp_path)
+    client = _client(reader=reader)
+    project = await client.create_project(name="orders")
+    await _interrupted_listing(project=project, reader=reader, folder=folder)
+    reader.unavailable.update(("Reports/a.md", "Reports/b.md"))
+    first = await project.ingest_documents(folder=folder, max_concurrent_sources=1)
+    assert "Reports/Skip" not in reader.listed
+    paths = ["Reports/Nested/d.md", "Reports/a.md", "Reports/b.md"]
+    assert [path for path, _ in reader.opened] == paths
+    assert reader.durable == [(1, 3, 1, 1)] * len(paths)
+    assert all(guard is not None for _, guard in reader.opened)
+    one, two = first.failures
+    assert isinstance(one.input, dk.SourceInput)
+    assert isinstance(two.input, dk.SourceInput)
+    assert one.input.idempotency_key
+    assert two.input.idempotency_key
+    reader.unavailable.clear()
+    reader.listed.clear()
+    guard = reader.opened[1]
+    reader.opened.clear()
+    reopened = await client.get_project(name="orders")
+    subset = await reopened.ingest_documents(documents=[one.input])
+    assert not subset.failures
+    assert reader.opened == [guard]
+    with pytest.raises(dk.IdempotencyConflictError):
+        _ = await reopened.ingest_document(
+            document=two.input.source, idempotency_key=one.input.idempotency_key
+        )
+    foreign = await client.create_project(name="foreign")
+    with pytest.raises(dk.IdempotencyConflictError):
+        _ = await foreign.ingest_document(
+            document=two.input.source, idempotency_key=two.input.idempotency_key
+        )
+    assert reader.opened == [guard]
+    _ = (reports / "b.md").write_text("Changed order")
+    _ = (reports / "new.md").write_text("Added")
+    retry = await reopened.ingest_documents(folder=folder)
+    assert not reader.listed
+    assert len(retry.items) == len(paths)
+    assert retry.items[0] == first.items[0]
+    assert retry.failures[0].code == "source_revision_mismatch"
+    assert _durable(root=tmp_path) == (1, 3, 1, 1)
+    fresh = await reopened.ingest_documents(
+        folder=folder.model_copy(
+            update={"idempotency_key": "another-selection", "name_prefix": "new"}
+        )
+    )
+    assert reader.listed
+    assert not fresh.failures, [(item.code, item.message) for item in fresh.failures]
+    assert len(fresh.items) == len(paths) + 1
+    assert _durable(root=tmp_path) == (2, 7, 2, 2)
+
+
+@pytest.mark.parametrize("dimension", ["max_files", "max_listing_entries", "max_listing_depth"])
+@pytest.mark.parametrize("value", [1, 2, 3])
+async def test_independent_selection_bounds(tmp_path: Path, dimension: str, value: int) -> None:
+    reports = tmp_path / "inputs" / "Reports"
+    reports.mkdir(parents=True)
+    reader = _Reader(root=tmp_path)
+    if dimension == "max_listing_depth":
+        target = reports
+        for _ in range(value):
+            target /= "layer"
+            target.mkdir()
+        _ = (target / "a.md").write_text("Order")
+    else:
+        _ = (reports / "a.md").write_text("Order")
+        for index in range(value - 1):
+            suffix = "txt" if dimension == "max_listing_entries" else "md"
+            _ = (reports / f"b-{index}.{suffix}").write_text("Order")
+    maximum = 2
+    limits = dk.SourceSelectionLimits.model_validate({dimension: maximum})
+    project = await _client(reader=reader, limits=limits).create_project(name="orders")
+    result = await project.ingest_documents(
+        folder=dk.SourceFolder(
+            location=_ROOT, recursive=True, include=["**/*.md"], exclude=["**/*.txt"]
+        )
+    )
+    if value > maximum:
+        (failure,) = result.failures
+        assert failure.limit is not None
+        assert failure.limit.path == f"source_selection.{dimension}"
+        assert failure.limit.effective == maximum
+        assert failure.observed == value
+        assert failure.limit.explanation in failure.message
+        assert "parse_timeout_seconds" not in failure.message
+        assert not reader.opened
+        assert _durable(root=tmp_path) == (0, 0, 0, 0)
+    else:
+        assert not result.failures
+        assert len(result.successes) == (value if dimension == "max_files" else 1)
+
+
+@pytest.mark.parametrize("elapsed", [59_999, 60_000, 60_001])
+async def test_listing_clock_survives_disabled_parser(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, elapsed: int
+) -> None:
+    reports = tmp_path / "inputs" / "Reports"
+    reports.mkdir(parents=True)
+    _ = (reports / "a.md").write_text("Order")
+    reader = _Reader(root=tmp_path)
+    project = await _client(reader=reader).create_project(name="orders")
+    ticks = iter((0, elapsed * 1_000_000))
+    monkeypatch.setattr(deadlines, "monotonic_ns", lambda: next(ticks))
+    result = await project.ingest_documents(folder=dk.SourceFolder(location=_ROOT))
+    if elapsed > 60 * 1000:
+        (failure,) = result.failures
+        assert failure.limit == dk.inspect_limits(operation=project.ingest_documents)[_TIMER]
+        assert _TIMER in failure.message
+        assert "parse_timeout_seconds" not in failure.message
+        assert not reader.opened
+    else:
+        assert result.successes
+        assert not result.failures
+
+
+async def test_stalled_listing_is_cancelled_with_no_document_timer(tmp_path: Path) -> None:
+    reader = _Reader(root=tmp_path)
+    reader.stall = True
+    project = await _client(
+        reader=reader, limits=dk.SourceSelectionLimits(listing_timeout_seconds=1)
+    ).create_project(name="orders")
+    async with asyncio.timeout(5):
+        result = await project.ingest_documents(folder=dk.SourceFolder(location=_ROOT))
+    assert reader.closed
+    assert _TIMER in result.failures[0].message
+    assert not reader.opened
+
+
+def _source_rows(*, root: Path) -> tuple[str, ...]:
+    """Compare every stored capture, operation pin and audit field byte for byte."""
+    with closing(sqlite3.connect(database=root / ".domain-kernel/state.sqlite3")) as db:
+        return tuple(
+            statement
+            for statement in db.iterdump()
+            if statement.startswith(
+                (
+                    'INSERT INTO "dk_source',
+                    'INSERT INTO "dk_operation',
+                    'INSERT INTO "dk_audit',
+                    'INSERT INTO "dk_evidence',
+                )
+            )
+        )
+
+
+@pytest.mark.parametrize(("version", "seconds"), [("2", 300), ("1", 600), ("1", 300)])
+async def test_key_replay_checks_all_pins_in_a_fresh_client_without_reading(
+    tmp_path: Path, version: str, seconds: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "inputs"
+    root.mkdir()
+    original = root / "orders.md"
+    _ = original.write_text("Order total €420")
+    default_timeout = 300
+    journal = tmp_path / "parser-entries"
+    reader = _Reader(root=tmp_path)
+    document = dk.Document(path=original.name, kind=dk.DocumentFormat.MD)
+    original_section_limit = bounds.SECTION_CHARACTERS
+    changed_ceiling = version == "1" and seconds == default_timeout
+
+    def fresh(*, changed: bool) -> dk.Client:
+        # Emulate an SDK revision that changes only the reported format constraint.
+        monkeypatch.setattr(
+            bounds,
+            "SECTION_CHARACTERS",
+            original_section_limit - 1 if changed and changed_ceiling else original_section_limit,
+        )
+        parser = TextParser()
+        parser.parser_version = version if changed else "1"
+        parser.counter = journal
+        return dk.Client(
+            actor="clerk",
+            config=dk.ClientConfiguration(
+                base_dir=tmp_path,
+                processing=dk.InMemoryProcessing(parse_timeout_seconds=seconds)
+                if changed and seconds != default_timeout
+                else dk.InMemoryProcessing(),
+            ),
+            integrations=dk.ClientIntegrations(
+                source_readers={"inputs": reader}, format_parsers={"document": parser}
+            ),
+        )
+
+    created = await fresh(changed=False).create_project(name="orders")
+    first = await created.ingest_document(document=document, idempotency_key="frozen")
+    assert first.intake is not None
+    assert first.intake.processing.parser_version == "1"
+    before = _source_rows(root=tmp_path)
+    assert before
+    for changed in (True, False):
+        project = await fresh(changed=changed).get_project(name="orders")
+        if changed:
+            with pytest.raises(dk.IdempotencyConflictError, match="reacquire"):
+                _ = await project.ingest_document(document=document, idempotency_key="frozen")
+        else:
+            assert (
+                await project.ingest_document(document=document, idempotency_key="frozen") == first
+            )
+        assert _source_rows(root=tmp_path) == before
+        assert reader.opened == [("orders.md", None)]
+        assert journal.read_text().splitlines() == ["1"]
+    project = await fresh(changed=True).get_project(name="orders")
+    new = await project.ingest_document_revision(
+        source=await project.get_source(source_id=first.source_id),
+        document=document,
+        idempotency_key="explicit",
+    )
+    assert new.intake is not None
+    assert new.intake.processing.parser_version == version
+    assert new.intake.limits["processing.parse_timeout_seconds"].effective == seconds
+    assert journal.read_text().splitlines() == ["1", version]
+    assert reader.opened == [("orders.md", None)] * 2
+
+
+async def test_single_and_folder_links_are_refused_with_no_target_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    inbox = tmp_path / "inputs" / "Reports"
+    directory = inbox / "Nested"
+    directory.mkdir(parents=True)
+    file = directory / "direct.md"
+    _ = file.write_text("Order")
+    outside = tmp_path / "outside.md"
+    _ = outside.write_text("Other")
+    (inbox / "local.md").symlink_to(file)
+    (inbox / "foreign.md").symlink_to(outside)
+    (inbox / "link").symlink_to(directory, target_is_directory=True)
+    reader = _Reader(root=tmp_path)
+    project = await _client(reader=reader).create_project(name="orders")
+    targets = {file.stat().st_ino, outside.stat().st_ino}
+    reads: list[int] = []
+    opened = os.fstat
+
+    def observe(fd: int, /) -> os.stat_result:
+        metadata = opened(fd)
+        if metadata.st_ino in targets:
+            reads.append(metadata.st_ino)
+        return metadata
+
+    monkeypatch.setattr(os, "fstat", observe)
+    for name in ("local.md", "foreign.md", "link/direct.md"):
+        with pytest.raises(dk.SourceReadError, match="links"):
+            _ = await project.ingest_document(
+                document=dk.Document(path="Reports/" + name, kind=dk.DocumentFormat.MD)
+            )
+    assert not reads
+    folder = await project.ingest_documents(folder=dk.SourceFolder(location=_ROOT))
+    assert not folder.successes
+    assert [failure.code for failure in folder.failures] == ["source_link"] * 3
+    assert not reads
+    assert "Reports/Nested" not in reader.listed
+    direct = await project.ingest_document(
+        document=dk.Document(path="Reports/Nested/direct.md", kind=dk.DocumentFormat.MD)
+    )
+    assert direct.evidence
+    assert set(reads) == {file.stat().st_ino}
+
+
+async def test_reader_root_cannot_hide_a_link_in_an_ancestor(tmp_path: Path) -> None:
+    reports = tmp_path / "approved" / "inputs" / "Reports"
+    reports.mkdir(parents=True)
+    _ = (reports / "one.md").write_text("Order")
+    (tmp_path / "alias").symlink_to(tmp_path / "approved", target_is_directory=True)
+    client = dk.Client(
+        actor="clerk",
+        config=dk.ClientConfiguration(
+            base_dir=tmp_path,
+            readers=[dk.FilesystemReader(name="inputs", root="alias/inputs")],
+        ),
+        integrations=dk.ClientIntegrations(format_parsers={"document": TextParser()}),
+    )
+    project = await client.create_project(name="orders")
+    with pytest.raises(dk.SourceReadError, match="links"):
+        _ = await project.ingest_document(
+            document=dk.Document(path="Reports/one.md", kind=dk.DocumentFormat.MD)
+        )
+    folder = await project.ingest_documents(folder=dk.SourceFolder(location=_ROOT))
+    (failure,) = folder.failures
+    assert "links" in failure.message
+    assert _durable(root=tmp_path) == (0, 0, 0, 0)
+
+
+async def test_listing_passes_remaining_budget_and_rejects_mixed_selectors_before_io(
+    tmp_path: Path,
+) -> None:
+    reports = tmp_path / "inputs" / "Reports"
+    nested = reports / "Nested"
+    nested.mkdir(parents=True)
+    _ = (reports / "excluded.txt").write_text("Ignore")
+    _ = (nested / "one.md").write_text("Order")
+    reader = _Reader(root=tmp_path)
+    project = await _client(
+        reader=reader, limits=dk.SourceSelectionLimits(max_listing_entries=3)
+    ).create_project(name="orders")
+    folder = dk.SourceFolder(location=_ROOT, recursive=True, exclude=["**/*.txt"])
+    one = dk.Document(path="Reports/Nested/one.md", kind=dk.DocumentFormat.MD)
+    with pytest.raises(ValueError, match="exactly one"):
+        _ = await project.ingest_documents()
+    with pytest.raises(ValueError, match="exactly one"):
+        _ = await project.ingest_documents(documents=[one], folder=folder)
+    with pytest.raises(dk.SourceAlreadyExistsError):
+        _ = await project.ingest_documents(documents=[one, one])
+    assert not reader.opened
+    assert not reader.listed
+    result = await project.ingest_documents(folder=folder)
+    assert not result.failures
+    assert reader.page_sizes == [(3, 3), (3, 3), (1, 1)]
+    assert [path for path, _ in reader.opened] == ["Reports/Nested/one.md"]
+    _ = (nested / "excluded.txt").write_text("Ignore")
+    after = await project.ingest_documents(folder=folder)
+    (over,) = after.failures
+    assert over.limit is not None
+    assert over.limit.path == "source_selection.max_listing_entries"
+    assert over.observed == 4  # noqa: PLR2004 - Two directory entries at each level.
+    assert len(reader.opened) == 1

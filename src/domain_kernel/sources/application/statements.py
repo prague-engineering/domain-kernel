@@ -6,9 +6,9 @@ from datetime import UTC
 from typing import TYPE_CHECKING
 
 from domain_kernel.shared.canonical_json import CanonicalJson
-from domain_kernel.shared.errors.resource_limit_error import ResourceLimitError
 from domain_kernel.shared.hashing import Hashing
 from domain_kernel.sources.application.parsed_sources import resolved_content
+from domain_kernel.sources.domain.bounds import check_bound
 from domain_kernel.sources.domain.errors.evidence_unavailable_error import EvidenceUnavailableError
 from domain_kernel.sources.domain.errors.source_revision_mismatch_error import (
     SourceRevisionMismatchError,
@@ -39,11 +39,25 @@ def canonical_statement(*, payload: StatementPayload, limits: ProcessingLimits) 
         origin.speaker.role,
         origin.speaker.id.value,
     )
-    if sum(len(value) for value in fields) > limits.max_source_bytes:
-        raise ResourceLimitError(message="Keep the statement within the configured source limit.")
+    check_bound(
+        path="processing.max_source_bytes",
+        observed=sum(len(value) for value in fields),
+        maximum=limits.max_source_bytes,
+        message="Keep the statement within the configured source limit.",
+    )
+    check_bound(
+        path="processing.max_expanded_bytes",
+        observed=len(payload.text.encode()),
+        maximum=limits.max_expanded_bytes,
+        message="Keep the statement text within the configured expanded byte limit.",
+    )
     content = statement_bytes(payload=payload)
-    if len(content) > limits.max_source_bytes:
-        raise ResourceLimitError(message="Keep the statement within the configured source limit.")
+    check_bound(
+        path="processing.max_source_bytes",
+        observed=len(content),
+        maximum=limits.max_source_bytes,
+        message="Keep the statement within the configured source limit.",
+    )
     return content
 
 

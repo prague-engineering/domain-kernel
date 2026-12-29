@@ -14,6 +14,9 @@ def payload_intent(
     names: tuple[str | None, str | None],
     digest: str,
     source_id: str | None,
+    guard: tuple[str, int | None] | None = None,
 ) -> JsonValue:
     """Keep the caller's names for creation, or the exact source ID for a revision."""
+    if guard is not None:
+        return kind, names, digest, source_id, *guard
     return kind, names, digest, source_id

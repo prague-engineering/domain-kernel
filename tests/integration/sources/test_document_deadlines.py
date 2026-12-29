@@ -1,0 +1,358 @@
+"""Observe each monotonic deadline and the lifetime of an actual extension process."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import tempfile
+import time
+from pathlib import Path
+from typing import TYPE_CHECKING, final
+
+import pytest
+
+import domain_kernel as dk
+from domain_kernel.configuration import FilesystemReader, Retention
+from domain_kernel.sources.application import deadlines
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+
+pytestmark = [
+    pytest.mark.integration,
+    pytest.mark.asyncio,
+    pytest.mark.usefixtures("no_document_dispatch"),
+]
+_DEFAULT = 300
+_SIX_MINUTES = 360_000
+_PRIVATE = "fixture-secret"
+_SETTING = "processing.parse_timeout_seconds"
+
+
+@final
+class RecordingParser:
+    """Report only worker identity, temporary directory and the submitted clock."""
+
+    parser_id: str = "clock-control"
+    parser_version: str = "1"
+
+    def __init__(self, *, journal: Path, ceiling: int | None = None) -> None:
+        """Capture a controlled recording destination and optional independent ceiling."""
+        self.journal = journal
+        self.parse_timeout_seconds = ceiling
+
+    def parse(
+        self,
+        *,
+        content: dk.AcquiredSource,
+        descriptor: dk.FileDescriptor,
+        limits: dk.ProcessingLimits,
+    ) -> Iterator[dk.ParsedText]:
+        """Cooperate only on ordinary inputs. Stall without yielding on the marked input."""
+        assert isinstance(descriptor, dk.Document)
+        raw = content.stream.read()
+        root = Path(tempfile.gettempdir())
+        _ = (root / "worker.tmp").write_bytes(b"disposable")
+        with self.journal.open("a") as log:
+            _ = log.write(f"{os.getpid()}|{limits.parse_timeout_seconds}|{root}\n")
+        if raw == b"stall":
+            time.sleep(3600)
+        if raw == b"wait":
+            while not (self.journal.parent / f"release-{os.getpid()}").exists():
+                time.sleep(0.01)
+        if raw == b"fail":
+            raise ValueError(_PRIVATE)
+        yield dk.ParsedText(text="Order", locator=dk.DocumentSpan(start=0, end=5))
+
+
+def _client(
+    *, root: Path, processing: dk.InMemoryProcessing, ceiling: int | None = None
+) -> dk.Client:
+    (root / "inputs").mkdir(exist_ok=True)
+    return dk.Client(
+        config=dk.ClientConfiguration(
+            base_dir=root,
+            readers=[FilesystemReader(name="inputs", root="inputs")],
+            processing=processing,
+            retention=Retention(extracted_text=True),
+        ),
+        integrations=dk.ClientIntegrations(
+            format_parsers={"document": RecordingParser(journal=root / "entries", ceiling=ceiling)}
+        ),
+    )
+
+
+def _input(*, root: Path, data: bytes = b"go", name: str = "private.md") -> dk.Document:
+    _ = (root / "inputs" / name).write_bytes(data)
+    return dk.Document(path=name, kind=dk.DocumentFormat.MD)
+
+
+def _clock(*, patch: pytest.MonkeyPatch, milliseconds: tuple[int, ...]) -> None:
+    # Drive just the SDK's monotonic source. The event loop and worker remain real.
+    ticks = iter(value * 1_000_000 for value in milliseconds)
+    patch.setattr(deadlines, "monotonic_ns", lambda: next(ticks))
+
+
+@pytest.mark.parametrize("seconds", [30, _DEFAULT, 600])
+async def test_exact_document_deadline_including_normalization(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, seconds: int
+) -> None:
+    processing = (
+        dk.InMemoryProcessing()
+        if seconds == _DEFAULT
+        else dk.InMemoryProcessing(parse_timeout_seconds=seconds)
+    )
+    project = await _client(root=tmp_path, processing=processing).create_project(name="orders")
+    document = _input(root=tmp_path)
+    elapsed = seconds * 1000
+    _clock(
+        patch=monkeypatch,
+        milliseconds=(0, elapsed - 1, elapsed, 2 * elapsed, 2 * elapsed, 3 * elapsed + 1),
+    )
+    first = await project.ingest_document(document=document, name="before")
+    exact = await project.ingest_document(document=document, name="at")
+    assert exact.intake is not None
+    limit = exact.intake.limits[_SETTING]
+    assert limit.effective == seconds
+    assert limit.origin is (
+        dk.LimitOrigin.DEFAULT if seconds == _DEFAULT else dk.LimitOrigin.PYTHON
+    )
+    inspected = await project.get_source(source_id=first.source_id)
+    with pytest.raises(dk.ResourceLimitError) as caught:
+        _ = await project.ingest_document_revision(
+            source=inspected, document=_input(root=tmp_path, data=b"late")
+        )
+    error = caught.value
+    assert error.limit is not None
+    assert error.limit.path == _SETTING
+    assert error.observed == (elapsed + 1) / 1000
+    assert error.limit.explanation in str(error)
+    assert f"{seconds} seconds" in str(error)
+    assert f"to {2 * seconds}" in str(error)
+    assert "parse_timeout_seconds=None" in str(error)
+    assert document.resolved_location().path not in str(error)
+    assert (await project.get_source(name="before")) == inspected
+    assert [row.split("|")[1] for row in (tmp_path / "entries").read_text().splitlines()] == [
+        str(seconds)
+    ] * 3
+
+
+@pytest.mark.parametrize("seconds", [_DEFAULT, 600, None])
+async def test_six_minutes_and_batch_timeout(
+    tmp_path: Path, seconds: int | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = await _client(
+        root=tmp_path, processing=dk.InMemoryProcessing(parse_timeout_seconds=seconds)
+    ).create_project(name="orders")
+    _clock(patch=monkeypatch, milliseconds=(0, _SIX_MINUTES))
+    result = await project.ingest_documents(documents=[_input(root=tmp_path)])
+    if seconds == _DEFAULT:
+        (failure,) = result.failures
+        assert failure.code == "resource_limit"
+        assert failure.limit is not None
+        assert failure.limit.explanation in failure.message
+        assert "to 600" in failure.message
+        assert "parse_timeout_seconds=None" in failure.message
+        assert not (await project.list_sources()).items
+    else:
+        (success,) = result.successes
+        info = success.ingested_source.intake
+        assert info is not None
+        assert info.limits[_SETTING].configured == seconds
+        assert str(seconds) == (tmp_path / "entries").read_text().split("|")[1]
+
+
+@pytest.mark.parametrize("seconds", [_DEFAULT, 600, None])
+async def test_tied_and_tighter_external_ceiling_controls_the_remedy(
+    tmp_path: Path, seconds: int | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = await _client(
+        root=tmp_path,
+        processing=dk.InMemoryProcessing(parse_timeout_seconds=seconds),
+        ceiling=_DEFAULT,
+    ).create_project(name="orders")
+    _clock(patch=monkeypatch, milliseconds=(0, 300_001))
+    with pytest.raises(dk.ResourceLimitError) as caught:
+        _ = await project.ingest_document(document=_input(root=tmp_path))
+    error = caught.value
+    assert error.limit is not None
+    assert error.limit.effective == _DEFAULT
+    assert "parser.parse_timeout_seconds" in error.limit.controlling
+    assert (_SETTING in error.limit.controlling) == (seconds == _DEFAULT)
+    assert "parser.parse_timeout_seconds" in str(error)
+    assert "Reduce" in str(error)
+    assert "to 600" not in str(error)
+    assert ("leaves" in str(error)) == (seconds == _DEFAULT)
+
+
+async def _entries(*, root: Path, count: int) -> list[tuple[int, Path]]:
+    async with asyncio.timeout(30):
+        while True:
+            journal = root / "entries"
+            if journal.exists():
+                lines = journal.read_text().splitlines()
+                if len(lines) >= count:
+                    return [(int(row.split("|")[0]), Path(row.split("|")[2])) for row in lines]
+            await asyncio.sleep(0.01)
+
+
+def _reaped(*, pid: int, scratch: Path) -> None:
+    assert not scratch.exists()
+    if os.name == "posix":
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
+
+
+async def test_stalled_without_timer_is_cancelled_and_reaped_before_slot_reuse(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    processing = dk.InMemoryProcessing(parse_timeout_seconds=None, max_concurrent_sources=1)
+    client = _client(root=tmp_path, processing=processing)
+    project = await client.create_project(name="orders")
+    first = await project.ingest_document(document=_input(root=tmp_path, name="prior.md"))
+    current = await project.get_source(source_id=first.source_id)
+    elapsed_ns = 0
+    monkeypatch.setattr(deadlines, "monotonic_ns", lambda: elapsed_ns)
+    stuck = asyncio.create_task(
+        project.ingest_document_revision(
+            source=current, document=_input(root=tmp_path, data=b"stall")
+        )
+    )
+    _, (pid, scratch) = await _entries(root=tmp_path, count=2)
+    assert pid != os.getpid()
+    assert scratch.exists()
+    elapsed_ns = 3_600 * 1_000_000_000
+    await asyncio.sleep(0)
+    assert not stuck.done()
+    assert (tmp_path / "entries").read_text().splitlines()[-1].split("|")[1] == "None"
+    queued = asyncio.create_task(
+        project.ingest_document(document=_input(root=tmp_path, name="ready.md"))
+    )
+    _ = stuck.cancel()
+    async with asyncio.timeout(10):
+        with pytest.raises(asyncio.CancelledError):
+            _ = await stuck
+        _reaped(pid=pid, scratch=scratch)
+    async with asyncio.timeout(30):
+        assert (await queued).intake is not None
+    reopened = await client.get_project(name="orders")
+    assert await reopened.get_source(name="prior") == current
+    assert (await reopened.get_evidence(evidence=first.evidence[0])).excerpt == "Order"
+
+
+async def test_real_expiry_discards_late_output_and_isolates_extension_failure(
+    tmp_path: Path,
+) -> None:
+    # Include cold worker startup under subprocess coverage, then prove a stalled parser
+    # actually entered. The exact boundary tests use a separate deterministic clock.
+    seconds = 8
+    processing = dk.InMemoryProcessing(parse_timeout_seconds=seconds, max_concurrent_sources=1)
+    project = await _client(root=tmp_path, processing=processing).create_project(name="orders")
+    async with asyncio.timeout(30):
+        with pytest.raises(
+            dk.ResourceLimitError, match=f"timed out after {seconds} seconds"
+        ) as expired:
+            _ = await project.ingest_document(document=_input(root=tmp_path, data=b"stall"))
+        assert expired.value.observed is not None
+        assert expired.value.observed >= seconds
+        assert (tmp_path / "entries").is_file()
+        ((pid, scratch),) = await _entries(root=tmp_path, count=1)
+        _reaped(pid=pid, scratch=scratch)
+    assert not (await project.list_sources()).items
+    restored = await _client(
+        root=tmp_path, processing=dk.InMemoryProcessing(parse_timeout_seconds=None)
+    ).get_project(name="orders")
+    result = await restored.ingest_documents(
+        documents=[_input(root=tmp_path, data=b"fail"), _input(root=tmp_path, name="good.md")]
+    )
+    assert result.items[0] == result.failures[0]
+    assert _PRIVATE not in result.failures[0].message
+    assert result.items[1] == result.successes[0]
+
+
+async def test_two_sequential_documents_get_separate_clocks_after_queue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = await _client(
+        root=tmp_path, processing=dk.InMemoryProcessing(max_concurrent_sources=1)
+    ).create_project(name="orders")
+    first = _input(root=tmp_path, name="first.md")
+    second = _input(root=tmp_path, name="second.md")
+    _clock(patch=monkeypatch, milliseconds=(0, 250_000, 900_000, 1_150_000))
+    results = await project.ingest_documents(documents=[first, second])
+    assert not results.failures
+    assert len(results.successes) == len((first, second))
+
+
+async def test_processing_gate_releases_one_slot_and_rechecks_inspected_source(
+    tmp_path: Path,
+) -> None:
+    processing = dk.InMemoryProcessing(max_concurrent_sources=2)
+    project = await _client(root=tmp_path, processing=processing).create_project(name="orders")
+    prior = await project.ingest_document(document=_input(root=tmp_path, name="prior.md"))
+    current = await project.get_source(source_id=prior.source_id)
+    left = asyncio.create_task(
+        project.ingest_document_revision(
+            source=current, document=_input(root=tmp_path, name="left.md", data=b"wait")
+        )
+    )
+    _, (left_pid, _) = await _entries(root=tmp_path, count=2)
+    right = asyncio.create_task(
+        project.ingest_document_revision(
+            source=current, document=_input(root=tmp_path, name="right.md", data=b"wait")
+        )
+    )
+    _, _, (right_pid, _) = await _entries(root=tmp_path, count=3)
+    queued = asyncio.create_task(
+        project.ingest_document(document=_input(root=tmp_path, name="third.md", data=b"wait"))
+    )
+    try:
+        # Both registered workers are still blocked, so no third parser may enter.
+        await asyncio.sleep(0.25)
+        assert not queued.done()
+        admitted = 3  # Prior capture and both blocked revisions.
+        assert len((tmp_path / "entries").read_text().splitlines()) == admitted
+        (tmp_path / f"release-{left_pid}").touch()
+        *_, (third_pid, _) = await _entries(root=tmp_path, count=4)
+        assert not right.done()
+        _ = await left
+        (tmp_path / f"release-{right_pid}").touch()
+        with pytest.raises(dk.StaleStateError):
+            _ = await right
+        (tmp_path / f"release-{third_pid}").touch()
+        _ = await queued
+        assert (await project.get_source(name="prior")).version == current.version + 1
+    finally:
+        for task in (left, right, queued):
+            _ = task.cancel()
+        _ = await asyncio.gather(left, right, queued, return_exceptions=True)
+
+
+async def test_extension_incapable_of_cancellation_is_refused_before_read(tmp_path: Path) -> None:
+    class InProcessOnly:
+        parser_id: str = "in-process"
+        parser_version: str = "1"
+
+        def parse(
+            self,
+            *,
+            content: dk.AcquiredSource,
+            descriptor: dk.FileDescriptor,
+            limits: dk.ProcessingLimits,
+        ) -> Iterator[dk.ParsedText]:
+            """Refuse unexpected dispatch."""
+            raise AssertionError((content.byte_length, descriptor.format, limits.max_pages))
+
+    project = await dk.Client(
+        config=dk.ClientConfiguration(
+            base_dir=tmp_path, processing=dk.InMemoryProcessing(parse_timeout_seconds=None)
+        ),
+        integrations=dk.ClientIntegrations(format_parsers={"document": InProcessOnly()}),
+    ).create_project(name="orders")
+    with pytest.raises(dk.MissingCapabilityError, match="cancellation"):
+        _ = await project.ingest_document(
+            document=dk.Document(path="absent.md", kind=dk.DocumentFormat.MD)
+        )
+    assert not (await project.list_sources()).items

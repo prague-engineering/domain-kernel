@@ -9,7 +9,7 @@ from domain_kernel.shared.canonical_json import CanonicalJson
 from domain_kernel.shared.domain.codecs.decimal_text import DecimalText
 from domain_kernel.shared.domain.value_objects.blank_node import BlankNode
 from domain_kernel.shared.domain.value_objects.iri import Iri
-from domain_kernel.shared.errors.resource_limit_error import ResourceLimitError
+from domain_kernel.sources.domain.bounds import check_bound
 from domain_kernel.sources.domain.parsed import (
     DocumentSpan,
     ExternalLocation,
@@ -111,9 +111,21 @@ def part_value(*, part: ParsedPart) -> JsonValue:
     }
 
 
+def _check_bytes(*, size: int, limits: ProcessingLimits) -> None:
+    for path, maximum in (
+        ("processing.max_source_bytes", limits.max_source_bytes),
+        ("processing.max_expanded_bytes", limits.max_expanded_bytes),
+    ):
+        check_bound(
+            path=path,
+            maximum=maximum,
+            observed=size,
+            message="Supply a parsed capture within the configured byte limit.",
+        )
+
+
 def _check_limits(*, payload: ParsedPayload, limits: ProcessingLimits) -> None:
-    maximum = min(limits.max_source_bytes, limits.max_expanded_bytes)
-    approximate_bytes = 0
+    approximate_bytes = cells = tables = 0
     for part in payload.parts:
         locators = (part.locator,)
         if isinstance(part, ParsedText):
@@ -121,29 +133,38 @@ def _check_limits(*, payload: ParsedPayload, limits: ProcessingLimits) -> None:
         elif isinstance(part, ParsedGraph):
             approximate_bytes += len(part.statements)
         else:
+            tables += 1
+            cells += len(part.columns) * (1 + len(part.rows))
+            check_bound(
+                path="processing.max_tables",
+                maximum=limits.max_tables,
+                observed=tables,
+                message="Supply fewer tables.",
+            )
+            check_bound(
+                path="processing.max_table_cells",
+                maximum=limits.max_table_cells,
+                observed=cells,
+                message="Supply fewer table cells.",
+            )
             approximate_bytes += len(part.columns) * len(part.rows)
             locators = (*locators, *part.row_locators)
-        if approximate_bytes > maximum:
-            raise ResourceLimitError(message="Supply a smaller parsed capture.")
-        if any(
-            isinstance(item, DocumentSpan)
-            and item.page is not None
-            and item.page > limits.max_pages
-            for item in locators
-        ):
-            raise ResourceLimitError(
-                message="Use parsed page locators within the configured limit."
-            )
+        _check_bytes(size=approximate_bytes, limits=limits)
+        for item in locators:
+            if isinstance(item, DocumentSpan) and item.page is not None:
+                check_bound(
+                    path="processing.max_pages",
+                    maximum=limits.max_pages,
+                    observed=item.page,
+                    message="Use parsed page locators within the configured limit.",
+                )
 
 
 def canonical_capture(*, payload: ParsedPayload, limits: ProcessingLimits) -> bytes:
     """Hash normalized content independently of the time the host captured it."""
     _check_limits(payload=payload, limits=limits)
     wire = capture_bytes(payload=payload)
-    if len(wire) > min(limits.max_source_bytes, limits.max_expanded_bytes):
-        raise ResourceLimitError(
-            message="Supply a parsed capture within the configured byte limit."
-        )
+    _check_bytes(size=len(wire), limits=limits)
     return wire
 
 

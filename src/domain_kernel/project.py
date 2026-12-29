@@ -9,12 +9,25 @@ from domain_kernel.discovery.application.factories.discovery_resources import Di
 from domain_kernel.discovery.application.services.extract_proposals_service import (
     ExtractProposalsService,
 )
+from domain_kernel.limits import document_limits
 from domain_kernel.modeling.api.model import Model
 from domain_kernel.modeling.application.commands.create_model import CreateModel
 from domain_kernel.publication.domain.authority import DEFAULT_PRINCIPAL, Principal
 from domain_kernel.shared.errors.missing_capability_error import MissingCapabilityError
+from domain_kernel.shared.validators.runtime_type_validation import RuntimeTypeValidation
+from domain_kernel.shared.validators.sequence_validation import SequenceValidation
 from domain_kernel.sources.application.batch import SourceBatch
+from domain_kernel.sources.application.contracts import (
+    ParsedSource,
+    SourceFolder,
+    SourceInput,
+    Statement,
+    document_input,
+    document_names,
+)
+from domain_kernel.sources.application.document_parsing import profile_limits
 from domain_kernel.sources.application.service import CaptureRequest, Sources
+from domain_kernel.sources.domain.models import Source
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -51,8 +64,6 @@ if TYPE_CHECKING:
         BatchIngestionResult,
         CopyTo,
         SourceDescriptor,
-        SourceFolder,
-        SourceInput,
     )
     from domain_kernel.sources.application.service import SourceRuntime
     from domain_kernel.sources.domain.identifiers.source_id import SourceId
@@ -62,7 +73,6 @@ if TYPE_CHECKING:
         EvidenceContent,
         IngestedSource,
         OriginalCopy,
-        Source,
         SourceProfile,
         SourceRevision,
     )
@@ -189,6 +199,104 @@ class Project:
         if self._source_runtime is None:
             raise MissingCapabilityError(message="Configure project source capabilities")
         return Sources(project_id=self.id, resources=self._resources, runtime=self._source_runtime)
+
+    def inspect_document_limits(self, *, document: SourceDescriptor) -> LimitReport:
+        """Inspect the selected format without reading the document or opening a parser."""
+        limits = document_limits(limits=self.source_limits, operation="ingest_document")
+        if isinstance(document, (Statement, ParsedSource)):
+            return limits
+        if self._source_runtime is None:
+            raise MissingCapabilityError(message="Configure project source capabilities")
+        parser = self._source_runtime.parsers.get(document.format)
+        return profile_limits(parser=parser, descriptor=document, limits=limits)
+
+    async def ingest_document(
+        self,
+        *,
+        document: SourceDescriptor,
+        name: str | None = None,
+        display_name: str | None = None,
+        retain_original: CopyTo | None = None,
+        idempotency_key: str | None = None,
+    ) -> IngestedSource:
+        """Capture a new document with exact processing, coverage and provenance."""
+        lookup, label = document_names(source=document, name=name, display_name=display_name)
+        return await self._sources().ingest(
+            actor=self._principal.actor,
+            request=CaptureRequest(
+                source=document,
+                name=lookup,
+                display_name=label,
+                retain_original=retain_original,
+                idempotency_key=idempotency_key,
+                document_limits=document_limits(
+                    limits=self.source_limits, operation="ingest_document"
+                ),
+            ),
+        )
+
+    async def ingest_document_revision(
+        self,
+        *,
+        source: Source,
+        document: SourceDescriptor,
+        retain_original: CopyTo | None = None,
+        idempotency_key: str | None = None,
+    ) -> IngestedSource:
+        """Capture against the inspected current identity, preserving both names."""
+        RuntimeTypeValidation.require_exact(value=source, expected=Source, field="Inspected source")
+        return await self._sources().ingest(
+            actor=self._principal.actor,
+            request=CaptureRequest(
+                source=document,
+                source_id=source.id,
+                inspected=source,
+                retain_original=retain_original,
+                idempotency_key=idempotency_key,
+                document_limits=document_limits(
+                    limits=self.source_limits, operation="ingest_document_revision"
+                ),
+            ),
+        )
+
+    async def ingest_documents(
+        self,
+        *,
+        documents: Sequence[SourceInput | SourceDescriptor] | None = None,
+        folder: SourceFolder | None = None,
+        max_concurrent_sources: int | None = None,
+        max_files: int | None = None,
+    ) -> BatchIngestionResult:
+        """Capture either ordered explicit documents or one bounded folder selection."""
+        if (documents is None) == (folder is None):
+            raise ValueError("Supply exactly one of documents or folder")
+        inputs: Sequence[SourceInput | SourceFolder]
+        if folder is not None:
+            RuntimeTypeValidation.require_exact(value=folder, expected=SourceFolder, field="Folder")
+            inputs = (folder,)
+        elif documents is not None and SequenceValidation.is_non_string_sequence(value=documents):
+            inputs = tuple(document_input(item=item) for item in documents)
+        else:
+            raise TypeError("Supply a sequence of typed documents")
+        if self._source_runtime is None:
+            raise MissingCapabilityError(message="Configure project source capabilities")
+        return await SourceBatch(
+            project_id=self.id,
+            resources=self._resources,
+            runtime=self._source_runtime,
+            sources=self._sources(),
+            document_limits=document_limits(
+                limits=self.source_limits,
+                operation="ingest_documents",
+                max_files=max_files,
+                max_concurrent_sources=max_concurrent_sources,
+            ),
+        ).ingest(
+            actor=self._principal.actor,
+            inputs=inputs,
+            max_concurrent_sources=max_concurrent_sources,
+            max_files=max_files,
+        )
 
     async def ingest_source(
         self,

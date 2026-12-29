@@ -16,6 +16,9 @@ checked_alpha = [
     "DispatchDeniedError",
     "DispatchUncertainError",
     "DocumentCopyPolicy",
+    "FilesystemReader",
+    "InMemoryProcessing",
+    "SourceSelectionLimits",
     "HostManagedGateway",
     "InferenceAccess",
     "InferenceDestination",
@@ -95,6 +98,7 @@ sharepoint = ["SharePointReaderAdapter"]
 
 # Every script listed here runs in the named installation profile.
 [runners]
+documents = "documents"
 evaluation = "core"
 release = "core"
 authoring = "core"
@@ -274,13 +278,20 @@ lifecycle = "Capture an attributed statement without inference. Preserve the exa
 errors = ["SourceAlreadyExistsError", "SourceNotFoundError", "SourceRevisionMismatchError"]
 advanced = { "Project.ingest_sources" = "Inspect partial batch results.", "Project.ingest_source_revision" = "Capture a new revision of a known source." }
 
+[journeys.documents]
+primary = "Project.ingest_document"
+profile = "documents"
+consumer = "documents.ingest"
+lifecycle = "Capture verified digital documents and reopen the same page or cell after a restart."
+errors = ["SourceAlreadyExistsError", "SourceReadError", "SourceRevisionMismatchError", "StaleStateError", "ResourceLimitError", "MissingCapabilityError", "IdempotencyConflictError"]
+advanced = { "Project.ingest_document_revision" = "Use an inspected source to guard a revision.", "Project.ingest_documents" = "Capture ordered documents or freeze a bounded folder.", "Project.inspect_document_limits" = "Check parser and format limits.", "EvidenceContent.cell" = "Resolve an exact cell within the cited row.", "EvidenceContent.occurrences" = "Locate every matching passage." }
+
 # The owner is the delivery issue responsible for implementing and verifying this consumer.
 # Planned scenarios supply no installed coverage and stay out of the SDK reference.
 [planned]
 transmission = { owner = 76, consumer = "setup.offline", target = "Explicit permitted data flows and gateway policy" }
 restoration = { owner = 78, consumer = "setup.restore", target = "Local backup, restoration and compatible reopening" }
 workspace = { owner = 96, consumer = "setup.workspace", target = "Project and model naming, reopening and inspection" }
-documents = { owner = 95, consumer = "documents.ingest", target = "ingest_document, revisions, bulk intake and page selections" }
 execution = { owner = 84, consumer = "pipeline.attempt", target = "Effective provider and attempt identity" }
 recovery = { owner = 85, consumer = "pipeline.retry", target = "Bounded retries and uncertain effects" }
 discovery = { owner = 87, consumer = "pipeline.admission", target = "Coordinated discover with inputs, implicit preflight and common admission" }
@@ -300,6 +311,7 @@ adoption = { owner = 102, consumer = "tutorial.first_use", target = "Observed ad
 
 [exports]
 candidate = [
+    "DocumentIntake", "PageRange",
     "WorkspaceMaintenance", "MaintenanceError", "WorkspaceTarget", "MaintenanceWindow", "WorkspaceOrigin", "WorkBinding", "ReconciliationDecision", "ReconciliationReceipt", "RestoredHold", "WorkspaceInspection", "BackupReceipt", "PendingRestore", "VerifiedWorkspace",
     "PreparedPublication", "AuthorizationPolicy", "PublicationAuthority", "PublicationAuthorization", "AuthorizationError",
     "AnswerStatus", "CellClaim", "ContextDefinition", "DefinitionProposal", "DiscoveryAnswer", "DiscoveryContext", "DiscoveryGap", "DiscoveryInput", "DiscoveryPipeline", "PipelineDescriptor", "ProposalAssertion", "ProposalBatch", "ProposalCitation", "ProposalGroup", "ProposalLimits", "ProposalMember", "ProposalOutcome", "ProposalValidationError", "ProposalValidator", "RecordClaim", "ReinvocationSafety", "ReportedUsage", "TextClaim", "ValidatedBatch",
@@ -422,6 +434,9 @@ alpha = [
     "DispatchDeniedError",
     "DispatchUncertainError",
     "DocumentCopyPolicy",
+    "FilesystemReader",
+    "InMemoryProcessing",
+    "SourceSelectionLimits",
     "HostManagedGateway",
     "InferenceAccess",
     "InferenceDestination",

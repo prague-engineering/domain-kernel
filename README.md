@@ -167,6 +167,8 @@ uv sync --locked --no-dev \
 
 The core SDK does not require Node.js or pnpm. You can omit the `inference` extra if your application provides its own model gateway.
 
+For local document processing without inference, follow the [document intake example](examples/config/document-intake.md). It checks repeated amounts on two pages and in two spreadsheet rows.
+
 ### Configure your client
 
 Domain Kernel is designed to run within your application. The application supplies a `ClientConfiguration` containing the required storage, source readers, document parsers and model gateway.

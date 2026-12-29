@@ -12,6 +12,7 @@ from domain_kernel._composition import (
     source_runtime,
     transaction_resources,
 )
+from domain_kernel._configuration_limits import source_limits
 from domain_kernel._gateway_binding import bind_gateway
 from domain_kernel._settings import load_settings
 from domain_kernel.configuration import FilesystemReader
@@ -20,7 +21,7 @@ from domain_kernel.discovery.application.settings.extraction_settings import Ext
 from domain_kernel.discovery.infrastructure.workspace_inference_access import (
     WorkspaceInferenceAccess,
 )
-from domain_kernel.limits import LimitOrigin, source_limits
+from domain_kernel.limits import LimitOrigin
 from domain_kernel.modeling.application.validation import CompositeModelValidator
 from domain_kernel.modeling.domain.snapshots import PublicationRules
 from domain_kernel.project import Project

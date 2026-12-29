@@ -75,7 +75,11 @@ configured ceiling. Invalid keywords or a foreign callable are refused.
   The first handoff gets at most 600. After 600 seconds of work the next
   gets at most 350. A later eligible consolidation in the same run gets a
   fresh budget. Neither a durable stage clock nor a run clock exists.
-  The independent document parser clock is unchanged.
+  The independent [document parser clock](sources-and-evidence.md#inclusive-resource-controls)
+  defaults to 300 seconds per document. Only an explicit Python
+  `processing.parse_timeout_seconds=None` disables the SDK parser timer.
+  A declared parser ceiling still controls. An undisclosed host limit
+  remains unknown. Listing retains its separate 60-second default.
 - `dk.inspect_limits(operation=model.iter_review_cases, page_size=25)`
   inspects a bound iterator. `dk.inspect_limits(operation=project.ingest_sources,
   max_files=4)` uses that project's ceilings. Detached operations such as
@@ -393,6 +397,15 @@ approved files and repeat the original operation. There is no automatic
 tokenizer download or provider switch. A separately chosen hierarchical
 profile has a different identity. The host must protect assets from concurrent
 replacement and isolate arbitrary extensions.
+
+The [document example](../../examples/config/document-intake.md#provision-assets-and-isolate-work)
+shows how to preflight the reviewed hybrid vocabulary and recover a missing
+file. Only approved local assets may be used. The SDK stops and reaps its
+parser process on timeout or cancellation. The host still controls filesystem
+permissions, network egress, process and memory limits, writable scratch,
+asset replacement, application logs and non-SDK caches. Filenames, sheet and
+section labels, column names and citation coordinates can reveal information
+even when retention excludes the original and parsed body.
 
 The current RDFLib adapter runs the selected Python interpreter in isolated
 mode with an empty environment and a finite loader timeout. Approved local
