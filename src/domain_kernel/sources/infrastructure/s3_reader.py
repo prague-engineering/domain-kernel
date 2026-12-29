@@ -17,7 +17,7 @@ from domain_kernel.sources.application.ports import (
     SourceBuffer,
     WindowedSourceReader,
 )
-from domain_kernel.sources.domain.bounds import BoundExceededError
+from domain_kernel.sources.domain.bounds import BoundExceededError, read_size
 from domain_kernel.sources.domain.errors.source_revision_mismatch_error import (
     SourceRevisionMismatchError,
 )
@@ -69,7 +69,7 @@ def read_s3_body(*, response: GetObjectOutputTypeDef, limit: int) -> bytes:
                 observed=length,
                 message="Select an S3 object within the byte limit.",
             )
-        data = stream.read(limit + 1)
+        data = stream.read(read_size(extent=length, maximum=limit))
     if len(data) > limit:
         raise BoundExceededError(
             path="processing.max_source_bytes",

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from io import BytesIO
 from typing import TYPE_CHECKING
 from zipfile import ZipFile
@@ -266,3 +267,62 @@ async def test_csv_omissions_follow_actual_record_widths(
         name="orders"
     )
     assert await reopened.ingest_document(document=source, idempotency_key="saved") == result
+
+
+@pytest.mark.parametrize("maximum", [sys.maxsize - 1, sys.maxsize, sys.maxsize + 1])
+async def test_positive_source_ceiling_does_not_determine_read_allocation(
+    tmp_path: Path, maximum: int
+) -> None:
+    processing = dk.InMemoryProcessing(max_source_bytes=maximum)
+    project = await _project(root=tmp_path, processing=processing)
+    _ = (tmp_path / "inputs" / "notes.md").write_bytes(b"Depot\n")
+    source = dk.Document(path="notes.md", kind=dk.DocumentFormat.MD)
+    result = await project.ingest_document(document=source, idempotency_key="notes")
+    assert result.intake is not None
+    assert result.intake.limits["processing.max_source_bytes"].effective == maximum
+    batch = await project.ingest_documents(
+        documents=[dk.SourceInput(source=source, name=name) for name in ("first", "second")]
+    )
+    assert not batch.failures
+    assert [entry.input.name for entry in batch.successes] == ["first", "second"]
+    assert all(entry.ingested_source.revision_id == result.revision_id for entry in batch.successes)
+    fresh = await _client(root=tmp_path, processing=processing).get_project(name="orders")
+    (citation,) = result.evidence
+    assert (await fresh.get_evidence(evidence=citation)).excerpt == "Depot"
+    (tmp_path / "inputs" / "notes.md").unlink()
+    assert await fresh.ingest_document(document=source, idempotency_key="notes") == result
+
+
+async def test_docling_charges_selected_worksheets_to_the_page_ceiling(tmp_path: Path) -> None:
+    project = await _project(root=tmp_path, processing=dk.InMemoryProcessing(max_pages=1))
+    _ = (tmp_path / "inputs" / "book.xlsx").write_bytes(ledger.order_xlsx())
+    descriptor = dk.Excel(path="book.xlsx")
+    expected = project.inspect_document_limits(document=descriptor)["processing.max_pages"]
+    with pytest.raises(dk.ResourceLimitError) as error:
+        _ = await project.ingest_document(document=descriptor)
+    assert error.value.limit == expected
+    assert error.value.observed == len(("Orders", "Notes"))
+    assert "worksheets" in str(error.value)
+    first = await project.ingest_document(
+        document=dk.Excel(path="book.xlsx", sheets=["Orders"]), name="first"
+    )
+    assert first.intake is not None
+    assert first.intake.omitted == (dk.CellRange(sheet="Notes", cells="A1:B2"),)
+    selected = await project.ingest_document(document=dk.Excel(path="book.xlsx", sheets=["Notes"]))
+    assert selected.intake is not None
+    assert selected.intake.omitted == (dk.CellRange(sheet="Orders", cells="A1:B4"),)
+    assert tuple(item.locator for item in selected.evidence) == (
+        dk.CellRange(sheet="Notes", cells="A2:B2"),
+    )
+
+
+@pytest.mark.parametrize("maximum", [2, 3])
+async def test_all_worksheets_fit_inclusive_page_ceiling(tmp_path: Path, maximum: int) -> None:
+    project = await _project(root=tmp_path, processing=dk.InMemoryProcessing(max_pages=maximum))
+    _ = (tmp_path / "inputs" / "book.xlsx").write_bytes(ledger.order_xlsx())
+    result = await project.ingest_document(document=dk.Excel(path="book.xlsx"))
+    assert result.intake is not None
+    assert not result.intake.omitted
+    assert {
+        item.locator.sheet for item in result.evidence if isinstance(item.locator, dk.CellRange)
+    } == {"Notes", "Orders"}

@@ -551,3 +551,105 @@ async def test_user_keys_are_distinct_from_manifest_guards(
     first = await capture(project=await client.create_project(name="orders"))
     original.unlink()
     assert await capture(project=await client.get_project(name="orders")) == first
+
+
+@pytest.mark.parametrize(
+    "second",
+    ["$Z$8:$AA$8", "AA8:AB8", "Z9:AA10", "Z9:AB9", "Z10:AA10", "AA9:Z9"],
+)
+async def test_authored_rows_must_resolve_to_distinct_cells(tmp_path: Path, second: str) -> None:
+    project = await _client(root=tmp_path).create_project(name="orders")
+    source = _authored(statement=False, text=_ORDER)
+    assert isinstance(source, dk.ParsedSource)
+    table = dk.ParsedTable(
+        name="orders",
+        columns=("Order", "Amount"),
+        rows=(("A", "€420"), ("B", "€480")),
+        locator=dk.CellRange(sheet="Amounts", cells="Z7:AA9"),
+        row_locators=(
+            dk.CellRange(sheet="Amounts", cells="Z8:AA8"),
+            dk.CellRange(sheet="Amounts", cells=second),
+        ),
+    )
+    document = dk.ParsedSource(origin=source.origin, parts=(table,))
+    with pytest.raises(dk.SourceReadError):
+        _ = await project.ingest_document(document=document, name="orders")
+    assert not (await project.list_sources()).items
+
+    corrected = replace(
+        table,
+        row_locators=(table.row_locators[0], dk.CellRange(sheet="Amounts", cells="$Z9:AA$9")),
+    )
+    result = await project.ingest_document(
+        document=dk.ParsedSource(origin=source.origin, parts=(corrected,)), name="orders"
+    )
+    reopened = await _client(root=tmp_path).get_project(name="orders")
+    last = await reopened.get_evidence(evidence=result.evidence[-1])
+    assert last.cell(locator=dk.CellRange(sheet="Amounts", cells="AA9")) == "€480"
+
+
+async def test_authored_cell_positions_cannot_overlap_between_tables(tmp_path: Path) -> None:
+    project = await _client(root=tmp_path).create_project(name="orders")
+    source = _authored(statement=False, text=_ORDER)
+    assert isinstance(source, dk.ParsedSource)
+
+    def table(*, name: str, position: str) -> dk.ParsedTable:
+        return dk.ParsedTable(
+            name=name,
+            locator=dk.ExternalLocation(key=name),
+            columns=("Order", "Amount"),
+            rows=((name, "€420"),),
+            row_locators=(dk.CellRange(sheet="Amounts", cells=position),),
+        )
+
+    first = table(name="first", position="B7:C7")
+    second = table(name="second", position="$C$7:D7")
+    good = table(name="separate", position="D7:E7")
+    result = await project.ingest_documents(
+        documents=[
+            dk.SourceInput(
+                name=name, source=dk.ParsedSource(origin=source.origin, parts=(first, other))
+            )
+            for name, other in (("bad", second), ("valid", good))
+        ]
+    )
+    (refusal,) = result.failures
+    (success,) = result.successes
+    assert refusal.code == "source_read"
+    assert result.items == (refusal, success)
+    assert [item.name for item in (await project.list_sources()).items] == ["valid"]
+
+
+async def test_single_cell_alias_cannot_replace_an_existing_order(tmp_path: Path) -> None:
+    client = _client(root=tmp_path)
+    project = await client.create_project(name="orders")
+    source = _authored(statement=False, text=_ORDER)
+    assert isinstance(source, dk.ParsedSource)
+    first = dk.ParsedTable(
+        name="orders",
+        columns=("Order",),
+        rows=(("A",),),
+        locator=dk.CellRange(sheet="Orders", cells="A2"),
+    )
+    second = replace(
+        first, name="other", rows=(("B",),), locator=dk.CellRange(sheet="Other", cells="A2")
+    )
+    prior = await project.ingest_document(
+        document=dk.ParsedSource(origin=source.origin, parts=(first, second)), name="orders"
+    )
+    current = await project.get_source(source_id=prior.source_id)
+    alias = dk.CellRange(sheet="Orders", cells="$A$2:A2")
+    for duplicate in (replace(second, locator=alias), dk.ParsedText(text="B", locator=alias)):
+        with pytest.raises(dk.SourceReadError):
+            _ = await project.ingest_document_revision(
+                source=current,
+                document=dk.ParsedSource(
+                    origin=replace(source.origin, document_revision="2"), parts=(first, duplicate)
+                ),
+            )
+    reopened = await client.get_project(name="orders")
+    assert await reopened.get_source(name="orders") == current
+    for citation, expected in zip(prior.evidence, ("A", "B"), strict=True):
+        record = await reopened.get_evidence(evidence=citation)
+        assert isinstance(citation.locator, dk.CellRange)
+        assert record.cell(locator=citation.locator) == expected

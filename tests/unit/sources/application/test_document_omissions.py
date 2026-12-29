@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -12,11 +13,13 @@ from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 import domain_kernel as dk
+from development.public_api import document_ledger as ledger
 from domain_kernel.sources.application.document_parsing import (
     DocumentJob,
     NormalizedFile,
     normalize_document,
 )
+from domain_kernel.sources.domain.table_coordinates import require_table_coordinates
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -71,8 +74,14 @@ def _normalize(
     )
 
 
-def _capture(*, descriptor: dk.FileDescriptor, parser: dk.FormatParser, cap: int) -> NormalizedFile:
-    original = b"recorded"
+def _capture(
+    *,
+    descriptor: dk.FileDescriptor,
+    parser: dk.FormatParser,
+    cap: int,
+    original: bytes = b"recorded",
+    maximum: int = 8192,
+) -> NormalizedFile:
     assert isinstance(descriptor.path, str)
     digest = "sha256:" + sha256(original).hexdigest()
     origin = dk.FileOrigin(
@@ -86,7 +95,10 @@ def _capture(*, descriptor: dk.FileDescriptor, parser: dk.FormatParser, cap: int
         parser=parser,
         descriptor=descriptor,
         limits=dk.ProcessingLimits(
-            max_source_bytes=100, max_expanded_bytes=100, max_pages=cap, max_concurrent_sources=1
+            max_source_bytes=maximum,
+            max_expanded_bytes=8192,
+            max_pages=cap,
+            max_concurrent_sources=1,
         ),
         revision=dk.SourceRevision(
             project_id=dk.ProjectId("p"),
@@ -246,6 +258,8 @@ _ROW = st.integers(min_value=8, max_value=12)
 def test_cell_dispositions_match_a_small_grid_oracle(areas: list[_Area]) -> None:
     markers: list[dk.CoverageUnit] = []
     observed: dict[tuple[str, int, int], set[dk.CoverageStatus]] = {}
+    claims: list[dk.ParsedText] = []
+    claimed_cells = 0
     for index, (sheet, x, other_x, y, other_y, status) in enumerate(areas):
         left, right = sorted((x, other_x))
         top, bottom = sorted((y, other_y))
@@ -257,8 +271,15 @@ def test_cell_dispositions_match_a_small_grid_oracle(areas: list[_Area]) -> None
         end = f"{prefix}{_COLUMNS[right]}{prefix}{bottom}"
         locator = dk.CellRange(sheet=sheet, cells=start if start == end else f"{start}:{end}")
         markers.append(dk.CoverageUnit(locator=locator, status=status))
+        claimed_cells += (right - left + 1) * (bottom - top + 1)
+        claims.append(dk.ParsedText(text="Order", locator=locator))
     conflict = any(len(statuses) > 1 for statuses in observed.values())
     _check(markers=tuple(markers), refuse=conflict)
+    if len(observed) == claimed_cells:
+        require_table_coordinates(parts=claims)
+    else:
+        with pytest.raises(dk.SourceReadError):
+            require_table_coordinates(parts=claims)
 
 
 def test_large_rectangles_are_checked_at_their_boundaries() -> None:
@@ -271,3 +292,133 @@ def test_large_rectangles_are_checked_at_their_boundaries() -> None:
             status=dk.CoverageStatus.OMITTED,
         )
         _check(markers=(empty, skipped), refuse=column == "XFC")
+
+
+@dataclass(frozen=True, kw_only=True)
+class _HeaderPosition:
+    row: str | None
+    omitted: str | None = "A1"
+    parser_id: str = "header-position"
+    parser_version: str = "1"
+
+    def parse(
+        self,
+        *,
+        content: dk.AcquiredSource,
+        descriptor: dk.FileDescriptor,
+        limits: dk.ProcessingLimits,
+    ) -> Iterator[dk.CoverageUnit | dk.ParsedTable | dk.ParsedText]:
+        assert isinstance(descriptor, dk.CSV)
+        assert content.byte_length <= limits.max_source_bytes
+        assert len(content.stream.read(size=limits.max_source_bytes + 1)) == content.byte_length
+        if self.row is None:
+            yield dk.ParsedText(text="preface", locator=dk.DocumentSpan(start=0, end=7))
+            return
+        yield dk.ParsedTable(
+            name="csv",
+            columns=("Order", "Amount"),
+            rows=(("B", "420"),),
+            locator=dk.CellRange(sheet="csv", cells="A2:B3"),
+            row_locators=(dk.CellRange(sheet="csv", cells=self.row),),
+        )
+        if self.omitted is not None:
+            yield dk.CoverageUnit(
+                locator=dk.CellRange(sheet="csv", cells=self.omitted),
+                status=dk.CoverageStatus.OMITTED,
+            )
+
+
+@pytest.mark.parametrize("position", [None, "A2:B2", "A3:B4", "A3:C3", "A4:B4", "B3:A3"])
+def test_tabular_evidence_cannot_escape_the_declared_header_and_rows(position: str | None) -> None:
+    descriptor = dk.CSV(path="orders.csv", header_row=2)
+    original = b"preface\nOrder,Amount\nB,420\n"
+    with pytest.raises(dk.SourceReadError):
+        _ = _capture(
+            descriptor=descriptor, parser=_HeaderPosition(row=position), cap=1, original=original
+        )
+    exact = _capture(
+        descriptor=descriptor, parser=_HeaderPosition(row="$A$3:B3"), cap=1, original=original
+    )
+    assert exact.omitted == (dk.CellRange(sheet="csv", cells="A1"),)
+    assert [item.locator for item in exact.evidence] == [dk.CellRange(sheet="csv", cells="$A$3:B3")]
+
+
+@pytest.mark.parametrize("omitted", [None, "B1", "A1:B1", "A1:A2", "A4"])
+def test_header_selection_requires_exact_preamble_coverage(omitted: str | None) -> None:
+    with pytest.raises(dk.SourceReadError):
+        _ = _capture(
+            descriptor=dk.CSV(path="orders.csv", header_row=2),
+            parser=_HeaderPosition(row="A3:B3", omitted=omitted),
+            cap=1,
+            original=b"preface\nOrder,Amount\nB,420\n",
+        )
+
+
+def test_extension_must_account_for_trailing_csv_records() -> None:
+    with pytest.raises(dk.SourceReadError):
+        _ = _capture(
+            descriptor=dk.CSV(path="orders.csv", header_row=2),
+            parser=_HeaderPosition(row="A3:B3"),
+            cap=1,
+            original=b"preface\nOrder,Amount\nB,420\nC,480\n",
+        )
+
+
+def test_extension_can_read_with_the_configured_large_positive_ceiling() -> None:
+    record = _capture(
+        descriptor=dk.CSV(path="orders.csv", header_row=2),
+        parser=_HeaderPosition(row="A3:B3"),
+        cap=1,
+        original=b"preface\nOrder,Amount\nB,420\n",
+        maximum=sys.maxsize,
+    )
+    assert record.evidence[0].locator == dk.CellRange(sheet="csv", cells="A3:B3")
+
+
+@dataclass(frozen=True, kw_only=True)
+class _WorksheetSelection:
+    excluded: str | None
+    parser_id: str = "selected-sheet"
+    parser_version: str = "1"
+
+    def parse(
+        self,
+        *,
+        content: dk.AcquiredSource,
+        descriptor: dk.FileDescriptor,
+        limits: dk.ProcessingLimits,
+    ) -> Iterator[dk.ParsedTable | dk.CoverageUnit]:
+        assert isinstance(descriptor, dk.Excel)
+        assert content.byte_length <= limits.max_source_bytes
+        yield dk.ParsedTable(
+            name="selected",
+            columns=ledger.ROWS[0],
+            rows=ledger.ROWS[1:],
+            locator=dk.CellRange(sheet="Orders", cells="A1:B4"),
+            row_locators=tuple(
+                dk.CellRange(sheet="Orders", cells=f"A{number}:B{number}") for number in (2, 3, 4)
+            ),
+        )
+        if self.excluded is not None:
+            yield dk.CoverageUnit(
+                locator=dk.CellRange(sheet="Notes", cells=self.excluded),
+                status=dk.CoverageStatus.OMITTED,
+            )
+
+
+@pytest.mark.parametrize("excluded", [None, "A1:B1", "A1:B3", "A1:C2", "A2:B2"])
+def test_extension_must_report_the_exact_excluded_sheet(excluded: str | None) -> None:
+    descriptor = dk.Excel(path="orders.xlsx", sheets=["Orders"])
+    book = ledger.order_xlsx()
+    with pytest.raises(dk.SourceReadError):
+        _ = _capture(
+            descriptor=descriptor,
+            parser=_WorksheetSelection(excluded=excluded),
+            cap=2,
+            original=book,
+        )
+    exact = _capture(
+        descriptor=descriptor, parser=_WorksheetSelection(excluded="A1:B2"), cap=2, original=book
+    )
+    assert exact.omitted == (dk.CellRange(sheet="Notes", cells="A1:B2"),)
+    assert exact.evidence[1].locator == dk.CellRange(sheet="Orders", cells="A3:B3")

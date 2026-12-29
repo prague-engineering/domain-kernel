@@ -67,10 +67,10 @@ def test_csv_column_cap(margin: int) -> None:
     descriptor = dk.CSV(path="rows.csv")
     raw = (",".join(f"c{index}" for index in range(count)) + "\n").encode()
     if margin <= 0:
-        document_inputs.check_payload(descriptor=descriptor, content=raw, limits=_LIMITS)
+        _ = document_inputs.check_payload(descriptor=descriptor, content=raw, limits=_LIMITS)
         return
     with pytest.raises(BoundExceededError) as caught:
-        document_inputs.check_payload(descriptor=descriptor, content=raw, limits=_LIMITS)
+        _ = document_inputs.check_payload(descriptor=descriptor, content=raw, limits=_LIMITS)
     assert caught.value.path == "format.max_columns"
     assert caught.value.observed == count
 
@@ -83,10 +83,10 @@ def test_csv_field_ceiling_in_characters(monkeypatch: pytest.MonkeyPatch, margin
     descriptor = dk.CSV(path="rows.csv")
     raw = ("A\n" + "é" * (cap + margin) + "\n").encode()
     if margin <= 0:
-        document_inputs.check_payload(descriptor=descriptor, content=raw, limits=_LIMITS)
+        _ = document_inputs.check_payload(descriptor=descriptor, content=raw, limits=_LIMITS)
         return
     with pytest.raises(BoundExceededError) as caught:
-        document_inputs.check_payload(descriptor=descriptor, content=raw, limits=_LIMITS)
+        _ = document_inputs.check_payload(descriptor=descriptor, content=raw, limits=_LIMITS)
     assert caught.value.path == "format.max_field_characters"
     assert caught.value.observed == cap + 1
 

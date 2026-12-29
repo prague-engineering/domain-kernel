@@ -118,7 +118,7 @@ from domain_kernel.sources.application.statements import (
     capture_statement,
     resolve_statement,
 )
-from domain_kernel.sources.domain.bounds import TIMEOUT_PATH, BoundExceededError
+from domain_kernel.sources.domain.bounds import TIMEOUT_PATH, BoundExceededError, read_size
 from domain_kernel.sources.domain.coverage import CoverageStatus, CoverageUnit
 from domain_kernel.sources.domain.document_formats import DocumentFormat
 from domain_kernel.sources.domain.errors.evidence_unavailable_error import EvidenceUnavailableError
@@ -148,6 +148,7 @@ from domain_kernel.sources.domain.models import (
 from domain_kernel.sources.domain.parsed import ParsedPayload, ParsedSourceOrigin
 from domain_kernel.sources.domain.parsed_codec import canonical_capture
 from domain_kernel.sources.domain.statements import StatementOrigin, StatementPayload
+from domain_kernel.sources.domain.table_coordinates import require_table_coordinates
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -453,7 +454,7 @@ def original_key(*, project_id: ProjectId, digest: ContentHash) -> str:
 
 def _raw_bytes(*, acquired: AcquiredSource, max_bytes: int) -> bytes:
     _ = acquired.stream.seek(offset=0)
-    content = acquired.stream.read(size=max_bytes + 1)
+    content = acquired.stream.read(size=read_size(extent=acquired.byte_length, maximum=max_bytes))
     if len(content) > max_bytes:
         raise BoundExceededError(
             path="processing.max_source_bytes",
@@ -1077,9 +1078,10 @@ class Sources:
     def _capture_payload(
         self,
         *,
-        source: SourceDescriptor,
+        request: CaptureRequest,
         actor: str,
     ) -> tuple[ParsedPayload | StatementPayload, bytes]:
+        source = request.source
         limits = self._runtime.limits
         if isinstance(source, Statement):
             statement = StatementMapper.from_statement(
@@ -1089,7 +1091,10 @@ class Sources:
         if isinstance(source, ParsedSource):
             payload = source.capture()
             _ = self._runtime.parsed_resolver(provider=payload.origin.provider)
-            return payload, canonical_capture(payload=payload, limits=limits)
+            canonical = canonical_capture(payload=payload, limits=limits)
+            if request.document_limits is not None:
+                require_table_coordinates(parts=payload.parts)
+            return payload, canonical
         raise TypeError("Supply a typed statement or host capture")
 
     async def _ingest_payload(
@@ -1101,7 +1106,7 @@ class Sources:
     ) -> IngestedSource:
         if any(item.retain_original is not None for item in (request, *aliases)):
             raise SourceUnavailableError
-        payload, canonical = self._capture_payload(source=request.source, actor=actor)
+        payload, canonical = self._capture_payload(request=request, actor=actor)
         digest = Hashing.hash_bytes(content=canonical)
         policy = self._runtime.policy(request=request)
         invocations = tuple(

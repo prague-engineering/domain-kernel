@@ -104,6 +104,13 @@ Only a fresh acquisition under a new key opens the file and parser again.
   profiles allow 10,000 archive entries. Word also limits a member to
   128 MiB and the expanded archive to 512 MiB. The smaller applicable limit
   wins. These upper bounds do not certify every smaller document.
+- For the two-sheet XLSX, Docling charges `processing.max_pages` by selected
+  worksheet count. With a limit of one, either Orders alone or Notes alone
+  fits, even though Notes is second. Selecting both reports an observed
+  count of two and succeeds at limits two and three. The workbook still
+  charges two tables and twelve cells for either selection. No physical
+  print-page coordinates are inferred. CSV and Excel extensions must account
+  for the selected header, omitted prefix, data rows and unselected sheets.
 - [Resource checks](../../tests/integration/sources/test_document_resources.py)
   use smaller independent settings around valid inputs. [Office checks](../../tests/integration/sources/test_document_office.py)
   count archive bytes, cells, blank rows and omissions. They refuse a

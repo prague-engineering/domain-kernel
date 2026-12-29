@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 from dataclasses import replace
 from importlib.util import find_spec
 from io import BytesIO
@@ -90,8 +91,9 @@ def s3_api(*, s3_config: S3Reader) -> Generator[S3Client]:
         yield client
 
 
+@pytest.mark.parametrize("maximum", [_LIMITS.max_source_bytes, len(_CONTENT), sys.maxsize])
 async def test_s3_pages_and_reads_the_inspected_version(
-    *, s3_api: S3Client, s3_config: S3Reader
+    *, s3_api: S3Client, s3_config: S3Reader, maximum: int
 ) -> None:
     from botocore.response import StreamingBody  # noqa: PLC0415 - Optional provider fixture.
     from botocore.stub import Stubber  # noqa: PLC0415 - Optional provider fixture.
@@ -158,7 +160,9 @@ async def test_s3_pages_and_reads_the_inspected_version(
         assert child.kind is SourceEntryKind.FOLDER
         assert second.next_cursor is None
         async with reader.open(
-            location=file.location, limits=_LIMITS, expected_entry=file
+            location=file.location,
+            limits=replace(_LIMITS, max_source_bytes=maximum),
+            expected_entry=file,
         ) as acquired:
             assert acquired.stream.read() == _CONTENT
             assert acquired.content_hash == Hashing.hash_bytes(content=_CONTENT)

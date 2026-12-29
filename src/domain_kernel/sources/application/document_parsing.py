@@ -22,6 +22,8 @@ from domain_kernel.sources.domain.document_formats import DocumentFormat
 from domain_kernel.sources.domain.models import ProcessingRecord
 from domain_kernel.sources.domain.page_omissions import page_omissions
 from domain_kernel.sources.domain.parsed import DocumentSpan
+from domain_kernel.sources.domain.table_coordinates import require_table_coordinates
+from domain_kernel.sources.domain.table_selection import require_table_selection
 
 if TYPE_CHECKING:
     from domain_kernel.limits import LimitReport
@@ -152,7 +154,7 @@ def normalize_document(*, job: DocumentJob, content: bytes) -> NormalizedFile:
     """Capture normalized content, selection and evidence digest in the owned process."""
     if (job.parser.parser_id, job.parser.parser_version) != job.implementation:
         raise MissingCapabilityError(message="Restore the inspected parser version and assets.")
-    check_payload(descriptor=job.descriptor, content=content, limits=job.limits)
+    selection = check_payload(descriptor=job.descriptor, content=content, limits=job.limits)
     with BytesIO(content) as stream:
         parsed = parse_file(
             parser=job.parser,
@@ -165,6 +167,16 @@ def normalize_document(*, job: DocumentJob, content: bytes) -> NormalizedFile:
             descriptor=job.descriptor,
             limits=job.limits,
             mode="reopen" if job.reparse else "document",
+        )
+    require_table_coordinates(parts=parsed.tables)
+    if selection is not None:
+        if parsed.texts:
+            raise SourceReadError(message="Require exact row coordinates for table evidence.")
+        require_table_selection(
+            selection=selection,
+            tables=parsed.tables,
+            coverage=parsed.coverage,
+            omitted=parsed.omitted,
         )
     descriptor, pages = _selection(job=job, parsed=parsed)
     inventory = page_omissions(selected=pages, reported=parsed.omitted) if pages else None

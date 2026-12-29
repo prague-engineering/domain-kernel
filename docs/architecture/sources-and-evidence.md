@@ -175,6 +175,22 @@ the same width can share an omission range. A one-field title above a
 two-field header occupies only `A1`. See [position checks](../../tests/integration/sources/test_document_formats.py)
 and [authored and cell checks](../../tests/integration/sources/test_document_intake.py).
 
+For document intake, absolute and relative A1 addresses identify the same
+cells. A table can contain its own row citations. Each such row must fit the
+table's sheet and columns and occupy one distinct physical row. Independent
+parts must have disjoint cell ranges. For example, `C8:D8` and `$D$8:E8`
+conflict, while `C8:D8` and `E8:F8` can coexist.
+
+A CSV or Excel extension must return [the selected rectangle](../../src/domain_kernel/sources/domain/table_selection.py)
+on each available sheet. Use `csv` for CSV and the original sheet names for
+Excel. Start the table at column A on the requested header. Cite data rows
+below it, with their full original width. Mark gaps such as blank worksheet
+rows explicitly. Report the rows above the header and every unselected
+worksheet as omitted. The SDK compares these positions with the original
+logical CSV records or the workbook's sheet bindings and cell extents
+before issuing a receipt. The extension remains responsible for extracting
+the actual values and describing unavailable content accurately.
+
 #### Inclusive resource controls
 
 Inspect `client.inspect_configuration().limits` for setting origins,
@@ -189,9 +205,9 @@ uses the detached facts and requires no access to the original.
 |---|---:|---|
 | `max_source_bytes` | 64 MiB | Original file or canonical supplied input |
 | `max_expanded_bytes` | 256 MiB | Cumulative archive expansion and normalized content checked at their respective boundaries. Statement text uses UTF-8 bytes. |
-| `max_pages` | 1,000 | Selected count and highest physical position, including gaps in an interval |
-| `max_table_cells` | 1,000,000 | Processed table extents, including headers |
-| `max_tables` | 128 | Tables in one input |
+| `max_pages` | 1,000 | Selected PDF count and highest physical page, including gaps. Docling also counts selected Excel worksheets. |
+| `max_table_cells` | 1,000,000 | Processed table extents, including headers. Excel charges the whole workbook, including omitted sheets. |
+| `max_tables` | 128 | Tables in one input, including every worksheet in an Excel workbook |
 | `max_concurrent_sources` | 2 | Files, statements and supplied captures share client slots. Excess work queues. |
 | `parse_timeout_seconds` | 300 | One monotonic deadline from parser submission through normalization |
 

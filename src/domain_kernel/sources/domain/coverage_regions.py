@@ -17,7 +17,7 @@ from domain_kernel.sources.domain.parsed import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterable, Sequence
 
     from domain_kernel.sources.domain.coverage import CoverageUnit
     from domain_kernel.sources.domain.parsed import EvidenceLocator
@@ -59,17 +59,36 @@ class _ColumnCounts:
         return total
 
 
-def _check_sheet(*, entries: list[_SheetEntry]) -> None:
+def cell_bounds(*, locator: CellRange) -> tuple[int, int, int, int]:
+    """Return the inclusive left, top, right and bottom of an ordered cell range."""
+    try:
+        (left, first_row), (right, last_row) = cell_corners(locator=locator)
+        top, bottom = int(first_row), int(last_row)
+    except ValueError:
+        raise SourceReadError(message="Supply supported cell coordinates.") from None
+    if left > right or top > bottom:
+        raise SourceReadError(message="Use ordered row and column coordinates.")
+    return left, top, right, bottom
+
+
+def require_disjoint_cells(*, locations: Iterable[CellRange]) -> None:
+    """Prevent separate records or tables from owning the same physical cell."""
+    sheets: dict[str, list[_SheetEntry]] = defaultdict(list)
+    for locator in locations:
+        sheets[locator.sheet].append((locator, CoverageStatus.PROCESSED))
+    for entries in sheets.values():
+        if len(entries) > 1:
+            _check_sheet(entries=entries, distinct=True)
+
+
+def _check_sheet(*, entries: list[_SheetEntry], distinct: bool = False) -> None:
     """Sweep row boundaries, removing closed ranges before adding the next row."""
-    if len({status for _, status in entries}) == 1:
+    if not distinct and len({status for _, status in entries}) == 1:
         return
     events: list[tuple[int, int, int, int, CoverageStatus]] = []
     last = 0
     for locator, status in entries:
-        (left, first_row), (right, last_row) = cell_corners(locator=locator)
-        top, bottom = int(first_row), int(last_row)
-        if left > right or top > bottom:
-            raise SourceReadError(message="Use ordered row and column coordinates.")
+        left, top, right, bottom = cell_bounds(locator=locator)
         last = max(last, right)
         events.append((top, 1, left, right, status))
         events.append((bottom + 1, -1, left, right, status))
@@ -79,9 +98,9 @@ def _check_sheet(*, entries: list[_SheetEntry]) -> None:
             # Starts through the right edge minus ends before the left edge counts
             # every active rectangle sharing at least one column, including aliases.
             for other, (starts, ends) in active.items():
-                if other is not status and starts.through(column=right) > ends.through(
-                    column=left - 1
-                ):
+                if (distinct or other is not status) and starts.through(
+                    column=right
+                ) > ends.through(column=left - 1):
                     raise SourceReadError(message=_CONFLICT)
         if status not in active:
             active[status] = (_ColumnCounts(last=last), _ColumnCounts(last=last))

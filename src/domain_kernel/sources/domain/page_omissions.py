@@ -18,7 +18,7 @@ _INTERVAL = re.compile(r"pdf/pages/([1-9][0-9]*)-([1-9][0-9]*)")
 _INDIVIDUAL_MARKERS = 1_000
 
 
-@dataclass(frozen=True, kw_only=True)
+@dataclass(frozen=True, slots=True, kw_only=True)
 class PageOmissions:
     """Keep the rendered positions separate from the extent and finer-grained details."""
 

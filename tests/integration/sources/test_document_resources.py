@@ -841,3 +841,106 @@ async def test_extension_cannot_cite_an_unavailable_span_or_omitted_cell(tmp_pat
     assert tuple((await reopened.list_sources()).items) == (prior,)
     (citation,) = saved.ingested_source.evidence
     assert (await reopened.get_evidence(evidence=citation)).excerpt == "Valid"
+
+
+@dataclass(frozen=True, kw_only=True)
+class _BroadTable:
+    """Return all records even when the descriptor selected a strict subset."""
+
+    parser_id: str = "full-table"
+    parser_version: str = "1"
+
+    def parse(
+        self,
+        *,
+        content: dk.AcquiredSource,
+        descriptor: dk.FileDescriptor,
+        limits: dk.ProcessingLimits,
+    ) -> Iterator[dk.ParsedTable | dk.ParsedText | dk.CoverageUnit]:
+        if isinstance(descriptor, dk.CSV) and descriptor.header_row == 1:
+            assert content.stream.read() == ledger.CSV
+            yield dk.ParsedTable(
+                name="csv",
+                columns=ledger.ROWS[0],
+                rows=ledger.ROWS[1:],
+                locator=dk.CellRange(sheet="csv", cells="A1:B4"),
+                row_locators=tuple(
+                    dk.CellRange(sheet="csv", cells=area)
+                    for area in ("A2:B2", "A3:B3", "$A$2:$B$2")
+                ),
+            )
+            return
+        assert isinstance(descriptor, (dk.CSV, dk.Excel))
+        location = descriptor.resolved_location()
+        whole = (
+            dk.CSV(location=location)
+            if isinstance(descriptor, dk.CSV)
+            else dk.Excel(location=location)
+        )
+        yield from dk.DoclingParser().parse(content=content, descriptor=whole, limits=limits)
+
+
+async def test_extension_cannot_broaden_tabular_selection_or_alias_a_row(tmp_path: Path) -> None:
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    _ = (inputs / "aliased.csv").write_bytes(ledger.CSV)
+    _ = (inputs / "preface.csv").write_bytes(b"Title,Label\nIgnore,0\n" + ledger.CSV)
+    _ = (inputs / "workbook.xlsx").write_bytes(ledger.order_xlsx())
+    _ = (inputs / "valid.md").write_bytes(b"Passed")
+    parser = _BroadTable()
+    client = dk.Client(
+        config=dk.ClientConfiguration(
+            base_dir=tmp_path,
+            readers=[dk.FilesystemReader(name="inputs", root="inputs")],
+            retention=dk.DataRetentionPolicy.confidential().with_changes(extracted_text=True),
+        ),
+        integrations=dk.ClientIntegrations(
+            format_parsers={"csv": parser, "excel": parser, "document": TextParser()}
+        ),
+    )
+    project = await client.create_project(name="orders")
+    valid = dk.Document(kind=dk.DocumentFormat.MD, path="valid.md")
+    result = await project.ingest_documents(
+        documents=[
+            dk.CSV(path="aliased.csv"),
+            valid,
+            dk.CSV(path="preface.csv", header_row=3),
+            dk.Excel(path="workbook.xlsx", sheets=["Orders"]),
+            dk.SourceInput(source=dk.Excel(path="workbook.xlsx", header_row=2), name="later"),
+        ]
+    )
+    aliases, prefix, sheets, header = result.failures
+    (saved,) = result.successes
+    assert result.items == (aliases, saved, prefix, sheets, header)
+    assert all(failure.code == "source_read" for failure in result.failures)
+    prior = await project.get_source(name="valid")
+    selected = dk.CSV(path="preface.csv", header_row=3)
+    with pytest.raises(dk.SourceReadError):
+        _ = await project.ingest_document(document=selected, idempotency_key="exact")
+    with pytest.raises(dk.SourceReadError):
+        _ = await project.ingest_document_revision(
+            source=prior, document=dk.Excel(path="workbook.xlsx", sheets=["Orders"])
+        )
+    assert tuple((await project.list_sources()).items) == (prior,)
+    corrected = dk.Client(
+        config=dk.ClientConfiguration(
+            base_dir=tmp_path,
+            readers=[dk.FilesystemReader(name="inputs", root="inputs")],
+            retention=dk.DataRetentionPolicy.confidential().with_changes(extracted_text=True),
+        ),
+        integrations=dk.ClientIntegrations(format_parsers={"csv": dk.DoclingParser()}),
+    )
+    updated = await corrected.get_project(name="orders")
+    with pytest.raises(dk.IdempotencyConflictError):
+        _ = await updated.ingest_document(document=selected, idempotency_key="exact")
+    retry = await updated.ingest_document(document=selected, idempotency_key="corrected")
+    assert retry.intake is not None
+    assert retry.intake.omitted == (dk.CellRange(sheet="csv", cells="A1:B2"),)
+    _ = inputs.rename(tmp_path / "withdrawn")
+    fresh = await corrected.get_project(name="orders")
+    assert await fresh.ingest_document(document=selected, idempotency_key="corrected") == retry
+    record = await fresh.get_evidence(evidence=retry.evidence[1])
+    assert record.cell(locator=dk.CellRange(sheet="csv", cells="A5")) == "B"
+    assert record.cell(locator=dk.CellRange(sheet="csv", cells="B5")) == "€420"
+    (citation,) = saved.ingested_source.evidence
+    assert (await fresh.get_evidence(evidence=citation)).excerpt == "Passed"

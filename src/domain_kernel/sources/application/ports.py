@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from abc import ABCMeta, abstractmethod
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, final, override, runtime_checkable
@@ -78,8 +79,8 @@ class SourceBuffer(SeekableBytes):
 
     @override
     def read(self, *, size: int = -1) -> bytes:
-        """Read from the captured buffer."""
-        return self._data.read(size)
+        """Allow a parser's byte ceiling to exceed the platform's buffer index."""
+        return self._data.read(min(size, sys.maxsize))
 
     @override
     def seek(self, *, offset: int, whence: int = 0) -> int:

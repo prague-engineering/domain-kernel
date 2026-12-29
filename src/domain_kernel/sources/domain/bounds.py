@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -21,6 +22,11 @@ MAX_COLUMNS = 16_384
 XLSX_ROWS = 1_048_576
 CSV_FIELD_CHARACTERS = 2**31 - 1
 TIMEOUT_PATH = "processing.parse_timeout_seconds"
+
+
+def read_size(*, extent: int, maximum: int) -> int:
+    """Probe one byte past the declared extent or budget within platform read sizes."""
+    return min(sys.maxsize, min(max(0, extent), maximum) + 1)
 
 
 def _restrictions(*, kind: DocumentFormat | None) -> Iterator[tuple[str, int, str]]:

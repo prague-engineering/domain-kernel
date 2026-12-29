@@ -12,6 +12,7 @@ from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile
 
 from domain_kernel.shared.errors.source_read_error import SourceReadError
 from domain_kernel.sources.application.contracts import CSV, Excel, document_kind
+from domain_kernel.sources.application.workbook_inventory import WorkbookInventory
 from domain_kernel.sources.domain.bounds import (
     ARCHIVE_ENTRIES,
     CSV_FIELD_CHARACTERS,
@@ -23,6 +24,7 @@ from domain_kernel.sources.domain.bounds import (
     check_bound,
 )
 from domain_kernel.sources.domain.document_formats import DocumentFormat
+from domain_kernel.sources.domain.table_selection import TableSelection
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -155,7 +157,9 @@ def _refuse(*_args: object) -> None:
     raise SourceReadError(message=_REFUSAL)
 
 
-def _check_xml(*, archive: ZipFile, path: str, names: set[str]) -> None:
+def _check_xml(
+    *, archive: ZipFile, path: str, names: set[str], workbook: WorkbookInventory | None
+) -> None:
     """Reject DTDs, embedded content and relationships outside the approved inventory."""
     directory = path.partition("_rels/")[0]
 
@@ -168,6 +172,8 @@ def _check_xml(*, archive: ZipFile, path: str, names: set[str]) -> None:
             selected = target[1:] if target.startswith("/") else directory + target
             if attributes.get("TargetMode", "Internal") != "Internal" or selected not in names:
                 _refuse()
+            if workbook is not None and path == "xl/_rels/workbook.xml.rels":
+                workbook.bind(attributes=attributes, target=selected)
         if local in ("Default", "Override"):
             media_type = attributes.get("ContentType", "").lower()
             if media_type != "application/xml" and not (
@@ -175,20 +181,27 @@ def _check_xml(*, archive: ZipFile, path: str, names: set[str]) -> None:
                 and media_type.endswith("+xml")
             ):
                 _refuse()
+        if workbook is not None:
+            workbook.observe(path=path, tag=name, attributes=attributes)
 
     parser = ParserCreate(namespace_separator="|")
     parser.StartDoctypeDeclHandler = _refuse
     parser.StartElementHandler = start
     with archive.open(path) as stream:
         _ = parser.ParseFile(stream)
+    if workbook is not None:
+        workbook.finish_part(path=path)
 
 
-def _check_csv(*, text: str, separator: str, limits: ProcessingLimits) -> None:
+def _check_csv(
+    *, text: str, separator: str, header: int, limits: ProcessingLimits
+) -> TableSelection:
     """Bound logical records before Docling materializes its complete table."""
     first, _, rest = text.partition("\n")
     if first.rstrip("\r") == f"sep={separator}":
         text = rest
-    cells = 0
+    cells = rows = width = 0
+    preamble: list[int] = []
     # This process owns a single conversion. Match Docling's field ceiling.
     previous = csv.field_size_limit(CSV_FIELD_CHARACTERS)
     try:
@@ -208,6 +221,13 @@ def _check_csv(*, text: str, separator: str, limits: ProcessingLimits) -> None:
                 maximum=limits.max_table_cells,
                 message="Select fewer CSV cells.",
             )
+            rows += 1
+            if rows < header:
+                preamble.append(len(record))
+            elif rows == header:
+                width = len(record)
+            elif len(record) != width:
+                raise SourceReadError(message="Supply a rectangular CSV after the header.")
     except csv.Error as error:
         if str(error).startswith("field larger than field limit"):
             raise BoundExceededError(
@@ -218,11 +238,14 @@ def _check_csv(*, text: str, separator: str, limits: ProcessingLimits) -> None:
         raise SourceReadError(message="Supply a well-formed UTF-8 header CSV.") from None
     finally:
         _ = csv.field_size_limit(previous)
-    if not cells:
+    if not width:
         raise SourceReadError(message="Supply a CSV with a header.")
+    return TableSelection(header=header, width=width, height=rows, preamble_widths=tuple(preamble))
 
 
-def check_payload(*, descriptor: FileDescriptor, content: bytes, limits: ProcessingLimits) -> None:
+def check_payload(
+    *, descriptor: FileDescriptor, content: bytes, limits: ProcessingLimits
+) -> dict[str, TableSelection] | None:
     """Check approved content inside the stoppable worker, before parser dispatch."""
     kind = document_kind(descriptor=descriptor)
     if isinstance(descriptor, Excel):
@@ -234,10 +257,16 @@ def check_payload(*, descriptor: FileDescriptor, content: bytes, limits: Process
             )
         _check(path="format.max_rows", observed=descriptor.header_row, maximum=XLSX_ROWS)
     if kind in _OFFICE:
+        workbook = WorkbookInventory(limits=limits) if kind is DocumentFormat.XLSX else None
         with ZipFile(BytesIO(content)) as archive:
             names = set(archive.namelist())
             for path in sorted(names):
-                _check_xml(archive=archive, path=path, names=names)
+                _check_xml(archive=archive, path=path, names=names, workbook=workbook)
+        if workbook is not None:
+            return workbook.selection(
+                sheets=descriptor.sheets if isinstance(descriptor, Excel) else None,
+                header=descriptor.header_row if isinstance(descriptor, Excel) else 1,
+            )
     elif kind in (DocumentFormat.CSV, DocumentFormat.MD):
         if b"\x00" in content:
             raise SourceReadError(message="Supply UTF-8 text without NUL characters.")
@@ -249,8 +278,11 @@ def check_payload(*, descriptor: FileDescriptor, content: bytes, limits: Process
             message="Select fewer decoded UTF-8 bytes.",
         )
         if kind is DocumentFormat.CSV:
-            _check_csv(
+            table = _check_csv(
                 text=text,
                 separator=descriptor.delimiter if isinstance(descriptor, CSV) else ",",
+                header=descriptor.header_row if isinstance(descriptor, CSV) else 1,
                 limits=limits,
             )
+            return {"csv": table}
+    return None

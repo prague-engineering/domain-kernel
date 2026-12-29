@@ -205,7 +205,7 @@ class OriginalCopy:
             raise ValueError("Retain the exact verified original with an attributed time zone")
 
 
-@dataclass(frozen=True, kw_only=True)
+@dataclass(frozen=True, slots=True, kw_only=True)
 class DocumentIntake:
     """The actual parser, policy and normalized locations of one document capture."""
 

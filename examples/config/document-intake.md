@@ -72,6 +72,12 @@ Both Office profiles restrict the archive to approved XML parts. An ordinary
 editor can add unsupported parts such as thumbnails. Export a reviewed,
 simple representation for a new acquisition if the archive is refused.
 
+Docling counts selected Excel worksheets against `processing.max_pages`.
+With a limit of one, use `dk.Excel(path="workbook.xlsx", sheets=["Notes"])`
+to read just the second worksheet. Set the limit to at least two to select
+both sheets. Either way, allow two tables and twelve cells for the complete
+workbook under `max_tables` and `max_table_cells`.
+
 ### Configure local processing
 
 The following example assumes the generated files are still in `inputs`.
@@ -162,6 +168,12 @@ Save the exact citation if you need to reopen a selected passage. Two
 selections on the same bytes can share a revision. Passing only the revision
 to discovery can select a later, wider capture. Replaying the earlier key
 returns its receipt and leaves the newer capture in place.
+
+Moving a file without changing its bytes can reuse the same revision and
+its first acquisition path. If you remove that path and retain no content,
+the original citation can become unavailable. Before moving a file, check
+your retention policy and preserve an authorized copy or the required
+excerpts if the citation must reopen later.
 
 For an existing citation, inspect `dk.inspect_limits(operation=project.get_evidence)`.
 The current settings bound the read, even when the SDK has kept the text

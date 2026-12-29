@@ -93,6 +93,8 @@ class LimitRecord:
     def _known_remedy(self) -> str:
         if self.path == "processing.parse_timeout_seconds" and self.effective is not None:
             return self._parser_remedy()
+        if self.path == "processing.max_pages":
+            return "Select fewer Excel worksheets or keep physical pages within the limit."
         if self.origin is LimitOrigin.READER:
             return "Reduce reader metadata by narrowing the folder or selecting a file directly."
         if self.path == "source_selection.listing_timeout_seconds":

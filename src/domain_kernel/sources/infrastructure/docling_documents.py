@@ -21,7 +21,7 @@ from domain_kernel.shared.hashing import Hashing
 from domain_kernel.shared.validators.runtime_type_validation import RuntimeTypeValidation
 from domain_kernel.sources.application.contracts import CSV, PDF, Document, Excel, document_kind
 from domain_kernel.sources.application.ports import FormatParser
-from domain_kernel.sources.domain.bounds import BoundExceededError
+from domain_kernel.sources.domain.bounds import BoundExceededError, read_size
 from domain_kernel.sources.domain.coverage import CoverageStatus, CoverageUnit
 from domain_kernel.sources.domain.document_formats import (
     DOCUMENT_EXTENSIONS,
@@ -163,6 +163,19 @@ def _assets_digest(*, directory: Path, ocr: bool) -> str:
     return _directory_digest(directory=directory, folders=folders, missing=_MISSING_MODELS)
 
 
+def _read_document(*, content: AcquiredSource, maximum: int) -> bytes:
+    payload = content.stream.read(size=read_size(extent=content.byte_length, maximum=maximum))
+    if len(payload) > maximum:
+        raise BoundExceededError(
+            path="processing.max_source_bytes",
+            observed=len(payload),
+            message="Select a smaller document.",
+        )
+    if len(payload) != content.byte_length:
+        raise SourceReadError(message="Supply the complete inspected document.")
+    return payload
+
+
 def _page_range(*, descriptor: FileDescriptor, limits: ProcessingLimits) -> tuple[int, int]:
     if isinstance(descriptor, PDF):
         pages = descriptor.selected_pages(max_pages=limits.max_pages)
@@ -234,7 +247,9 @@ def _conversion(
             raise BoundExceededError(
                 path="processing.max_pages",
                 observed=result.input.page_count,
-                message="Select fewer physical PDF pages.",
+                message="Select fewer Excel worksheets."
+                if kind is DocumentFormat.XLSX
+                else "Select fewer physical PDF pages.",
             )
         if categories.intersection({"timeout", "capacity"}):
             raise ResourceLimitError(
@@ -607,9 +622,7 @@ class DoclingParser(FormatParser):
         if kind is None:
             raise TypeError("Select a Docling document descriptor.")
         _prerequisites(kind=kind)
-        payload = content.stream.read(size=limits.max_source_bytes + 1)
-        if len(payload) > limits.max_source_bytes:
-            raise ResourceLimitError
+        payload = _read_document(content=content, maximum=limits.max_source_bytes)
         docling = _load(module="docling.document_converter")
         if not isinstance(docling, _Docling):
             raise MissingCapabilityError(message=_MISSING_EXTRA)

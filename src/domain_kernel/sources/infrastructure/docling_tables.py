@@ -17,10 +17,10 @@ from domain_kernel.shared.errors.source_read_error import SourceReadError
 from domain_kernel.sources.domain.bounds import (
     MAX_COLUMNS,
     XLSX_ROWS,
-    BoundExceededError,
     check_bound,
 )
 from domain_kernel.sources.domain.coverage import CoverageStatus, CoverageUnit
+from domain_kernel.sources.domain.worksheet import WorksheetExtent
 from domain_kernel.sources.infrastructure.mappers.tabular_data_mapper import TabularDataMapper
 
 if TYPE_CHECKING:
@@ -34,7 +34,6 @@ if TYPE_CHECKING:
     from domain_kernel.sources.domain.models import ProcessingLimits
     from domain_kernel.sources.domain.parsed import CellValue, ParsedTable
 
-_CELL = re.compile(r"([A-Z]{1,3})([1-9][0-9]{0,6})")
 _WORKSHEET = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 _QUOTED_EMPTY = "\0"
 
@@ -50,67 +49,20 @@ class _SafeXML(Protocol):
     ) -> Iterator[tuple[str, Element]]: ...
 
 
-def _column_number(*, letters: str) -> int:
-    result = 0
-    for letter in letters:
-        result = result * 26 + ord(letter) - ord("A") + 1
-    return result
-
-
-def _cell_column(*, element: Element, row: int, previous: int) -> int:
-    reference = element.get("r")
-    if reference is None:
-        return previous + 1
-    match = _CELL.fullmatch(reference)
-    if match is None or int(match[2]) != row:
-        raise ValueError("Use valid and consistent Excel cell coordinates.")
-    column = _column_number(letters=match[1])
-    if column <= previous:
-        raise ValueError("Use ascending Excel column coordinates.")
-    return column
-
-
 def _sheet_extent(
     *, events: Iterator[tuple[str, Element]], limit: int, previous_cells: int
 ) -> tuple[bool, int]:
     first = next(events, None)
     is_sheet = first is not None and first[1].tag == f"{_WORKSHEET}worksheet"
-    last_row = width = row = column = 0
+    extent = WorksheetExtent(limit=limit, previous_cells=previous_cells)
     for event, element in events:
         if event == "end":
             element.clear()
-            continue
-        if not is_sheet:
-            continue
-        if element.tag == f"{_WORKSHEET}row":
-            next_row = int(element.get("r", str(row + 1)))
-            if next_row <= row:
-                raise ValueError("Use ascending Excel row coordinates.")
-            if next_row > XLSX_ROWS:
-                raise BoundExceededError(
-                    path="format.max_rows",
-                    observed=next_row,
-                    message="Keep Excel row coordinates within worksheet limits.",
-                )
-            row = next_row
-            last_row = max(last_row, row)
-            column = 0
-        if element.tag == f"{_WORKSHEET}c":
-            column = _cell_column(element=element, row=row, previous=column)
-            width = max(width, column)
-        check_bound(
-            path="format.max_columns",
-            observed=width,
-            maximum=MAX_COLUMNS,
-            message="Keep Excel columns within worksheet limits.",
-        )
-        check_bound(
-            path="processing.max_table_cells",
-            observed=previous_cells + max(1, last_row) * max(1, width),
-            maximum=limit,
-            message="Keep Excel cells within the configured worksheet limit.",
-        )
-    return is_sheet, max(1, last_row) * max(1, width) if is_sheet else 0
+        elif is_sheet and element.tag == f"{_WORKSHEET}row":
+            extent.start_row(number=element.get("r"))
+        elif is_sheet and element.tag == f"{_WORKSHEET}c":
+            extent.add_cell(reference=element.get("r"))
+    return is_sheet, extent.cells if is_sheet else 0
 
 
 def check_workbook(*, raw: bytes, limits: ProcessingLimits) -> None:
