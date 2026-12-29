@@ -63,7 +63,7 @@ class PrivateDatabase:
     @staticmethod
     @contextmanager
     def private_database(
-        *, path: Path, create: bool, write: bool = False
+        *, path: Path, create: bool, write: bool = False, journal: bool = True
     ) -> Generator[sqlite3.Connection]:
         """Validate before opening, then bind the SQLite handle to the same owner-only file."""
         import sqlite3  # noqa: PLC0415 - Core imports must remain independent of persistence.
@@ -93,7 +93,7 @@ class PrivateDatabase:
                         raise PrivateDatabase._refusal()
                     _ = connection.execute("PRAGMA trusted_schema=OFF")
                     _ = connection.execute("PRAGMA secure_delete=ON")
-                    if create:
+                    if create and journal:
                         _ = connection.execute(
                             """CREATE TABLE IF NOT EXISTS responses
                                (key TEXT PRIMARY KEY, digest TEXT, payload BLOB)"""

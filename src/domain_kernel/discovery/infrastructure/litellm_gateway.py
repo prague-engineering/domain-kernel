@@ -150,7 +150,12 @@ class LiteLLMGateway(GatewayOptions, ModelGateway):
         _LOGGER.info("Dispatching inference request %s", client_request_id)
 
         try:
-            async with EffectGuard.effect_guard(access=self.access, request=request):
+            async with EffectGuard.effect_guard(
+                access=self.access,
+                request=request,
+                content=handoff.content,
+                client_request_id=client_request_id,
+            ):
                 raw = await transport(**kwargs)
         except (DispatchDeniedError, DispatchUncertainError):
             raise

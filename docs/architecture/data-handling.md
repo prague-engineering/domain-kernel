@@ -260,6 +260,42 @@ provider retention. Use a restricted process, read-only approved assets,
 bounded resources, private temporary space and denied external egress for
 untrusted parsers and third-party integrations.
 
+## Protect discovery receipts
+
+Coordinated discovery keeps [structural request history](discovery-and-reconciliation.md#inspect-a-possible-send)
+even when both payload categories are off. The SDK generates a 32-byte
+workspace key in `.domain-kernel/inference/receipt-key.sqlite3`. Keep the
+directory and file owner-only. Preserve them separately from the relational
+backup for an authorized recovery. Workers sharing a database need the
+same protected inference state to match a new discovery submission to
+a saved intent or to resume a run.
+The SDK exposes a version identifier and HMAC-SHA256 commitments. Never
+copy the key into a log, issue, verification report or model bundle.
+
+The run, its prompt under the guidance policy, derived drafts and private
+response journal have different retention boundaries. The detached
+`get_discovery_history()` view contains the structural observations. It
+does not return prompt text, model output, witness handles or credentials.
+An application can read that view without a gateway. Only a configured
+journal with current read permission and the original key can establish
+that retained bodies still match. Inspecting availability reads authorized
+bodies locally and releases no data to a provider.
+
+Host integrations must supply public model and request identifiers and
+keep credentials out of responses. Coordinated discovery refuses
+recognizable authentication metadata before journal capture or admission.
+A host still controls its own diagnostics and private transport.
+
+The request and response each report `available`, `omitted`, `removed`,
+`restricted` or `unknown`. An omitted body was never committed for capture.
+An inaccessible store or missing key can leave availability restricted.
+A missing or purged body loses availability. An inconsistent commitment
+leaves it unknown. Only two independently available bodies give
+`attempt.replay.available`. Authorized reply-only access remains possible
+with `project.replay_response(payload=...)`. It cannot establish the exact
+request. Removing either body leaves the attempt, measurements, uncertainty
+and any separately admitted draft intact.
+
 ## Migrate journals and recover offline
 
 For an explicitly approved private journal choose both the gateway flag and

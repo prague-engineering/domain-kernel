@@ -299,6 +299,13 @@ async def test_public_discovery_enforces_the_response_byte_boundary(
     model, sources = await _workspace(path=tmp_path, gateway=gateway)
     run = await model.discover(sources=sources)
     limit = 512 * 1024
+    history = await model.get_discovery_history(run_id=run.id)
+    (invocation,) = history.invocations
+    (attempt,) = invocation.requests[0].attempts
+    assert attempt.response_bytes == size
+    assert attempt.size == "exact"
+    assert attempt.ceiling_bytes == limit
+    assert attempt.outcome == ("success" if size == limit else "oversize")
     if size == limit:
         assert run.status is RunStatus.NEEDS_REVIEW
         assert gateway.stages == ["schema-compact-draft", "schema-compact-repair"]
@@ -465,6 +472,21 @@ async def test_question_led_review_reopens_only_a_grounded_missing_link(
         ),
     )
     assert gateway.stages == ["schema-compact-draft", *["schema-compact-repair"] * (1 + targeted)]
+    history = await model.get_discovery_history(run_id=run.id)
+    (invocation,) = history.invocations
+    assert [r.stage for r in invocation.requests] == gateway.stages
+    assert [r.stage_pass for r in invocation.requests] == [
+        "primary",
+        "whole-graph",
+        *(["targeted"] if targeted else []),
+    ]
+    assert [r.attempts[0].trigger for r in invocation.requests] == [
+        "initial",
+        "review",
+        *(["repair"] if targeted else []),
+    ]
+    assert {r.issuance for r in invocation.requests} == {invocation.issuance}
+    assert len({r.id for r in invocation.requests}) == len(gateway.stages)
     assert gateway.scopes == (
         [["work", "machine"], ["work"]] if targeted else [["work", "machine"]]
     )
@@ -1682,3 +1704,52 @@ async def test_alignment_is_visible_but_cannot_be_approved_ahead_of_its_checkpoi
     assert not (await model.get_review_history(case_id=fresh.id)).items
     _ = await reviewer.record_decision(case=fresh, decision=decision)
     assert (await model.get_definition(name="work-order")).revision == 1
+
+
+async def test_two_outstanding_sources_remain_distinct_after_reopen(tmp_path: Path) -> None:
+    gateway = _WholeQuestionGateway(mode="default")
+    model, sources = await _workspace(
+        path=tmp_path,
+        gateway=gateway,
+        inference=InferencePolicy(max_input_bytes=16_000),
+        texts=(_SAMPLE, "First inspection.\n" * 1200, "Second inspection.\n" * 1200),
+    )
+    first = await model.discover(sources=sources, idempotency_key="three")
+    assert first.status is RunStatus.PARTIALLY_FAILED
+    calls = tuple(gateway.stages)
+    assert calls
+    original = await model.get_discovery_history(run_id=first.id)
+    (completed,) = (s for s in original.completed_steps if s.operation == "source")
+    assert completed.source_id == sources[0].source_id
+    assert completed.draft_id is not None
+    assert [s.order for s in original.outstanding_steps] == [1, 2]
+    for step, source in zip(original.outstanding_steps, sources[1:], strict=True):
+        assert step.operation == "source"
+        assert step.source_id == source.source_id
+        assert step.revision_id == source.revision_id
+        assert step.dispatch == "local"
+        assert step.outcome == "failed"
+        assert step.draft_id is None
+        assert not step.attempt_ids
+    client = Client(
+        actor="expert",
+        config=ClientConfiguration(base_dir=tmp_path, model_gateway=fixture_gateway(gateway)),
+    )
+    current = await (await client.get_project(name="maintenance")).get_model(name="work")
+    assert await current.get_discovery_history(run_id=first.id) == original
+    assert tuple(gateway.stages) == calls
+    resumed = await current.resume_discovery(run_id=first.id, idempotency_key="expand-input")
+    assert resumed.discovery_id != first.discovery_id
+    history = await current.get_discovery_history(run_id=first.id)
+    assert not history.outstanding_steps
+    assert completed in history.completed_steps
+    assert all(step in history.completed_steps for step in original.completed_steps)
+    assert {s.alignment_id for s in history.completed_steps if s.operation == "alignment"} == {
+        first.reconciliation_id,
+        resumed.reconciliation_id,
+    }
+    prior, fresh = history.invocations
+    assert prior == original.invocations[0]
+    assert fresh.id != prior.id
+    assert fresh.predecessor_id == prior.id
+    assert fresh.requests[0].attempts[0].trigger == "fresh"

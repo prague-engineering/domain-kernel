@@ -8,7 +8,7 @@
 #       extension: .py
 #       format_name: percent
 #       format_version: '1.3'
-#       jupytext_version: 1.19.6
+#       jupytext_version: 1.19.8
 #   kernelspec:
 #     display_name: domain-kernel (3.13.x)
 #     language: python
@@ -153,22 +153,56 @@ for index, line in enumerate(lines):
 # The draft contains proposed meanings and relationships with evidence. Review
 # cases let you decide which meanings belong in the model. The sample response
 # deliberately conflates two terms so you can see how to correct it.
+#
+# After review the approved model has changed. On restart, reopen the saved
+# run for each form and question in this dedicated workspace. Reusing an old
+# key for discovery against the changed model would be a different request.
 
 # %% tags=["sdk"] tour_id="mortgage-discover-estimate"
-from domain_kernel import CompetencyQuestion, SchemaDiscoveryOptions
-
-estimate_run = await model.discover(
-    sources=[estimate.revision],
-    schema_options=SchemaDiscoveryOptions(
-        competency_questions=[
-            CompetencyQuestion(
-                id="estimate-forms",
-                text="What does a Loan Estimate describe, and what do its figures mean?",
-            )
-        ]
-    ),
-    idempotency_key="discover-estimate-v1",
+from domain_kernel import (
+    CompetencyQuestion,
+    DiscoveryResult,
+    SchemaDiscoveryOptions,
+    SourceRevision,
 )
+
+
+async def saved_form(
+    *, revision: SourceRevision, options: SchemaDiscoveryOptions
+) -> DiscoveryResult | None:
+    """Find the tour's single saved run for this exact form and question."""
+    runs = await model.list_discovery_runs()
+    matches: list[DiscoveryResult] = []
+    for run in runs.items:
+        if run.prompt.schema_options != options:
+            continue
+        history = await model.get_discovery_history(run_id=run.id)
+        steps = (*history.completed_steps, *history.outstanding_steps)
+        sources = [
+            (step.source_id, step.revision_id) for step in steps if step.operation == "source"
+        ]
+        if sources == [(revision.source_id, revision.revision_id)]:
+            matches.append(run)
+    if runs.next_cursor is not None or len(matches) > 1:
+        raise ValueError("Choose a dedicated workspace for this two-form tour.")
+    return matches[0] if matches else None
+
+
+estimate_options = SchemaDiscoveryOptions(
+    competency_questions=(
+        CompetencyQuestion(
+            id="estimate-forms",
+            text="What does a Loan Estimate describe, and what do its figures mean?",
+        ),
+    )
+)
+estimate_run = await saved_form(revision=estimate.revision, options=estimate_options)
+if estimate_run is None:
+    estimate_run = await model.discover(
+        sources=[estimate.revision],
+        schema_options=estimate_options,
+        idempotency_key="discover-estimate-v1",
+    )
 estimate_cases = (await model.list_review_cases(run_id=estimate_run.id)).items
 if estimate_run.discovery_id is None or not estimate_cases:
     raise ValueError("Inspect the Loan Estimate discovery failures before reviewing the draft.")
@@ -371,20 +405,21 @@ closing = await project.ingest_source(
     idempotency_key="closing-pdf-v1",
 )
 
-closing_run = await model.discover(
-    sources=[closing.revision],
-    schema_options=SchemaDiscoveryOptions(
-        competency_questions=[
-            CompetencyQuestion(
-                id="closing-forms",
-                text=(
-                    "How does a Closing Disclosure describe the loan and relate to the estimate?"
-                ),
-            )
-        ]
-    ),
-    idempotency_key="discover-closing-v1",
+closing_options = SchemaDiscoveryOptions(
+    competency_questions=(
+        CompetencyQuestion(
+            id="closing-forms",
+            text="How does a Closing Disclosure describe the loan and relate to the estimate?",
+        ),
+    )
 )
+closing_run = await saved_form(revision=closing.revision, options=closing_options)
+if closing_run is None:
+    closing_run = await model.discover(
+        sources=[closing.revision],
+        schema_options=closing_options,
+        idempotency_key="discover-closing-v1",
+    )
 closing_cases = (await model.list_review_cases(run_id=closing_run.id)).items
 if closing_run.discovery_id is None or not closing_cases:
     raise ValueError(

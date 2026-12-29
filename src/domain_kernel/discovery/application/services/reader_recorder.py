@@ -1,0 +1,227 @@
+"""Observe the SDK-owned invocation boundary and associate its voluntary report once."""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime
+from time import monotonic
+from typing import TYPE_CHECKING, Literal
+
+from domain_kernel.discovery.application.policies.attempt_policy import AttemptPolicy
+from domain_kernel.discovery.application.policies.logical_request_policy import LogicalRequestPolicy
+from domain_kernel.discovery.application.services.admission_service import AdmissionService
+from domain_kernel.discovery.application.services.request_recorder import RequestRecorder
+from domain_kernel.discovery.application.services.submission_service import SubmissionService
+from domain_kernel.discovery.domain.identifiers.strategy_invocation_id import StrategyInvocationId
+from domain_kernel.discovery.domain.value_objects.invocation_record import InvocationRecord
+from domain_kernel.discovery.domain.value_objects.reader_invocation import ReaderInvocation
+from domain_kernel.shared.application.idempotency.idempotency_conflict_error import (
+    IdempotencyConflictError,
+)
+from domain_kernel.shared.domain.codecs.record_codec import RecordCodec
+
+if TYPE_CHECKING:
+    from domain_kernel.discovery.application.protocols.history_access import HistoryAccess
+    from domain_kernel.discovery.application.requests.model_request import ModelRequest
+    from domain_kernel.discovery.application.services.execution_writer import ExecutionWriter
+    from domain_kernel.discovery.application.services.proposal_service import ProposalService
+    from domain_kernel.discovery.domain.snapshots.extraction_intent import ExtractionIntent
+    from domain_kernel.discovery.domain.value_objects.proposal_submission import ProposalSubmission
+    from domain_kernel.discovery.domain.value_objects.reported_usage import ReportedUsage
+
+
+@dataclass(slots=True, kw_only=True)
+class ReaderRecorder:
+    """Own transient timing and the active stage for one fenced reader."""
+
+    writer: ExecutionWriter
+    access: HistoryAccess
+    resumed: bool = False
+    started: float | None = None
+    stage: RequestRecorder | None = None
+
+    @property
+    def entered(self) -> bool:
+        """A missing entry is distinct from a reader that returned nothing."""
+        rows = self.writer.ledger.invocations
+        return bool(rows and rows[-1].key == self.writer.extraction.invocation.idempotency_key)
+
+    async def compact(self, *, intent: ExtractionIntent) -> None:
+        """Recover exactly the same ordered evidence issuance across worker takeover."""
+        writer = self.writer
+        issued = writer.extraction.issued
+        if self.entered:
+            record = writer.current
+            if (
+                record.header.boundary != "compact"
+                or record.header.policy != writer.profile.identity
+                or len(issued) != len(record.issued)
+                or any(
+                    replace(item, witness_id=old.witness_id, capture_id=old.capture_id) != old
+                    for item, old in zip(issued, record.issued, strict=True)
+                )
+            ):
+                raise AdmissionService.refusal()
+            writer.extraction.issued = record.issued
+            self.resumed = True
+            return
+        rows = writer.ledger.invocations
+        identity = StrategyInvocationId(value=intent.id.value)
+        self.started = monotonic()
+        await writer.save(
+            record=InvocationRecord(
+                key=writer.extraction.invocation.idempotency_key,
+                issued=issued,
+                header=ReaderInvocation(
+                    policy=writer.profile.identity,
+                    input_bytes=writer.profile.input_bytes,
+                    id=identity,
+                    run_id=intent.run_id,
+                    predecessor_id=rows[-1].header.id if rows else None,
+                    strategy=writer.key.fingerprint(
+                        "strategy",
+                        (
+                            "domain-kernel/schema-discovery",
+                            writer.owner.run.schema_version,
+                            writer.owner.run.workflow_profile,
+                        ),
+                    ),
+                    descriptor=None,
+                    boundary="compact",
+                    declaration=None,
+                    declaration_source="absent",
+                    issuance=writer.key.fingerprint(
+                        "issuance", RecordCodec.to_value(value=(identity, issued))
+                    ),
+                    started_at=datetime.now(UTC),
+                ),
+            )
+        )
+
+    async def custom(self, *, owner: ProposalService) -> None:
+        """Observe the selected descriptor before granting control to independent code."""
+        writer = self.writer
+        scope = owner.scope
+        manifest = scope.manifest
+        descriptor = scope.descriptor
+        if (
+            self.entered
+            or manifest.run_id != writer.owner.run.snapshot.id
+            or owner.reader.freeze().context
+            != SubmissionService.context(
+                run=writer.owner.run, descriptor=descriptor, approved=scope.context
+            )
+        ):
+            raise AdmissionService.refusal()
+        rows = writer.ledger.invocations
+        self.started = monotonic()
+        await writer.save(
+            record=InvocationRecord(
+                key=writer.extraction.invocation.idempotency_key,
+                issued=(),
+                header=ReaderInvocation(
+                    policy=writer.profile.identity,
+                    input_bytes=writer.profile.input_bytes,
+                    id=manifest.invocation_id,
+                    run_id=manifest.run_id,
+                    predecessor_id=rows[-1].header.id if rows else None,
+                    strategy=writer.key.fingerprint(
+                        "strategy", RecordCodec.to_value(value=descriptor)
+                    ),
+                    descriptor=(
+                        descriptor
+                        if AttemptPolicy.identifier(descriptor.name) is not None
+                        and AttemptPolicy.identifier(descriptor.version) is not None
+                        else None
+                    ),
+                    boundary="custom",
+                    declaration=descriptor.reinvocation_safety,
+                    declaration_source="absent"
+                    if descriptor.reinvocation_safety is None
+                    else "descriptor",
+                    issuance=writer.key.fingerprint(
+                        "issuance", RecordCodec.to_value(value=manifest)
+                    ),
+                    started_at=datetime.now(UTC),
+                ),
+            )
+        )
+
+    async def returned(self, *, submission: ProposalSubmission) -> None:
+        """Bind one validated SDK return without copying its self-report to requests."""
+        record = self.writer.current
+        header = record.header
+        manifest = submission.scope.manifest
+        if (
+            header.boundary != "custom"
+            or header.strategy
+            != self.writer.key.fingerprint(
+                "strategy", RecordCodec.to_value(value=submission.scope.descriptor)
+            )
+            or header.id != submission.batch.invocation_id
+            or header.id != manifest.invocation_id
+            or header.id != submission.receipt.invocation_id
+            or header.run_id != submission.receipt.context.run_id
+            or header.issuance
+            != self.writer.key.fingerprint("issuance", RecordCodec.to_value(value=manifest))
+        ):
+            raise IdempotencyConflictError
+        commitment = self.writer.key.fingerprint(
+            "return", RecordCodec.to_value(value=submission.receipt)
+        )
+        if record.result is not None:
+            if record.result != commitment or header.self_report != submission.batch.reported:
+                raise IdempotencyConflictError
+            return
+        await self.finish(outcome="returned", report=submission.batch.reported, result=commitment)
+
+    async def finish(
+        self,
+        *,
+        outcome: Literal["returned", "failed", "cancelled", "invalid"],
+        report: ReportedUsage | None = None,
+        result: str | None = None,
+    ) -> None:
+        """Leave monotonic duration unknown when the original interval was interrupted."""
+        record = self.writer.current
+        if record.result is not None:
+            raise IdempotencyConflictError
+        header = replace(
+            record.header,
+            outcome=outcome,
+            ended_at=datetime.now(UTC),
+            elapsed_seconds=None if self.started is None else monotonic() - self.started,
+            self_report=report,
+        )
+        await self.writer.save(record=replace(record, header=header, result=result))
+
+    async def stopped(self, *, error: BaseException) -> None:
+        """End only the locally started interval. A refused takeover cannot end its predecessor."""
+        if (
+            self.started is not None
+            and self.entered
+            and self.writer.current.result is None
+            and self.writer.current.header.outcome != "invalid"
+        ):
+            await self.finish(
+                outcome="cancelled" if isinstance(error, asyncio.CancelledError) else "failed"
+            )
+
+    def start_stage(self, *, request: ModelRequest) -> RequestRecorder:
+        """Bind a fresh call recorder to this invocation, not the gateway singleton."""
+        state = self.writer.owner.run.snapshot
+        self.stage = RequestRecorder(
+            writer=self.writer,
+            profile=self.access.profile(stage=request.provider_stage),
+            stage_pass=LogicalRequestPolicy.stage_pass(request),
+            resumed=self.resumed,
+            fresh=state.experiment_from_id is not None
+            or self.writer.current.header.predecessor_id is not None,
+        )
+        return self.stage
+
+    async def validated(self, *, valid: bool) -> None:
+        """Finish the latest call after the stage contract has been checked."""
+        if self.stage is not None:
+            await self.stage.validated(valid=valid)

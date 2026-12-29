@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, final
 
 from domain_kernel.discovery.application.errors.inference_error import InferenceError
 from domain_kernel.discovery.application.mappers.schema_proposal_mapper import SchemaProposalMapper
+from domain_kernel.discovery.application.policies.attempt_policy import AttemptPolicy
 from domain_kernel.discovery.application.policies.evidence.record_link_policy import (
     RecordLinkPolicy,
 )
@@ -178,8 +179,8 @@ class CompactProjectionMapper:
             provider_model_id=receipts[0].model_id,
             provider_request_id=receipts[0].provider_request_id,
             provider_endpoint=receipts[0].provider_endpoint,
-            input_tokens=sum(row.input_tokens or 0 for row in receipts),
-            output_tokens=sum(row.output_tokens or 0 for row in receipts),
+            input_tokens=AttemptPolicy.total(row.input_tokens for row in receipts),
+            output_tokens=AttemptPolicy.total(row.output_tokens for row in receipts),
         )
         return CompactProjectionMapper._materialize(
             draft=replace(draft, provenance=provenance, schema_review_receipt=json.dumps(receipt)),

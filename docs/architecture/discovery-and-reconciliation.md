@@ -542,17 +542,202 @@ Source text, retrieved passages and other evidence remain data. Instructions app
 
 The workflow does not select an inference provider or model on behalf of the application.
 
+### Inspect a possible send
+
+Suppose two delivery-policy sources finished and the next call timed out.
+Open the same model with a fresh client. A gateway is optional for structural
+inspection. The run ID comes from the original result, a progress callback
+or `list_discovery_runs()`.
+
+```python
+history = await model.get_discovery_history(run_id=run_id)
+completed = tuple(step.id for step in history.completed_steps)
+for step in history.outstanding_steps:
+    print(step.order, step.operation, step.dispatch, step.last_attempt_id)
+
+for reader in history.invocations:
+    for request in reader.requests:
+        for attempt in request.attempts:
+            count = attempt.report.input_tokens
+            print(request.stage, attempt.ordinal, attempt.outcome)
+            print("input tokens", "unknown" if count is None else count)
+            print("exact replay available", attempt.replay.available)
+```
+
+[The installed consumer](../../development/public_api/consumers/pipeline.py)
+also checks that a reported zero remains distinct from missing usage.
+`DiscoveryHistory.version` identifies one detached run checkpoint. The two
+step sequences use the same order. Use `id` to correlate a step across reads
+and `order` to merge the sequences within a version. Source steps carry
+source and revision IDs. An admission links the draft to its reader.
+An alignment can finish while passage coverage, question checks or reference
+mapping remain outstanding. A failed operation can have several attempts.
+Count each reservation once, even when the journal has been read again.
+
+| Dispatch evidence | What the application can establish |
+|---|---|
+| `local` | A source, admission, coverage or alignment checkpoint records local work. |
+| `unreserved` | The current operation has no committed attempt in its intact history. |
+| `possible` | A committed attempt may have left the SDK. Check its outcome and uncertainty before taking action. |
+| `observed` | The SDK has an attributable result or refusal. Check the outcome, including validation failure. |
+| `opaque` | The SDK observed the custom reader boundary. The reader owns its internal effects. |
+| `unknown` | A historical correspondence or a recorded reservation header is missing. Preserve any surviving links. |
+
+For a timed-out attempt, keep the same run, invocation, logical request,
+ordinal, predecessor and lease generation. An interruption can leave only
+`possible`, a start time and a reservation ID. An observed reply can remain
+`received` until the stage validates it. A sealed draft can await admission.
+Inspection performs no dispatch and grants no right to repeat the operation.
+When a resume reads the journal, `request.journal_reads` records the
+original attempt ID, UTC read time and local outcome. A cached truncation
+or timeout remains distinguishable from a new dispatch. A timeout marker
+alone contains no response body.
+Only the provider can confirm what it processed or billed.
+
+### Identify the job and the delivery
+
+Use the original scoped idempotency key after a lost acknowledgment.
+The [run commitment](../../src/domain_kernel/discovery/application/discovery_intent.py)
+binds project, model, approved definition revisions and pins, ordered source
+revisions and processing choices, captured prompt, ordered questions,
+effective options, strategy, policy and any explicit parent. Pending review
+can advance the workspace counter without changing approved context. An
+equal key with changed intent raises `IdempotencyConflictError` before
+inference. The operation owner checks the original actor and scope.
+
+If a failed source capture has deferred units, finish processing the same
+revision with the original parser, version and selection. An explicit resume
+pins the completed capture in the source checkpoint before extraction. It
+keeps the original processing fingerprint in the registered intent. Reusing
+the start key with a changed capture still conflicts. A different parser or
+page selection requires a new run.
+
+To compare a different answer format or prompt, supply fresh inputs and
+a new key. The optional experiment parent must be an exact, currently
+readable result from this model.
+
+```python
+original = await model.get_discovery_run(run_id=run_id)
+comparison = await model.discover(
+    sources=sources,
+    prompt_override="Include the signatory for each delivery.",
+    experiment_from=original,
+    idempotency_key="compare-delivery-signatories",
+)
+assert comparison.experiment_from_id == original.id
+assert comparison.parent_run_id is None
+```
+
+The link carries no completed spans, proposals, grants or allowance.
+Omit it for an independent run. `continue_discovery(run_id=...)` instead
+links a child with the original prompt to the deferred spans. A resume
+retains the original run. Neither operation accepts `experiment_from`.
+A larger local input window can allow a previously excluded source into
+a new consolidation. Earlier invocations keep their actual input limit
+and policy. Changing the delivery profile requires fresh work.
+
+A [reader invocation](../../src/domain_kernel/discovery/domain/value_objects/reader_invocation.py)
+owns one issuance and local-reference namespace. A takeover replaces
+writer authority. Recovery keeps the invocation. A fresh invocation gets a
+different ID and links to its predecessor within the run. The whole-graph
+review and targeted repair passes can share a stage name. Each effective
+request binds the pass, instructions, **exact schema string**, ordered
+context and evidence, output settings, provider profile and policy.
+The compact reader sends stage-specific instructions. The run's modeling
+instructions can appear in the context. Swapping passages, changing one
+schema byte or deliberately inserting a visible attempt number changes
+logical identity. An otherwise identical retry changes only the attempt.
+
+The SDK records the mapped messages and response format as protected
+identities at a managed handoff. The parsed envelope contributes to the
+logical request. The transport fingerprint covers the exact approved
+HTTP body, so equivalent serialization can change it alone. Headers,
+client request ID, lease and remaining time stay outside the model input.
+A host-owned gateway exposes the SDK frame, with `transport=None`. Further
+provider transformations are unobserved on both paths.
+
+### Read the measurements
+
+- `started_at` and an observed `ended_at` are UTC. `elapsed_seconds` uses
+  a local monotonic clock. A later process cannot reconstruct a lost
+  interval by subtracting wall times.
+- `ceiling_bytes` applies to the UTF-8 output string. The limit is inclusive.
+  One byte over yields `oversize` and a counted attempt without a retained
+  rejected body. `size` qualifies `response_bytes`. The decoded HTTP entity
+  has its own `envelope_size` and `envelope_bytes`. A partial entity gives
+  an `at_least` count. With no measurement, the count is `None` and its
+  size is `unknown`. A token setting cannot establish either byte count.
+- `attempt.report.source` distinguishes provider, host and unknown. The
+  OpenAI-compatible profile recognizes `model`, `model_snapshot`, prompt,
+  completion and total tokens, reasoning tokens in completion details,
+  cached and cache-write tokens in prompt details, and `usage.cache_hit`.
+  Preserve each field separately, including zero and false. A configured
+  deployment cannot fill a missing reported model or snapshot.
+- `reader.strategy` identifies the observed strategy by commitment. For a
+  custom reader with bounded public name and version identifiers,
+  `reader.descriptor` also exposes its typed `PipelineDescriptor`. Free-form
+  labels remain protected. The declaration and its source stay separate.
+- `reader.self_report` holds the optional validated `ReportedUsage` for the
+  matching custom invocation. Requests, input tokens, output tokens and
+  seconds are independently nullable. Keep them separate from adapter
+  measurements. A missing or unknown repeat declaration is unsafe. Even
+  an explicit safe declaration supplies no execution authority. The
+  coordinated custom boundary uses the existing proposal owner. General
+  custom strategy selection belongs to [#87](https://github.com/prague-engineering/domain-kernel/issues/87).
+
+### Reproduce a discovery fingerprint
+
+The [independent encoder](../../tests/support/discovery/receipt_oracle.py)
+and [transport checks](../../tests/integration/discovery/test_managed_receipts.py)
+use benign inputs and a private, disposable workspace. `DKEX1` starts with
+the five ASCII version bytes. Each field then has a one-byte tag, eight
+lowercase hexadecimal ASCII digits for the **content byte length**, and the
+content. A sequence (`l`) concatenates framed elements in order. A map
+(`m`) concatenates framed key/value pairs sorted by Unicode string key.
+Strings (`s`) use exact UTF-8, integers (`i`) use decimal ASCII, booleans
+(`b`) use `0` or `1`, finite floats (`f`) use Python's `float.hex()` and null
+(`n`) has empty content. Binary observations (`x`) preserve the original bytes.
+
+| Independent input | Complete frame | Bytes |
+|---|---|---:|
+| Absent | `DKEX1n00000000` | 14 |
+| Empty string | `DKEX1s00000000` | 14 |
+| Zero | `DKEX1i000000010` | 15 |
+| `č` | `DKEX1s00000002č` | 16 |
+| `["a", "bc"]` | `DKEX1l00000015s00000001as00000002bc` | 35 |
+| `["ab", "c"]` | `DKEX1l00000015s00000002abs00000001c` | 35 |
+| `{"z": 0, "a": null}` in either insertion order | `DKEX1m00000027s00000001an00000000s00000001zi000000010` | 53 |
+| Schema string `é` with its purpose | `DKEX1l0000001as00000006schemas00000002é` | 40 |
+| Transport bytes `{}` with their purpose | `DKEX1s00000009transportx00000002{}` | 34 |
+
+Apply HMAC-SHA256 with the private workspace key to the frame for the
+pair `[purpose, value]`. For binary observations append the `x` field
+directly to the versioned purpose string. Render `hmac-sha256:` followed
+by lowercase hex. Compare only under the same mechanism and key version.
+For `logical`, the ordered value is invocation ID, issuance, stage, pass,
+then the `instructions`, `schema`, `context`, `evidence`, `output` and
+`profile` commitments, policy and mapped `assembled` commitment or null.
+See the [intent vectors](../../tests/integration/discovery/test_discovery_intent.py)
+for typed source and approved-context fields. Keep secret material out of
+verification records and diagnostic output.
+
 ### Request identity and response journals
 
-A staged gateway journals responses against their exact request identity.
+Coordinated discovery uses `model-response-v3` inside the configured private
+journal. Entries bind the invocation, issuance, stage pass, policy, selected
+profile and request fields. A validated journal read links to the original
+attempt in `journal_reads`. It adds no dispatch. An invalid reply remains
+at its own entry when a later attempt gets a separate one. The new reader
+cannot silently substitute an old ordinal-bearing frame. Only a matching
+request and reply under current permissions establish exact body availability.
 
-Response journals use `model-response-v2`. Staged checkpoints use
+Standalone response journals retain `model-response-v2`. Staged checkpoints use
 `document-graph-v17-bound-snapshot`. Both use the same request fields,
 including the stage, passage text, evidence, table flags, concept aliases
 and pins, continuation and pending concepts, configured timeouts and output
 limits. The endpoint decision gate journals the configured budget. Time
 spent waiting for a slot reduces the live transport timeout only.
-A response journal can reuse identical provider work across run IDs.
+A standalone v2 journal can reuse identical provider work across run IDs.
 Retry permission only governs cancelled reservations.
 
 The checkpoint also binds the run ID, workflow, execution settings and
@@ -596,8 +781,8 @@ can recover an eligible **coordinated** draft under the current permissions.
 Reusing a key cannot restore a revoked grant or repair stale evidence.
 Inspect earlier alignments and cases through `get_alignment()` and
 `get_review_case()` in a compatible workspace. Legacy drafts receive no
-automatic admission. WS-1 now records discovery runs at family version 4.
-For a version 3 workspace, preserve the original and inspect it with its
+automatic admission. WS-1 records discovery runs at family version 5.
+For a workspace declaring an earlier version, preserve the original and inspect it with its
 compatible SDK. Follow the [workspace recovery guidance](persistence-and-reliability.md#ws-1-recognition-and-writes).
 Changing the family marker by hand would bypass compatibility checks.
 
@@ -725,6 +910,8 @@ Applications can retrieve discovery state through:
 | Operation | Purpose |
 |---|---|
 | `get_discovery_run()` | Retrieve an existing discovery run and inspect its recorded outcome. |
+| `get_discovery_history()` | [Inspect a possible send](#inspect-a-possible-send) and unfinished work without advancing the run. |
+| `continue_discovery()` | Start a linked child for the original deferred passages. |
 | `list_discovery_runs()` | Inspect discovery runs associated with the model. |
 | `resume_discovery()` | Resume eligible failed, partially failed or cancelled discovery work. |
 

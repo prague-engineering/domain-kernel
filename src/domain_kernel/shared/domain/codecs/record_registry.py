@@ -24,6 +24,7 @@ from domain_kernel.discovery.domain.snapshots.extraction_intent import Extractio
 from domain_kernel.discovery.domain.snapshots.proposal import Proposal
 from domain_kernel.discovery.domain.value_objects.admission_frame import AdmissionFrame
 from domain_kernel.discovery.domain.value_objects.binding_witness import BindingWitness
+from domain_kernel.discovery.domain.value_objects.capture_reference import CaptureReference
 from domain_kernel.discovery.domain.value_objects.cell_claim import CellClaim
 from domain_kernel.discovery.domain.value_objects.competency_question import CompetencyQuestion
 from domain_kernel.discovery.domain.value_objects.context_definition import ContextDefinition
@@ -39,6 +40,7 @@ from domain_kernel.discovery.domain.value_objects.discovery_source_context impor
     DiscoverySourceContext,
 )
 from domain_kernel.discovery.domain.value_objects.discovery_window import DiscoveryWindow
+from domain_kernel.discovery.domain.value_objects.dispatch_attempt import DispatchAttempt
 from domain_kernel.discovery.domain.value_objects.endpoint_binding import EndpointBinding
 from domain_kernel.discovery.domain.value_objects.evidence_capture import EvidenceCapture
 from domain_kernel.discovery.domain.value_objects.evidence_context import EvidenceContext
@@ -46,12 +48,17 @@ from domain_kernel.discovery.domain.value_objects.evidence_manifest import Evide
 from domain_kernel.discovery.domain.value_objects.evidence_read_limits import EvidenceReadLimits
 from domain_kernel.discovery.domain.value_objects.evidence_receipt import EvidenceReceipt
 from domain_kernel.discovery.domain.value_objects.execution_decision import ExecutionDecision
+from domain_kernel.discovery.domain.value_objects.execution_ledger import ExecutionLedger
+from domain_kernel.discovery.domain.value_objects.execution_profile import ExecutionProfile
 from domain_kernel.discovery.domain.value_objects.extraction_provenance import ExtractionProvenance
 from domain_kernel.discovery.domain.value_objects.held_relationship import HeldRelationship
 from domain_kernel.discovery.domain.value_objects.interpretation_context import (
     InterpretationContext,
 )
+from domain_kernel.discovery.domain.value_objects.invocation_record import InvocationRecord
 from domain_kernel.discovery.domain.value_objects.issued_evidence import IssuedEvidence
+from domain_kernel.discovery.domain.value_objects.journal_read import JournalRead
+from domain_kernel.discovery.domain.value_objects.logical_request import LogicalRequest
 from domain_kernel.discovery.domain.value_objects.pipeline_descriptor import PipelineDescriptor
 from domain_kernel.discovery.domain.value_objects.proposal_admission import ProposalAdmission
 from domain_kernel.discovery.domain.value_objects.proposal_assertion import ProposalAssertion
@@ -63,8 +70,11 @@ from domain_kernel.discovery.domain.value_objects.proposal_limits import Proposa
 from domain_kernel.discovery.domain.value_objects.proposal_member import ProposalMember
 from domain_kernel.discovery.domain.value_objects.proposal_scope import ProposalScope
 from domain_kernel.discovery.domain.value_objects.proposal_submission import ProposalSubmission
+from domain_kernel.discovery.domain.value_objects.provider_report import ProviderReport
+from domain_kernel.discovery.domain.value_objects.reader_invocation import ReaderInvocation
 from domain_kernel.discovery.domain.value_objects.record_claim import RecordClaim
 from domain_kernel.discovery.domain.value_objects.relationship_binding import RelationshipBinding
+from domain_kernel.discovery.domain.value_objects.replay_availability import ReplayAvailability
 from domain_kernel.discovery.domain.value_objects.reported_usage import ReportedUsage
 from domain_kernel.discovery.domain.value_objects.schema_discovery_options import (
     SchemaDiscoveryOptions,
@@ -519,6 +529,16 @@ _RECORDS: tuple[type[object], ...] = (
     ContextDefinition,
     AdmissionFrame,
     ExecutionDecision,
+    ProviderReport,
+    ReplayAvailability,
+    DispatchAttempt,
+    JournalRead,
+    LogicalRequest,
+    ReaderInvocation,
+    InvocationRecord,
+    CaptureReference,
+    ExecutionLedger,
+    ExecutionProfile,
     ProposalAdmission,
     ProposalIdentity,
     ProposalMember,
@@ -882,13 +902,14 @@ OMIT_EMPTY_GROUP_FIELDS = {
     "DiscoveryPrompt": frozenset({"schema_options"}),
     "RuleDefinition": frozenset({"cardinality"}),
     "Proposal": frozenset({"schema_review"}),
-    "DiscoveryResult": frozenset({"parent_run_id"}),
+    "DiscoveryResult": frozenset({"parent_run_id", "experiment_from_id"}),
     "HeldRelationship": frozenset({"dependency_ids", "relation_type"}),
     "DiscoveryRun": frozenset(
-        {"workflow_profile", "previous_outcomes", "sealed", "admissions", "execution"}
+        {"workflow_profile", "previous_outcomes", "sealed", "admissions", "execution", "ledger"}
     ),
     "RelationshipDefinition": frozenset({"relation_type"}),
     "ProcessingRecord": frozenset({"parser_options"}),
+    "SourceCheckpoint": frozenset({"completed_processing"}),
     "OriginalWriteIntent": frozenset({"document", "excerpts"}),
     "AuthoredContent": frozenset({"schema_origins"}),
     "ReviseDefinition": frozenset({"proposed_support", "evidence"}),

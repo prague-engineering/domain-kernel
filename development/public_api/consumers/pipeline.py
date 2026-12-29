@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
-from typing import TYPE_CHECKING
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import TYPE_CHECKING, assert_type, final
 
 import domain_kernel as dk
 
@@ -166,8 +168,84 @@ async def evidence(*, reader: dk.EvidenceReader, manifest: dk.EvidenceManifest) 
         raise RuntimeError("The installed reader returned inconsistent evidence.")
 
 
+@final
+class Incomplete:
+    """Supply invalid synthetic output to exercise one real compact retry."""
+
+    supports_schema_discovery = True
+
+    def __init__(self) -> None:
+        """Keep an independent list of the effective host requests."""
+        self.calls: list[dk.ModelRequest] = []
+
+    async def generate(self, *, request: dk.ModelRequest) -> dk.ModelResponse:
+        """Only the first response reports a measured token count."""
+        self.calls.append(request)
+        return dk.ModelResponse(
+            output_json="{}",
+            model_id="controlled",
+            input_tokens=0 if len(self.calls) == 1 else None,
+        )
+
+
+async def attempt(*, model: dk.Model, run_id: dk.DiscoveryRunId) -> None:
+    """Inspect two invalid attempts without supplying a model gateway."""
+    history = await model.get_discovery_history(run_id=run_id)
+    _ = assert_type(history, dk.DiscoveryHistory)
+    (invocation,) = history.invocations
+    (request,) = invocation.requests
+    first, second = request.attempts
+    if (
+        history.run_id != run_id
+        or first.id != second.predecessor_id
+        or first.outcome != "invalid"
+        or second.outcome != "invalid"
+        or first.report.input_tokens != 0
+        or second.report.input_tokens is not None
+        or first.replay.available
+        or second.replay.available
+    ):
+        raise RuntimeError("The installed SDK lost discovery correspondence.")
+
+
+async def delivery(*, path: Path) -> None:
+    """Create one disposable workspace with a synthetic, in-process host gateway."""
+    provider = Incomplete()
+    config = dk.ClientConfiguration(
+        base_dir=path,
+        model_gateway=dk.HostManagedGateway(integration_id="fixture", gateway=provider),
+        inference=dk.InferencePolicy(max_attempts=2),
+    )
+    client = dk.Client(actor="depot", config=config)
+    project = await client.create_project(name="delivery")
+    source = await project.ingest_source(
+        name="policy",
+        source=dk.Statement(
+            text="The depot records signed deliveries.",
+            speaker=dk.Person(id=dk.PersonId(value="depot"), name="Ari", role="Clerk"),
+            context="Incoming goods",
+            form=dk.StatementForm.QUOTATION,
+            intent=dk.StatementIntent.ASSERTION,
+        ),
+    )
+    model = await project.create_model(
+        name="receipts",
+        description="Explain the delivery policy.",
+        kind=dk.ModelKind.OBSERVED,
+    )
+    result = await model.discover(sources=[source.revision], idempotency_key="policy")
+    reader = dk.Client(actor="depot", config=dk.ClientConfiguration(base_dir=path))
+    reopened = await (await reader.get_project(name="delivery")).get_model(name="receipts")
+    await attempt(model=reopened, run_id=result.id)
+    first, second = provider.calls
+    if first.context_json != second.context_json:
+        raise RuntimeError("Retry metadata leaked into the effective context.")
+
+
 async def main() -> None:
     """Exercise the reader, then verify that the retained handle has expired."""
+    with TemporaryDirectory() as directory:
+        await delivery(path=Path(directory))
     async with open_strategy() as (request, validator):
         await propose(request=request, validator=validator)
     async with open_fixture() as (reader, manifest):

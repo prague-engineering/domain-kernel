@@ -62,6 +62,8 @@ from domain_kernel.discovery.application.requests.inference_input import Inferen
 from domain_kernel.discovery.application.requests.model_request import ModelRequest
 from domain_kernel.discovery.application.results.model_response import ModelResponse
 from domain_kernel.discovery.application.services.admission_service import AdmissionService
+from domain_kernel.discovery.application.services.execution_writer import ExecutionWriter
+from domain_kernel.discovery.application.services.reader_recorder import ReaderRecorder
 from domain_kernel.discovery.application.services.submission_service import SubmissionService
 from domain_kernel.discovery.application.state.leased_extraction import _LeasedExtraction
 from domain_kernel.discovery.application.workflows import schema_mapping
@@ -73,6 +75,7 @@ from domain_kernel.discovery.domain.policies.schema_discovery_policy import Sche
 from domain_kernel.discovery.domain.snapshots.discovery_draft import DiscoveryDraft
 from domain_kernel.discovery.domain.snapshots.extraction_intent import ExtractionIntent
 from domain_kernel.discovery.domain.value_objects.discovery_progress import DiscoveryProgress
+from domain_kernel.discovery.domain.value_objects.execution_profile import ExecutionProfile
 from domain_kernel.discovery.domain.value_objects.extraction_provenance import ExtractionProvenance
 from domain_kernel.discovery.domain.value_objects.proposal_submission import ProposalSubmission
 from domain_kernel.reference_packs.application.selection_ports import PackSelectionTransaction
@@ -102,10 +105,13 @@ if TYPE_CHECKING:
     from domain_kernel.discovery.application.protocols.extraction_transaction import (
         ExtractionTransaction,
     )
+    from domain_kernel.discovery.application.protocols.history_access import HistoryAccess
     from domain_kernel.discovery.application.protocols.read_discovery_evidence import (
         ReadDiscoveryEvidence,
     )
+    from domain_kernel.discovery.application.services.request_recorder import RequestRecorder
     from domain_kernel.discovery.application.settings.extraction_settings import ExtractionSettings
+    from domain_kernel.discovery.application.value_objects.execution_key import ExecutionKey
     from domain_kernel.discovery.domain.value_objects.discovery_coverage import DiscoveryCoverage
     from domain_kernel.discovery.domain.value_objects.discovery_prompt import DiscoveryPrompt
     from domain_kernel.discovery.domain.value_objects.interpretation_context import (
@@ -181,6 +187,50 @@ class ExtractProposalsService(ExtractProposals):
         """The execution profile of the configured staged gateway, when available."""
         gateway = self._settings.gateway
         return gateway.discovery_profile if isinstance(gateway, ProfiledDiscoveryGateway) else None
+
+    @property
+    @override
+    def history(self) -> HistoryAccess:
+        """Require client-owned private keys and the selected gateway binding."""
+        if self._settings.history is None:
+            raise MissingCapabilityError(message="Configure discovery history through the client.")
+        return self._settings.history
+
+    def _stage_attempts(self) -> int:
+        """Use the same effective attempt limit in the run and the reader."""
+        policy = self._settings
+        attempts = SchemaDiscoveryPolicy.DISCOVERY_STAGE_ATTEMPTS
+        if isinstance(policy.gateway, DiscoveryStageLimits):
+            attempts = min(attempts, policy.gateway.discovery_stage_attempts)
+        return (
+            min(attempts, policy.max_attempts)
+            if "max_attempts" in policy.explicit_limits
+            else attempts
+        )
+
+    @override
+    def execution_policy(self, *, key: ExecutionKey) -> ExecutionProfile:
+        """Capture the compact strategy's effective policy without gateway secrets."""
+        policy = self._settings
+        delivery = key.fingerprint(
+            "delivery",
+            (
+                SchemaDiscoveryPolicy.SCHEMA_V23,
+                self.history.profile(),
+                self.history.routing(),
+                self._stage_attempts(),
+                policy.timeout_seconds,
+                SchemaDiscoveryPolicy.DISCOVERY_STAGE_TIMEOUT_SECONDS,
+                policy.max_output_bytes,
+                policy.max_proposals,
+            ),
+        )
+
+        return ExecutionProfile(
+            identity=key.fingerprint("policy", (delivery, policy.max_input_bytes)),
+            delivery=delivery,
+            input_bytes=policy.max_input_bytes,
+        )
 
     @property
     def _proposal_batch_size(self) -> int | None:
@@ -361,7 +411,25 @@ class ExtractProposalsService(ExtractProposals):
             if recovered is not None:
                 self._guidance.require_read(prompt=recovered.prompt, run_id=recovered.run_id)
                 return recovered
-        draft = await self._with_lease(request=command.request, leased=leased)
+        request = command.request
+        recorder = None
+        if owner is not None:
+            ledger = owner.run.ledger
+            if ledger is None:
+                raise StaleStateError(
+                    message="Start a new run to record managed discovery attempts."
+                )
+            key = await self.history.key(version=ledger.key_version)
+            profile = self.execution_policy(key=key)
+            if ledger.profile.delivery != profile.delivery:
+                raise StaleStateError(
+                    message="Resume with the original discovery execution policy."
+                )
+            writer = ExecutionWriter(
+                owner=owner, extraction=leased, resources=self._resources, key=key, profile=profile
+            )
+            recorder = ReaderRecorder(writer=writer, access=self.history)
+        draft = await self._with_lease(request=request, leased=leased, recorder=recorder)
         if owner is not None:
             async with self._transaction() as transaction:
                 sealed = await AdmissionService.seal(
@@ -379,6 +447,7 @@ class ExtractProposalsService(ExtractProposals):
         *,
         request: ExtractionRequest,
         leased: _LeasedExtraction,
+        recorder: ReaderRecorder | None,
     ) -> DiscoveryDraft:
         """Renew the exact extraction lease while captured provider work runs."""
 
@@ -392,33 +461,38 @@ class ExtractProposalsService(ExtractProposals):
             leased.lease = updated
 
         return await LeaseRenewal.run(
-            work=self._execute(request=request, leased=leased),
+            work=self._execute(request=request, leased=leased, recorder=recorder),
             renew=renew,
             interval=_LEASE_RENEW_INTERVAL,
         )
 
     async def _inputs(
-        self, *, revisions: Sequence[SourceRevision], parent: DiscoveryDraft | None = None
+        self, *, revisions: Sequence[SourceRevision], parents: tuple[DiscoveryDraft, ...] = ()
     ) -> tuple[InferenceInput, ...]:
         """Read captured evidence within the configured input byte budget."""
         inputs: list[InferenceInput] = []
         remaining = self._settings.max_input_bytes
         for revision in revisions:
             start = len(inputs)
+            selection = continuation.ContinuationPolicy.selection(source=revision, parents=parents)
+            if selection is not None and not selection.has_deferred:
+                continue
             pinned = (
-                tuple(
-                    dict.fromkeys(
-                        window.evidence
-                        for manifest in parent.coverage
-                        if manifest.source == revision
-                        for window in manifest.windows
-                    )
-                )
-                if parent is not None
+                tuple(dict.fromkeys(window.evidence for window in selection.deferred))
+                if selection is not None
                 else None
             )
             async for evidence in self._evidence(revision=revision, pinned=pinned):
-                remaining -= len(evidence.excerpt.encode())
+                text = (
+                    evidence.excerpt
+                    if selection is None
+                    else continuation.ContinuationPolicy.excerpt(
+                        coverage=selection,
+                        citation=evidence.evidence,
+                        text=evidence.excerpt,
+                    )
+                )
+                remaining -= len(text.encode())
                 if remaining < 0:
                     raise ResourceLimitError(
                         message="Select a corpus within the inference input budget."
@@ -426,7 +500,7 @@ class ExtractProposalsService(ExtractProposals):
 
                 inputs.append(
                     InferenceInput(
-                        text=evidence.excerpt,
+                        text=text,
                         evidence=(evidence.evidence,),
                         is_table=isinstance(evidence.part, ParsedTable),
                     )
@@ -435,18 +509,51 @@ class ExtractProposalsService(ExtractProposals):
             if start == len(inputs):
                 raise EvidenceUnavailableError
 
+        if not inputs:
+            raise EvidenceUnavailableError
         return tuple(inputs)
 
+    @staticmethod
+    def _check_processing(*, request: ExtractionRequest, corpus: tuple[Evidence, ...]) -> None:
+        """Refuse a provider call on newly selected processing identities."""
+        if request.processings is not None:
+            selected = tuple(
+                tuple(
+                    dict.fromkeys(
+                        item.processing.fingerprint for item in corpus if item.source == source
+                    )
+                )
+                for source in request.revisions
+            )
+            expected = tuple(
+                ()
+                if (
+                    choice := continuation.ContinuationPolicy.selection(
+                        source=source,
+                        parents=request.ancestry,
+                    )
+                )
+                is not None
+                and not choice.has_deferred
+                else binding
+                for source, binding in zip(request.revisions, request.processings, strict=True)
+            )
+            if selected != expected:
+                raise StaleStateError(message="Reopen the original source processing for this run.")
+
     async def _execute(
-        self, *, request: ExtractionRequest, leased: _LeasedExtraction
+        self,
+        *,
+        request: ExtractionRequest,
+        leased: _LeasedExtraction,
+        recorder: ReaderRecorder | None,
     ) -> DiscoveryDraft:
         """Reserve and extract the captured source frame into a validated draft."""
         invocation = leased.invocation
         context = request.context
-        inputs = await self._inputs(
-            revisions=request.revisions, parent=request.ancestry[0] if request.ancestry else None
-        )
+        inputs = await self._inputs(revisions=request.revisions, parents=request.ancestry)
         corpus = tuple(citation for item in inputs for citation in item.evidence)
+        self._check_processing(request=request, corpus=corpus)
         fingerprint = DiscoveryIntent.fingerprint(request=request, corpus=corpus)
         # Reclaiming a failed standalone lease must keep the same logical send identity.
         # An omitted operation key already receives a fresh identity in Invocation.resolve.
@@ -477,7 +584,19 @@ class ExtractProposalsService(ExtractProposals):
         if request.schema_version == SchemaDiscoveryPolicy.SCHEMA_V23:
             if request.schema_sources is not None:
                 leased.issued = CoordinatedBatchPolicy.issue(intent=intent, inputs=inputs)
-            result = await self.discover_schema(request=request, intent=intent, inputs=inputs)
+            try:
+                result = await self.discover_schema(
+                    request=request, intent=intent, inputs=inputs, recorder=recorder
+                )
+            except BaseException as error:
+                if recorder is not None:
+                    await recorder.stopped(error=error)
+                raise
+            if recorder is not None and recorder.entered:
+                if isinstance(result, ProposalSubmission):
+                    await recorder.returned(submission=result)
+                else:
+                    await recorder.finish(outcome="returned")
             if isinstance(result, ProposalSubmission):
                 if request.schema_sources is None:
                     raise AdmissionService.refusal()
@@ -495,6 +614,7 @@ class ExtractProposalsService(ExtractProposals):
         request: ExtractionRequest,
         intent: ExtractionIntent,
         inputs: tuple[InferenceInput, ...],
+        recorder: ReaderRecorder | None = None,
     ) -> DiscoveryDraft | ProposalSubmission:
         """Draft and review the whole question set using its exact source inputs."""
         self.require_discovery()
@@ -516,21 +636,20 @@ class ExtractProposalsService(ExtractProposals):
         if request.schema_sources is None:
             return draft
 
-        gateway = self._settings.gateway
-        attempts = SchemaDiscoveryPolicy.DISCOVERY_STAGE_ATTEMPTS
-        if isinstance(gateway, DiscoveryStageLimits):
-            attempts = min(attempts, gateway.discovery_stage_attempts)
-
-        if "max_attempts" in self._settings.explicit_limits:
-            attempts = min(attempts, self._settings.max_attempts)
+        if recorder is None:
+            raise AdmissionService.refusal()
+        await recorder.compact(intent=intent)
+        attempts = self._stage_attempts()
 
         call = partial(
             self._schema_call,
+            recorder=recorder,
             deadline=monotonic() + self._settings.timeout_seconds,
             attempts=attempts,
         )
         modeled = await CompactDiscovery(
             call=call,
+            recorder=recorder,
             maximum=self._settings.max_proposals,
             max_input_bytes=self._settings.max_input_bytes,
             attempts=attempts,
@@ -546,7 +665,7 @@ class ExtractProposalsService(ExtractProposals):
         cycle = receipt.get("repair_cycle") if prior_receipt.get("mapping_pending") else None
 
         try:
-            compared = await schema_mapping.SchemaMapping.compare(
+            compared = await schema_mapping.SchemaMapping(recorder=recorder).compare(
                 draft=modeled,
                 pack=pack,
                 intent=intent,
@@ -556,6 +675,7 @@ class ExtractProposalsService(ExtractProposals):
         except (DispatchUncertainError, ReplayUnavailableError, InferenceTimeoutError):
             raise
         except (InferenceError, ResourceLimitError) as error:
+            await recorder.validated(valid=False)
             if isinstance(error, DispatchDeniedError) and not error.retryable:
                 raise
             return replace(
@@ -762,6 +882,7 @@ class ExtractProposalsService(ExtractProposals):
         context_json: str,
         deadline: float,
         attempts: int,
+        recorder: ReaderRecorder,
     ) -> ModelResponse:
         """Dispatch a stage using its captured prompt, schema, and replay identity."""
         policy = self._settings
@@ -769,15 +890,7 @@ class ExtractProposalsService(ExtractProposals):
         # Compact drafting has its own validation retries; each review pass gets one call.
         maximum = 1 if stage in SchemaDiscoveryPolicy.COMPACT_STAGES else attempts
         for attempt in range(maximum):
-            frame = (
-                context_json
-                if attempt == 0
-                else json.dumps(
-                    {**_SCHEMA_FRAME.validate_json(context_json), "attempt": attempt + 1},
-                    ensure_ascii=False,
-                )
-            )
-            if len(frame.encode()) + input_bytes > policy.max_input_bytes:
+            if len(context_json.encode()) + input_bytes > policy.max_input_bytes:
                 raise ResourceLimitError(
                     message="Keep the schema evidence and context within the input budget."
                 )
@@ -787,9 +900,9 @@ class ExtractProposalsService(ExtractProposals):
                 raise InferenceError(message="The discovery inference budget expired.")
 
             request = ModelRequest(
-                request_id=f"{intent.run_id.value}/{intent.processing_fingerprint}/{stage}",
+                request_id=f"{intent.run_id.value}/{stage}",
                 inputs=inputs,
-                context_json=frame,
+                context_json=context_json,
                 instructions=instructions,
                 response_schema_json=schema,
                 provider_stage=stage,
@@ -801,7 +914,10 @@ class ExtractProposalsService(ExtractProposals):
             )
 
             try:
-                response = await self._attempt(request=request)
+                delivery = recorder.start_stage(request=request)
+                response = await self._attempt(
+                    request=delivery.correlated(request=request), recorder=delivery
+                )
             except InferenceError as error:
                 if not error.retryable or attempt + 1 == maximum:
                     raise
@@ -841,11 +957,30 @@ class ExtractProposalsService(ExtractProposals):
 
         raise AssertionError("Inference policy must allow at least one attempt")
 
-    async def _attempt(self, *, request: ModelRequest) -> ModelResponse:
+    async def _attempt(
+        self, *, request: ModelRequest, recorder: RequestRecorder | None = None
+    ) -> ModelResponse:
+        """Record interruption and failure outside the transport timeout boundary."""
+        try:
+            response = await self._dispatch(request=request, recorder=recorder)
+        except BaseException as error:
+            if recorder is not None:
+                await recorder.failed(error=error)
+            raise
+        if recorder is not None:
+            await recorder.received(response=response)
+        return response
+
+    async def _dispatch(
+        self, *, request: ModelRequest, recorder: RequestRecorder | None
+    ) -> ModelResponse:
         """Call the gateway with the captured request timeout and validate its response."""
+        gateway = (
+            self._settings.gateway if recorder is None else self.history.bind(recorder=recorder)
+        )
         try:
             async with asyncio.timeout(delay=request.timeout_seconds):
-                response = await self._settings.gateway.generate(request=request)
+                response = await gateway.generate(request=request)
 
             RuntimeTypeValidation.require_exact(
                 value=response, expected=ModelResponse, field="Provider response"

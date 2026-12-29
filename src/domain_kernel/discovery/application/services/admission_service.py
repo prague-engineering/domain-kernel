@@ -35,7 +35,9 @@ if TYPE_CHECKING:
     from domain_kernel.discovery.domain.identifiers.discovery_draft_id import DiscoveryDraftId
     from domain_kernel.discovery.domain.snapshots.discovery_draft import DiscoveryDraft
     from domain_kernel.discovery.domain.snapshots.discovery_run import DiscoveryRun
+    from domain_kernel.discovery.domain.value_objects.issued_evidence import IssuedEvidence
     from domain_kernel.discovery.domain.value_objects.proposal_identity import ProposalIdentity
+    from domain_kernel.discovery.domain.value_objects.proposal_submission import ProposalSubmission
     from domain_kernel.shared.application.protocols.transaction import Transaction
 
 
@@ -169,6 +171,46 @@ class AdmissionService:
                 raise StaleStateError(message="Recover the exact captured admission evidence.")
 
     @staticmethod
+    def _invocation(
+        *,
+        run: DiscoveryRun,
+        key: str,
+        draft: DiscoveryDraft,
+        submission: ProposalSubmission | None,
+        issued: tuple[IssuedEvidence, ...],
+    ) -> StrategyInvocationId:
+        """Recover the issuance owner even if the resumed extraction has a new draft ID."""
+        if run.ledger is not None:
+            for record in run.ledger.invocations:
+                if record.key != key:
+                    continue
+                header = record.header
+                if header.outcome != "returned":
+                    raise AdmissionService.refusal()
+                if submission is None:
+                    if header.boundary != "compact" or issued != record.issued:
+                        raise AdmissionService.refusal()
+                elif (
+                    header.boundary != "custom"
+                    or header.id != submission.receipt.invocation_id
+                    or header.id != submission.batch.invocation_id
+                    or (
+                        header.descriptor is not None
+                        and header.descriptor != submission.scope.descriptor
+                    )
+                    or header.self_report != submission.batch.reported
+                    or record.result is None
+                ):
+                    raise AdmissionService.refusal()
+                return header.id
+            raise AdmissionService.refusal()
+        return (
+            submission.receipt.invocation_id
+            if submission
+            else StrategyInvocationId(value=draft.id.value)
+        )
+
+    @staticmethod
     def _frame(
         *,
         run: DiscoveryRun,
@@ -179,9 +221,13 @@ class AdmissionService:
         """Pin original invocation, ordered issuance and all transport facts actually available."""
         return AdmissionFrame(
             run_id=run.snapshot.id,
-            invocation_id=leased.submission.receipt.invocation_id
-            if leased.submission
-            else StrategyInvocationId(value=draft.id.value),
+            invocation_id=AdmissionService._invocation(
+                run=run,
+                draft=draft,
+                key=leased.invocation.idempotency_key,
+                submission=leased.submission,
+                issued=leased.issued,
+            ),
             submission=leased.submission,
             draft_id=draft.id,
             prior=prior.id if prior else None,
@@ -229,10 +275,12 @@ class AdmissionService:
             or frame.run_id != state.id
             or frame.draft_id != draft.id
             or frame.invocation_id
-            != (
-                frame.submission.receipt.invocation_id
-                if frame.submission
-                else StrategyInvocationId(value=draft.id.value)
+            != AdmissionService._invocation(
+                run=run,
+                draft=draft,
+                key=frame.key,
+                submission=frame.submission,
+                issued=frame.issued,
             )
             or frame.key != key
             or frame.intent != expected.request_hash

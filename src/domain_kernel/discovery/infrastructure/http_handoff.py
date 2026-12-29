@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING, final, override
 
 import httpx2 as httpx
@@ -11,6 +12,7 @@ from domain_kernel.discovery.application.errors.dispatch_uncertain_error import 
     DispatchUncertainError,
 )
 from domain_kernel.discovery.infrastructure.litellm.completion import _Completion
+from domain_kernel.discovery.infrastructure.mappers.receipt_mapper import ReceiptMapper
 
 if TYPE_CHECKING:
     from domain_kernel.discovery.infrastructure.litellm.call import _Call
@@ -52,7 +54,14 @@ class BoundTransport(httpx.AsyncBaseTransport):
         if outbound.content != release.handoff.content:
             raise DispatchDeniedError(message="Restore the authorized payload.")
         release.handoff.verify(url=str(outbound.url), content=outbound.content)
-        response = await self._transport.handle_async_request(outbound)
+        try:
+            response = await self._transport.handle_async_request(outbound)
+            if release.recorder is not None:
+                response = await self._observe(response)
+        except httpx.TimeoutException:
+            if release.recorder is not None:
+                await release.recorder.failed(error=TimeoutError())
+            raise
         if response.status_code != int(httpx.codes.OK):
             await response.aclose()
             raise DispatchUncertainError(
@@ -62,6 +71,53 @@ class BoundTransport(httpx.AsyncBaseTransport):
                 )
             )
         return response
+
+    async def _observe(self, response: httpx.Response) -> httpx.Response:
+        """Observe the decoded entity before vendor status handling can discard its usage."""
+        recorder = self.release.recorder
+        if recorder is None or recorder.attempt is None:
+            raise DispatchDeniedError(message="Restore the original attempt marker.")
+        chunks = bytearray()
+        try:
+            async for chunk in response.aiter_bytes():
+                chunks.extend(chunk)
+        except BaseException:
+            if chunks:
+                await recorder.observe(
+                    replace(recorder.attempt, envelope_size="at_least", envelope_bytes=len(chunks)),
+                    finish=True,
+                )
+            raise
+        finally:
+            await response.aclose()
+        body = bytes(chunks)
+        observed = ReceiptMapper.completion(
+            recorder=recorder,
+            body=body,
+            credential=self._api_key,
+            success=response.status_code == int(httpx.codes.OK),
+        )
+        if response.status_code in (httpx.codes.REQUEST_TIMEOUT, httpx.codes.GATEWAY_TIMEOUT):
+            observed = replace(observed, outcome="timeout")
+        if ReceiptMapper.echo(body=body, credential=self._api_key) or any(
+            self._api_key in value for value in response.headers.values()
+        ):
+            await recorder.observe(
+                replace(observed, outcome="invalid", uncertain=True), finish=True
+            )
+            raise DispatchUncertainError(
+                message="The receiver returned restricted metadata. Inspect delivery."
+            )
+        await recorder.observe(observed, finish=True)
+        # Reconstruct the decoded entity once. Never ask the vendor to decompress it again.
+        headers = [
+            (key, value)
+            for key, value in response.headers.multi_items()
+            if key not in {"content-encoding", "content-length", "transfer-encoding"}
+        ]
+        return httpx.Response(
+            response.status_code, headers=headers, content=body, extensions=response.extensions
+        )
 
     @override
     async def aclose(self) -> None:

@@ -1,0 +1,708 @@
+"""Identify the same job from separate clients before any new gateway call."""
+
+from __future__ import annotations
+
+import inspect
+import secrets
+from dataclasses import replace
+from datetime import date
+from typing import TYPE_CHECKING
+
+import pytest
+
+import domain_kernel as dk
+from domain_kernel.configuration import FilesystemReader
+from domain_kernel.discovery.application.policies.logical_request_policy import LogicalRequestPolicy
+from domain_kernel.discovery.application.services.extract_proposals_service import (
+    ExtractProposalsService,
+)
+from domain_kernel.discovery.application.value_objects.execution_key import ExecutionKey
+from tests.support.discovery.create_discovery_workspace import (
+    DISCOVERY_STATEMENT,
+    create_discovery_workspace,
+)
+from tests.support.discovery.receipt_oracle import Oracle, Value, wire
+from tests.support.discovery.v23_gateway import V23Gateway
+from tests.support.inference import fixture_gateway
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+    from pathlib import Path
+
+    from domain_kernel.discovery.application.requests.extraction_request import ExtractionRequest
+    from domain_kernel.discovery.application.services.reader_recorder import ReaderRecorder
+    from domain_kernel.discovery.domain.snapshots.extraction_intent import ExtractionIntent
+    from domain_kernel.discovery.domain.value_objects.proposal_submission import ProposalSubmission
+    from tests.support.persistence.database_backend import DatabaseBackend
+
+pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
+
+
+async def test_conflicting_execution_policy_cannot_recover_the_same_job(tmp_path: Path) -> None:
+    gateway = V23Gateway()
+    model, source = await create_discovery_workspace(path=tmp_path, gateway=gateway)
+    first = await model.discover(sources=[source], idempotency_key="read")
+    calls = len(gateway.requests)
+    assert calls > 0
+    config = dk.ClientConfiguration(
+        base_dir=tmp_path,
+        model_gateway=fixture_gateway(gateway),
+        inference=dk.InferencePolicy(max_output_bytes=65536),
+    )
+    other = await dk.Client(actor="editor", config=config).get_project(name="recruitment")
+    changed = await other.get_model(name="locators")
+
+    with pytest.raises(dk.IdempotencyConflictError):
+        _ = await changed.discover(sources=[source], idempotency_key="read")
+
+    assert len(gateway.requests) == calls
+    assert (await model.list_discovery_runs()).items == (first,)
+
+
+async def test_retry_ordinal_is_not_part_of_the_effective_context(tmp_path: Path) -> None:
+    gateway = V23Gateway(malformed=True)
+    model, source = await create_discovery_workspace(path=tmp_path, gateway=gateway)
+    result = await model.discover(sources=[source])
+
+    assert result.status is dk.RunStatus.FAILED
+    assert len(gateway.requests) > 1
+    assert len({request.context_json for request in gateway.requests}) == 1
+    assert all('"attempt"' not in (req.context_json or "") for req in gateway.requests)
+
+
+async def test_experiment_requires_the_exact_parent_but_inherits_no_work(tmp_path: Path) -> None:
+    gateway = V23Gateway()
+    model, source = await create_discovery_workspace(path=tmp_path, gateway=gateway)
+    first = await model.discover(sources=[source], idempotency_key="a")
+    second = await model.discover(sources=[source], idempotency_key="b")
+    inspected = await model.get_discovery_run(run_id=first.id)
+    assert first == inspected
+    calls = len(gateway.requests)
+    prompt = "Include the signatory."
+    experiment = await model.discover(
+        sources=[source], prompt_override=prompt, experiment_from=inspected, idempotency_key="c"
+    )
+    assert experiment.experiment_from_id == first.id
+    assert experiment.parent_run_id is None
+    assert experiment.id not in (first.id, second.id)
+    assert len(gateway.requests) > calls
+    assert experiment.discovery_id not in (first.discovery_id, second.discovery_id)
+    calls = len(gateway.requests)
+    assert (
+        await model.discover(
+            sources=[source], prompt_override=prompt, experiment_from=inspected, idempotency_key="c"
+        )
+        == experiment
+    )
+    for parent in (second, None):
+        with pytest.raises(dk.IdempotencyConflictError):
+            _ = await model.discover(
+                sources=[source],
+                prompt_override=prompt,
+                experiment_from=parent,
+                idempotency_key="c",
+            )
+    with pytest.raises(dk.StaleStateError):
+        _ = await model.discover(
+            sources=[source], experiment_from=replace(inspected, version=inspected.version + 1)
+        )
+    assert len(gateway.requests) == calls
+    assert {item.id for item in (await model.list_discovery_runs()).items} == {
+        first.id,
+        second.id,
+        experiment.id,
+    }
+
+
+async def test_approved_definition_change_is_a_conflict(tmp_path: Path) -> None:
+    gateway = V23Gateway()
+    model, source = await create_discovery_workspace(path=tmp_path, gateway=gateway)
+    run = await model.discover(sources=[source], idempotency_key="approved")
+    (case,) = (await model.list_review_cases(run_id=run.id)).items
+    _ = await model.record_decision(case=case, decision=dk.AcceptChanges(reason="Verified."))
+    count = len(gateway.requests)
+
+    with pytest.raises(dk.IdempotencyConflictError):
+        _ = await model.discover(sources=[source], idempotency_key="approved")
+    assert len(gateway.requests) == count
+    assert await model.get_discovery_run(run_id=run.id) == run
+
+
+class _Parent:
+    """Give the first job alone a distinctive proposal and coverage manifest."""
+
+    supports_schema_discovery: bool = True
+
+    def __init__(self) -> None:
+        self.provider: V23Gateway = V23Gateway()
+        self.original: bool = True
+
+    async def generate(self, *, request: dk.ModelRequest) -> dk.ModelResponse:
+        response = await self.provider.generate(request=request)
+        if self.original:
+            return replace(
+                response,
+                output_json=response.output_json.replace("A lookup code", "An original depot code"),
+            )
+        return response
+
+
+async def test_experiment_starts_over_and_only_continuation_reads_deferred_span(
+    tmp_path: Path,
+    database_backend: DatabaseBackend,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gateway = _Parent()
+    model, source = await create_discovery_workspace(
+        path=tmp_path, gateway=gateway, config=database_backend.config
+    )
+    discover = ExtractProposalsService.discover_schema
+    split = DISCOVERY_STATEMENT.index("a provision")
+    deferred = DISCOVERY_STATEMENT[split:]
+
+    async def fixture_coverage(
+        self: ExtractProposalsService,
+        *,
+        request: ExtractionRequest,
+        intent: ExtractionIntent,
+        inputs: tuple[dk.InferenceInput, ...],
+        recorder: ReaderRecorder | None = None,
+    ) -> dk.DiscoveryDraft | ProposalSubmission:
+        # v23 no longer originates omission windows. Supply a controlled manifest before
+        # the ordinary immutable source checkpoint and exercise the real continuation.
+        draft = await discover(
+            self, request=request, intent=intent, inputs=inputs, recorder=recorder
+        )
+        if request.schema_sources is not None:
+            return draft
+        assert isinstance(draft, dk.DiscoveryDraft)
+        evidence = inputs[0].evidence[0]
+        manifest = dk.DiscoveryCoverage(
+            source=source,
+            windows=(
+                dk.DiscoveryWindow(evidence=evidence, start=0, end=split, completed=True),
+                dk.DiscoveryWindow(
+                    evidence=evidence,
+                    start=split,
+                    end=len(DISCOVERY_STATEMENT),
+                    completed=False,
+                    reason="Deferred by the controlled reader.",
+                ),
+            ),
+        )
+        return replace(draft, coverage=(manifest,))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ExtractProposalsService, "discover_schema", fixture_coverage)
+        parent = await model.discover(sources=[source], idempotency_key="parent")
+    assert parent.status is dk.RunStatus.PARTIALLY_FAILED
+    parent_coverage = await model.get_discovery_coverage(run_id=parent.id, source=source)
+    assert parent_coverage is not None
+    assert parent_coverage.has_deferred
+    _outstanding_coverage(await model.get_discovery_history(run_id=parent.id), source)
+    gateway.original = False
+    requests = gateway.provider.requests
+    start = len(requests)
+    child = await model.discover(
+        sources=[source],
+        experiment_from=parent,
+        prompt_override="Include signatories.",
+        idempotency_key="child",
+    )
+    split_at = len(requests)
+    control = await model.discover(
+        sources=[source], prompt_override="Include signatories.", idempotency_key="control"
+    )
+    assert child.experiment_from_id == parent.id
+    assert control.experiment_from_id is None
+    assert child.parent_run_id is None
+    assert control.parent_run_id is None
+    assert child.status is control.status is dk.RunStatus.NEEDS_REVIEW
+    assert await model.get_discovery_coverage(run_id=child.id, source=source) is None
+    for first, second in zip(requests[start:split_at], requests[split_at:], strict=True):
+        assert first.inputs == second.inputs
+        assert first.inputs[0].text.endswith(DISCOVERY_STATEMENT)
+        assert first.instructions == second.instructions
+        assert first.context_json == second.context_json
+    for run in (parent, child, control):
+        (case,) = (await model.list_review_cases(run_id=run.id)).items
+        assert ("original depot" in case.definitions[0].meaning) is (run == parent)
+    before = len(requests)
+    continued = await model.continue_discovery(run_id=parent.id, idempotency_key="continuation")
+    assert continued.parent_run_id == parent.id
+    assert continued.prompt == parent.prompt
+    assert continued.experiment_from_id is None
+    assert len(requests) > before
+    for item in requests[before:]:
+        assert [part.text.removeprefix("[E1.1] ") for part in item.inputs] == [deferred]
+    assert await model.get_discovery_coverage(run_id=parent.id, source=source) == parent_coverage
+    assert await model.get_discovery_run(run_id=parent.id) == parent
+    count = len(requests)
+    assert (
+        await model.continue_discovery(run_id=parent.id, idempotency_key="continuation")
+        == continued
+    )
+    assert len(requests) == count
+
+
+def _outstanding_coverage(history: dk.DiscoveryHistory, source: dk.SourceRevision) -> None:
+    (remaining,) = history.outstanding_steps
+    assert remaining.operation == "coverage"
+    assert remaining.dispatch == "local"
+    assert remaining.draft_id is not None
+    assert remaining.source_id == source.source_id
+    assert remaining.revision_id == source.revision_id
+    assert any(step.operation == "alignment" for step in history.completed_steps)
+
+
+class _SinglePage:
+    """Supply stable synthetic text under two actual file processing selections."""
+
+    parser_id: str = "fixture"
+    parser_version: str = "1"
+
+    def parse(
+        self,
+        *,
+        content: dk.AcquiredSource,
+        descriptor: dk.FileDescriptor,
+        limits: dk.ProcessingLimits,
+    ) -> Iterator[dk.ParsedText]:
+        assert isinstance(descriptor, dk.PDF)
+        assert content.byte_length <= limits.max_source_bytes
+        yield dk.ParsedText(
+            text=DISCOVERY_STATEMENT,
+            locator=dk.DocumentSpan(page=1, start=0, end=len(DISCOVERY_STATEMENT)),
+        )
+
+
+def _expected_intent(
+    *,
+    oracle: Oracle,
+    state: dk.DiscoveryResult,
+    inventory: tuple[tuple[dk.SourceRevision, str], ...],
+    policy: str,
+    link: Value = None,
+) -> str:
+    approved = state.context
+    return oracle.digest(
+        "intent",
+        (
+            state.scope.project_id.value,
+            state.scope.model_id.value,
+            wire(
+                (
+                    approved.model_description,
+                    tuple(approved.approved_definitions),
+                    approved.reference_pack,
+                    approved.baseline,
+                    approved.dependencies,
+                )
+            ),
+            tuple((wire(source), (processing,)) for source, processing in inventory),
+            wire(state.prompt),
+            "schema-discovery-v23",
+            None,
+            policy,
+            link,
+        ),
+    )
+
+
+async def test_two_sources_exact_processing_and_independent_intent(tmp_path: Path) -> None:
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    for name in ("guide", "terms"):
+        _ = (inputs / f"{name}.pdf").write_bytes(f"%PDF-1.7\n% {name}\n%%EOF".encode())
+    gateway = V23Gateway()
+    config = dk.ClientConfiguration(
+        base_dir=tmp_path,
+        readers=[FilesystemReader(name="inputs", root="inputs")],
+        model_gateway=fixture_gateway(gateway),
+        retention=dk.DataRetentionPolicy(extracted_text=True),
+    )
+    client = dk.Client(
+        actor="editor",
+        config=config,
+        integrations=dk.ClientIntegrations(format_parsers={"pdf": _SinglePage()}),
+    )
+    project = await client.create_project(name="depot")
+    model = await project.create_model(
+        name="policy", kind=dk.ModelKind.PROPOSED, description="Delivery in České Budějovice."
+    )
+    first = await project.ingest_source(source=dk.PDF(path="guide.pdf", pages=[1]), name="guide")
+    second = await project.ingest_source(source=dk.PDF(path="terms.pdf"), name="terms")
+    sources = (first.revision, second.revision)
+    questions = (
+        dk.CompetencyQuestion(id="purpose", text="What code applies?"),
+        dk.CompetencyQuestion(id="location", text="Where is the delivery?"),
+    )
+    options = dk.SchemaDiscoveryOptions(competency_questions=questions)
+    state = await model.discover(
+        sources=sources,
+        schema_options=options,
+        additional_instructions="Read both terms.",
+        idempotency_key="read",
+    )
+    assert state.prompt.schema_options == options
+    history = await model.get_discovery_history(run_id=state.id)
+    assert gateway.requests
+    oracle = Oracle(tmp_path)
+    profile = ("host", "synthetic", None)
+    delivery = oracle.digest(
+        "delivery",
+        (
+            "schema-discovery-v23",
+            profile,
+            (False, False, (), ()),
+            4,
+            2400.0,
+            600.0,
+            524288,
+            128,
+        ),
+    )
+    policy = oracle.digest("policy", (delivery, 2097152))
+    assert history.policy == policy
+    assert history.key_version == oracle.version
+    assert history.mechanism == "DKEX1/HMAC-SHA256"
+    selected = (
+        (first.revision, first.processing_fingerprint),
+        (second.revision, second.processing_fingerprint),
+    )
+    assert history.intent == _expected_intent(
+        oracle=oracle,
+        state=state,
+        inventory=selected,
+        policy=policy,
+    )
+    observed = gateway.requests[0]
+    assert (
+        tuple(
+            (part.evidence[0].source, part.evidence[0].processing.fingerprint)
+            for part in observed.inputs
+        )
+        == selected
+    )
+    oracle.compare(
+        request=observed,
+        logical=history.invocations[0].requests[0],
+        profile=profile,
+        body=None,
+        phase="primary",
+    )
+    _refuse_rebinding(owner=history.invocations[0], observed=observed)
+    calls = len(gateway.requests)
+    assert (
+        await model.discover(
+            sources=list(sources),
+            schema_options=dk.SchemaDiscoveryOptions(
+                competency_questions=tuple(replace(item) for item in questions),
+                source_context=(),
+                as_of=None,
+            ),
+            additional_instructions="Read both terms.",
+            idempotency_key="read",
+        )
+        == state
+    )
+    for changed in (
+        replace(options, competency_questions=questions[::-1]),
+        replace(
+            options,
+            competency_questions=(replace(questions[0], text="Which code applies?"), questions[1]),
+        ),
+        replace(options, as_of=date(2026, 1, 1)),
+    ):
+        with pytest.raises(dk.IdempotencyConflictError):
+            _ = await model.discover(
+                sources=sources,
+                schema_options=changed,
+                additional_instructions="Read both terms.",
+                idempotency_key="read",
+            )
+    for revisions, instructions in (
+        (sources[::-1], "Read both terms."),
+        (sources[:1], "Read both terms."),
+        (sources, "Read both terms!"),
+    ):
+        with pytest.raises(dk.IdempotencyConflictError):
+            _ = await model.discover(
+                sources=revisions,
+                schema_options=options,
+                additional_instructions=instructions,
+                idempotency_key="read",
+            )
+    other = await project.ingest_source_revision(
+        source_id=first.source_id, source=dk.PDF(path="guide.pdf")
+    )
+    assert first.revision == other.revision
+    assert first.processing_fingerprint != other.processing_fingerprint
+    with pytest.raises(dk.IdempotencyConflictError):
+        _ = await model.discover(
+            sources=sources,
+            schema_options=options,
+            additional_instructions="Read both terms.",
+            idempotency_key="read",
+        )
+    assert len(gateway.requests) == calls
+    assert await model.get_discovery_history(run_id=state.id) == history
+    newer = await model.discover(
+        sources=sources,
+        schema_options=options,
+        additional_instructions="Read both terms.",
+        idempotency_key="different",
+    )
+    current = await model.get_discovery_history(run_id=newer.id)
+    assert current.intent != history.intent
+    assert current.intent == _expected_intent(
+        oracle=oracle,
+        state=newer,
+        inventory=((first.revision, other.processing_fingerprint), selected[1]),
+        policy=policy,
+    )
+
+
+def _refuse_rebinding(*, owner: dk.ReaderInvocation, observed: dk.ModelRequest) -> None:
+    """Vary effective fields with fixed issuance, while trying to retain an existing ID."""
+    key = ExecutionKey(version="control", secret=secrets.token_bytes(32))
+    original = replace(observed, context_json='{"order":["A","B"]}')
+    empty = replace(owner, requests=())
+
+    def identity(
+        request: dk.ModelRequest,
+        *,
+        phase: str = "primary",
+        policy: str = owner.policy,
+        profile: str = "depot/1",
+    ) -> dk.LogicalRequest:
+        return LogicalRequestPolicy.identify(
+            key=key,
+            owner=empty,
+            request=request,
+            profile=profile,
+            stage_pass=phase,
+            policy=policy,
+            content=None,
+        )
+
+    initial = identity(original)
+    saved = replace(owner, requests=(initial,))
+    assert identity(replace(original, request_id="other-delivery", timeout_seconds=1.5)) == initial
+    variations = (
+        identity(replace(original, instructions=original.instructions + "!")),
+        identity(replace(original, provider_stage="schema-compact-repair")),
+        identity(replace(original, response_schema_json=original.response_schema_json + " ")),
+        identity(replace(original, context_json='{"order":["B","A"]}')),
+        identity(replace(original, context_json='{"order":["A","B"],"attempt":1}')),
+        identity(replace(original, approved_concept_pins=(("label", "external", 1),))),
+        identity(replace(original, discovery_pending_concepts=(("new", "claim", "meaning"),))),
+        identity(replace(original, discovery_continuation=((1, 0, 1),))),
+        identity(replace(original, inputs=tuple(reversed(original.inputs)))),
+        identity(replace(original, max_output_tokens=1)),
+        identity(original, phase="targeted"),
+        identity(original, profile="depot/2"),
+        identity(original, policy="changed"),
+    )
+    assert len({initial.id, *(item.id for item in variations)}) == len(variations) + 1
+    for changed in variations:
+        with pytest.raises(dk.IdempotencyConflictError):
+            _ = LogicalRequestPolicy.bind(owner=saved, prepared=changed, expected_id=initial.id)
+        with pytest.raises(dk.IdempotencyConflictError):
+            _ = LogicalRequestPolicy.bind(owner=saved, prepared=replace(changed, id=initial.id))
+        assert saved.requests == (initial,)
+    first, second = original.inputs
+    together = replace(
+        first,
+        evidence=(*first.evidence, *second.evidence),
+    )
+    swapped = replace(together, evidence=tuple(reversed(together.evidence)))
+    assert identity(replace(original, inputs=(together,))) != identity(
+        replace(original, inputs=(swapped,))
+    )
+    assert identity(replace(original, instructions="ab", response_schema_json="c")) != identity(
+        replace(original, instructions="a", response_schema_json="bc")
+    )
+
+
+async def test_experiments_cannot_read_or_recover_across_scopes(
+    tmp_path: Path, database_backend: DatabaseBackend
+) -> None:
+    gateway = V23Gateway()
+    config = database_backend.config.model_copy(update={"model_gateway": fixture_gateway(gateway)})
+    client = dk.Client(actor="editor", config=config)
+    model, source = await create_discovery_workspace(path=tmp_path, gateway=gateway, config=config)
+    first = await model.discover(
+        sources=[source], prompt_override="Track the depot.", idempotency_key="read"
+    )
+    elsewhere = await client.create_project(name="retail")
+    other = await elsewhere.create_model(
+        name="locators", kind=dk.ModelKind.PROPOSED, description="Retail references."
+    )
+    receipt = await elsewhere.ingest_source(
+        name="application-code-interview",
+        source=dk.Statement(
+            text=DISCOVERY_STATEMENT,
+            speaker=dk.Person(id=dk.PersonId(value="developer"), name="Ari", role="Developer"),
+            context="Application codes",
+            form=dk.StatementForm.QUOTATION,
+            intent=dk.StatementIntent.ASSERTION,
+        ),
+    )
+    second = await other.discover(
+        sources=[receipt.revision], prompt_override="Track the depot.", idempotency_key="read"
+    )
+    assert second.id != first.id
+    assert (await other.get_discovery_history(run_id=second.id)).intent != (
+        await model.get_discovery_history(run_id=first.id)
+    ).intent
+    first_audit = await model.get_audit_history()
+    second_audit = await other.get_audit_history()
+    calls = len(gateway.requests)
+    with pytest.raises(dk.ScopeMismatchError):
+        _ = await model.discover(
+            sources=[source], idempotency_key="foreign", experiment_from=second
+        )
+
+    class DenyRead:
+        def allows(self, *, access: dk.DataAccess) -> bool:
+            return not (
+                access.action is dk.DataAction.READ
+                and access.category is dk.DataCategory.DISCOVERY_GUIDANCE
+            )
+
+    restricted = dk.Client(
+        actor="editor", config=config, integrations=dk.ClientIntegrations(data_authority=DenyRead())
+    )
+    limited = await (await restricted.get_project(name="recruitment")).get_model(name="locators")
+    with pytest.raises(dk.RetentionDeniedError):
+        _ = await limited.discover(
+            sources=[source], idempotency_key="inaccessible", experiment_from=first
+        )
+    for operation in (model.resume_discovery, model.continue_discovery):
+        with pytest.raises(TypeError):
+            _ = inspect.signature(operation).bind(run_id=first.id, experiment_from=first)
+    assert (await model.list_discovery_runs()).items == (first,)
+    assert (await other.list_discovery_runs()).items == (second,)
+    assert first_audit == await model.get_audit_history()
+    assert second_audit == await other.get_audit_history()
+    assert len(gateway.requests) == calls
+
+
+async def test_profile_changes_refused_before_resume_or_same_key_mutation(tmp_path: Path) -> None:
+    gateway = V23Gateway(malformed=True)
+    model, source = await create_discovery_workspace(path=tmp_path, gateway=gateway)
+    first = await model.discover(sources=[source], idempotency_key="read")
+    calls = len(gateway.requests)
+    original = await model.get_discovery_history(run_id=first.id)
+    events = await model.get_audit_history()
+    config = dk.ClientConfiguration(
+        base_dir=tmp_path,
+        model_gateway=dk.HostManagedGateway(integration_id="changed", gateway=gateway),
+    )
+    client = dk.Client(actor="editor", config=config)
+    changed = await (await client.get_project(name="recruitment")).get_model(name="locators")
+    with pytest.raises(dk.IdempotencyConflictError):
+        _ = await changed.discover(sources=[source], idempotency_key="read")
+    with pytest.raises(dk.StaleStateError):
+        _ = await changed.resume_discovery(run_id=first.id, idempotency_key="wrong-host")
+    assert len(gateway.requests) == calls
+    assert await model.get_discovery_history(run_id=first.id) == original
+    assert await model.get_audit_history() == events
+
+
+class _DeferredPage:
+    """Defer one unit under the same processing configuration as the completed capture."""
+
+    parser_id: str = "fixture"
+    parser_version: str = "1"
+
+    def __init__(self, *, empty: bool) -> None:
+        self.empty: bool = empty
+
+    def parse(
+        self,
+        *,
+        content: dk.AcquiredSource,
+        descriptor: dk.FileDescriptor,
+        limits: dk.ProcessingLimits,
+    ) -> Iterator[dk.ParsedText | dk.CoverageUnit]:
+        if not self.empty:
+            yield from _SinglePage().parse(content=content, descriptor=descriptor, limits=limits)
+        yield dk.CoverageUnit(
+            locator=dk.DocumentSpan(page=2, start=0, end=1), status=dk.CoverageStatus.DEFERRED
+        )
+
+
+@pytest.mark.parametrize("empty", [False, True])
+async def test_resume_binds_only_completion_of_the_original_capture(
+    tmp_path: Path, database_backend: DatabaseBackend, *, empty: bool
+) -> None:
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    _ = (inputs / "guide.pdf").write_bytes(b"%PDF-1.7\n% delivery\n%%EOF")
+    gateway = V23Gateway()
+    config = database_backend.config.model_copy(
+        update={
+            "readers": (FilesystemReader(name="inputs", root="inputs"),),
+            "model_gateway": fixture_gateway(gateway),
+            "retention": dk.DataRetentionPolicy(extracted_text=True),
+        }
+    )
+
+    def client(parser: dk.FormatParser) -> dk.Client:
+        return dk.Client(
+            actor="editor",
+            config=config,
+            integrations=dk.ClientIntegrations(format_parsers={"pdf": parser}),
+        )
+
+    project = await client(_DeferredPage(empty=empty)).create_project(name="depot")
+    model = await project.create_model(
+        name="policy", kind=dk.ModelKind.PROPOSED, description="Delivery terms."
+    )
+    descriptor = dk.PDF(path="guide.pdf")
+    first = await project.ingest_source(source=descriptor, name="guide")
+    start = await model.discover(sources=[first.revision], idempotency_key="read")
+    history = await model.get_discovery_history(run_id=start.id)
+    assert start.status is dk.RunStatus.FAILED
+    assert "deferred units" in start.failures[0].message
+    assert not history.invocations
+    changed = _SinglePage()
+    changed.parser_version = "2"
+    for parser, selection in (
+        (_SinglePage(), dk.PDF(path="guide.pdf", pages=[1])),
+        (changed, descriptor),
+    ):
+        other = await client(parser).get_project(name="depot")
+        _ = await other.ingest_source_revision(source_id=first.source_id, source=selection)
+        saved = await other.get_model(name="policy")
+        with pytest.raises(dk.IdempotencyConflictError):
+            _ = await saved.discover(sources=[first.revision], idempotency_key="read")
+        refused = await saved.resume_discovery(run_id=start.id)
+        assert refused.status is dk.RunStatus.FAILED
+        assert not gateway.requests
+    current = await client(_SinglePage()).get_project(name="depot")
+    capture = await current.ingest_source_revision(source_id=first.source_id, source=descriptor)
+    latest = await current.get_model(name="policy")
+    assert capture.revision == first.revision
+    assert capture.processing_fingerprint != first.processing_fingerprint
+    with pytest.raises(dk.IdempotencyConflictError):
+        _ = await latest.discover(sources=[first.revision], idempotency_key="read")
+    finished = await latest.resume_discovery(run_id=start.id)
+    assert finished.status is dk.RunStatus.NEEDS_REVIEW, finished.failures
+    assert (
+        gateway.requests[0].inputs[0].evidence[0].processing.fingerprint
+        == capture.processing_fingerprint
+    )
+    after = await latest.get_discovery_history(run_id=start.id)
+    assert after.intent == history.intent
+    assert len(after.invocations) == 1
+    assert (await latest.get_discovery_history(run_id=start.id)) == after
+    factory = database_backend.factory()
+    async with factory() as tx, tx.begin(read_only=True):
+        saved_run = await tx.discovery_runs.get(scope=start.scope, run_id=start.id)
+    assert saved_run.ledger is not None
+    assert saved_run.ledger.processings == ((first.processing_fingerprint,),)
+    assert saved_run.selected_processings == ((capture.processing_fingerprint,),)
+    assert saved_run.tasks[0].completed_processing == capture.processing_fingerprint

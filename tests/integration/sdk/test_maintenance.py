@@ -1046,3 +1046,38 @@ os._exit(0)
             _ = await host.inspect()
         assert failure.value.code == "integrity"
         assert _tree(root) == suspect
+
+
+async def test_restored_receipts_need_no_private_key_or_reader(tmp_path: Path) -> None:
+    root = tmp_path / "source"
+    config = dk.ClientConfiguration(base_dir=root)
+    provider = V23Gateway()
+    model, source = await create_discovery_workspace(path=root, gateway=provider)
+    result = await model.discover(sources=[source], idempotency_key="backup")
+    history = await model.get_discovery_history(run_id=result.id)
+    (invocation,) = history.invocations
+    assert invocation.requests
+    assert all(req.attempts for req in invocation.requests)
+    count = len(provider.requests)
+    backup = tmp_path / "backup"
+    receipt = await _backup(config=config, path=backup)
+    assert all("receipt-key" not in name for name in _tree(backup))
+    maintenance = dk.WorkspaceMaintenance(config=config)
+    target = maintenance.compatibility()
+    assert ("discovery_run", 5) in target.families
+    destination = tmp_path / "restored"
+    pending = await maintenance.restore(
+        backup=backup, receipt=receipt, target=target, destination=destination
+    )
+    _ = root.rename(tmp_path / "original-offline")
+    await _verify(pending=pending, receipt=receipt)
+    installed = _installed(destination)
+    client = dk.Client(actor="editor", config=installed)
+    project = await client.get_project(name="recruitment")
+    restored = await project.get_model(name="locators")
+    assert await restored.get_discovery_history(run_id=result.id) == history
+    assert not (destination / ".domain-kernel/inference").exists()
+    assert len(provider.requests) == count
+    hold = (await dk.WorkspaceMaintenance(config=installed).inspect()).hold
+    assert hold is not None
+    assert not hold.applies

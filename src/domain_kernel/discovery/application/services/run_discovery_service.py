@@ -9,8 +9,6 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, final, override
 from uuid import uuid4
 
-from pydantic import TypeAdapter
-
 from domain_kernel.discovery.application.codecs.structured_output import StructuredOutput
 from domain_kernel.discovery.application.commands.extract_captured_proposals_command import (
     ExtractCapturedProposalsCommand,
@@ -18,6 +16,9 @@ from domain_kernel.discovery.application.commands.extract_captured_proposals_com
 from domain_kernel.discovery.application.discovery_intent import DiscoveryIntent
 from domain_kernel.discovery.application.errors.inference_error import InferenceError
 from domain_kernel.discovery.application.factories.prompts import Prompts
+from domain_kernel.discovery.application.policies.discovery_history_policy import (
+    DiscoveryHistoryPolicy,
+)
 from domain_kernel.discovery.application.protocols.extraction_transaction import (
     ExtractionTransaction,
 )
@@ -42,6 +43,9 @@ from domain_kernel.shared.application.idempotency.idempotency_conflict_error imp
 )
 from domain_kernel.shared.application.idempotency.invocation import Invocation
 from domain_kernel.shared.application.idempotency.lease_renewal import LeaseRenewal
+from domain_kernel.shared.application.idempotency.operation_in_progress_error import (
+    OperationInProgressError,
+)
 from domain_kernel.shared.application.idempotency.operation_outcome import OperationOutcome
 from domain_kernel.shared.diagnostics.issue import Issue
 from domain_kernel.shared.domain.codecs.record_codec import RecordCodec
@@ -58,6 +62,7 @@ from domain_kernel.shared.hashing import Hashing
 from domain_kernel.shared.identifiers.audit_id import AuditId
 from domain_kernel.shared.validators.runtime_type_validation import RuntimeTypeValidation
 from domain_kernel.shared.validators.sequence_validation import SequenceValidation
+from domain_kernel.sources.application.ports import SourceTransaction
 from domain_kernel.sources.domain.models import SourceRevision
 
 if TYPE_CHECKING:
@@ -83,7 +88,6 @@ if TYPE_CHECKING:
     from domain_kernel.reconciliation.domain.models import Alignment
     from domain_kernel.shared.application.protocols.unit_of_work_factory import UnitOfWorkFactory
     from domain_kernel.shared.domain.value_objects.model_scope import ModelScope
-    from domain_kernel.shared.json_value import JsonValue
 
 
 _IN_FLIGHT = frozenset({RunStatus.INGESTING, RunStatus.EXTRACTING, RunStatus.RECONCILING})
@@ -125,7 +129,6 @@ class RunDiscoveryService(RunDiscovery):
         sources = command.sources
         additional_instructions = command.additional_instructions
         prompt_override = command.prompt_override
-        idempotency_key = command.idempotency_key
         on_progress = command.on_progress
         schema_options = command.schema_options
 
@@ -159,18 +162,16 @@ class RunDiscoveryService(RunDiscovery):
             schema_options=schema_options,
         )
         self._extraction.require_guidance(prompt=prompt)
-        intent = DiscoveryIntent.current(revisions=revisions, prompt=prompt)
-        request = Invocation.resolve(
-            project_id=self._scope.project_id,
-            model_id=self._scope.model_id,
-            operation="discover",
-            actor=actor,
-            key=idempotency_key,
-            intent=intent,
-        )
+        parent = command.experiment_from
+        if parent is not None:
+            RuntimeTypeValidation.require_exact(
+                value=parent, expected=DiscoveryResult, field="Experiment parent"
+            )
+            if parent.scope != self._scope:
+                raise ScopeMismatchError
         run = await self._register(
-            request=request,
-            intent=intent,
+            command=command,
+            extraction=self._extraction,
             new=DiscoveryRun(
                 snapshot=DiscoveryResult(
                     id=DiscoveryRunId(value=uuid4().hex),
@@ -182,6 +183,7 @@ class RunDiscoveryService(RunDiscovery):
                     reconciliation_id=None,
                     context=context,
                     prompt=prompt,
+                    experiment_from_id=None if parent is None else parent.id,
                 ),
                 actor=actor,
                 schema_json=schema,
@@ -196,23 +198,54 @@ class RunDiscoveryService(RunDiscovery):
         return run.snapshot
 
     async def _register(
-        self, *, request: Invocation, intent: tuple[JsonValue, ...], new: DiscoveryRun
+        self, *, command: StartDiscoveryCommand, extraction: ExtractProposals, new: DiscoveryRun
     ) -> DiscoveryRun:
-        """Persist the run and its idempotency outcome before attempting inference."""
+        """Check the parent, pin processing, and register one run before inference."""
+        key = await extraction.history.key()
+        policy = extraction.execution_policy(key=key)
         async with self._transaction() as transaction:
+            parent = command.experiment_from
+            if parent is not None:
+                await transaction.discovery_runs.guard(
+                    scope=self._scope, run_id=parent.id, version=parent.version
+                )
+                stored = await transaction.discovery_runs.get(scope=self._scope, run_id=parent.id)
+                self._guidance.require_read(prompt=stored.snapshot.prompt, run_id=parent.id)
+                if stored.snapshot != parent:
+                    raise StaleStateError(message="Inspect the exact experiment parent again.")
+            new = await DiscoveryIntent.capture(
+                run=new, transaction=transaction, key=key, policy=policy
+            )
+            request = Invocation.resolve(
+                project_id=self._scope.project_id,
+                model_id=self._scope.model_id,
+                operation="discover",
+                actor=new.actor,
+                key=command.idempotency_key,
+                intent=DiscoveryIntent.binding(run=new),
+            )
             owner = uuid4().hex
 
             try:
                 claim = await transaction.operations.claim(invocation=request, owner=owner)
             except IdempotencyConflictError:
-                for coverage in ("parent_only", "focused"):
+                if parent is not None:
+                    raise
+                intent = DiscoveryIntent.current(
+                    revisions=tuple(task.source for task in new.tasks), prompt=new.snapshot.prompt
+                )
+                for historical in (
+                    intent,
+                    DiscoveryIntent.v23_requested(intent=intent, coverage="parent_only"),
+                    DiscoveryIntent.v23_requested(intent=intent, coverage="focused"),
+                ):
                     original = Invocation.resolve(
                         project_id=request.project_id,
                         model_id=request.model_id,
                         operation=request.operation,
                         actor=request.actor,
                         key=request.idempotency_key,
-                        intent=DiscoveryIntent.v23_requested(intent=intent, coverage=coverage),
+                        intent=historical,
                     )
 
                     try:
@@ -226,7 +259,10 @@ class RunDiscoveryService(RunDiscovery):
                         restored = await self._restore_outcome(
                             transaction=transaction, outcome=replay
                         )
-                        if restored.schema_version == SchemaDiscoveryPolicy.SCHEMA_V23:
+                        if (
+                            restored.ledger is None
+                            and restored.schema_version == SchemaDiscoveryPolicy.SCHEMA_V23
+                        ):
                             return restored
                     break
 
@@ -353,16 +389,33 @@ class RunDiscoveryService(RunDiscovery):
     ) -> DiscoveryRun:
         # Coalesce all callers for one immutable parent version while preserving caller attribution.
         """Reserve the linked run and retain its exact parent identity."""
-        chain = Invocation.resolve(
-            project_id=self._scope.project_id,
-            model_id=self._scope.model_id,
-            operation="link_discovery_continuation",
-            actor=parent.actor,
-            key=parent.snapshot.id.value,
-            intent=parent.snapshot.id.value,
-        )
-
+        extraction = self._resume_gateway(run=parent)
+        key = await extraction.history.key()
+        policy = extraction.execution_policy(key=key)
         async with self._transaction() as transaction:
+            await transaction.discovery_runs.guard(
+                scope=self._scope, run_id=parent.snapshot.id, version=parent.snapshot.version
+            )
+            new = await DiscoveryIntent.capture(
+                run=new, transaction=transaction, key=key, policy=policy, parent=parent
+            )
+            binding = DiscoveryIntent.binding(run=new)
+            chain = Invocation.resolve(
+                project_id=self._scope.project_id,
+                model_id=self._scope.model_id,
+                operation="link_discovery_continuation",
+                actor=parent.actor,
+                key=parent.snapshot.id.value,
+                intent=binding,
+            )
+            request = Invocation.resolve(
+                project_id=self._scope.project_id,
+                model_id=self._scope.model_id,
+                operation=request.operation,
+                actor=request.actor,
+                key=request.idempotency_key,
+                intent=binding,
+            )
             claim = await transaction.operations.claim(invocation=request, owner=uuid4().hex)
             if isinstance(claim, OperationOutcome):
                 return await self._restore_outcome(transaction=transaction, outcome=claim)
@@ -397,6 +450,26 @@ class RunDiscoveryService(RunDiscovery):
 
             return run
 
+    async def _preflight_resume(self, *, run_id: DiscoveryRunId) -> None:
+        """Check stable delivery facts before claiming work. No key I/O in a transaction."""
+        async with self._resources() as transaction, transaction.begin(read_only=True):
+            stored = await transaction.discovery_runs.get(scope=self._scope, run_id=run_id)
+        ledger = stored.ledger
+        if ledger is None or stored.snapshot.status not in _RECOVERABLE | _IN_FLIGHT:
+            return
+        self._guidance.require_read(prompt=stored.snapshot.prompt, run_id=run_id)
+        extraction = self._resume_gateway(run=stored)
+        key = await extraction.history.key(version=ledger.key_version)
+        profile = extraction.execution_policy(key=key)
+        if profile.delivery != ledger.profile.delivery or any(
+            not request.complete_history
+            for record in ledger.invocations
+            for request in record.header.requests
+        ):
+            raise StaleStateError(
+                message="Restore the original discovery delivery policy and complete history."
+            )
+
     @override
     async def resume(self, *, command: ResumeDiscoveryCommand) -> DiscoveryResult:
         """Recover the stored request, using its original prompt and source checkpoints."""
@@ -416,6 +489,7 @@ class RunDiscoveryService(RunDiscovery):
             key=idempotency_key,
             intent=run_id.value,
         )
+        await self._preflight_resume(run_id=run_id)
 
         async with self._transaction() as transaction:
             claim = await transaction.operations.claim(invocation=request, owner=uuid4().hex)
@@ -526,7 +600,13 @@ class RunDiscoveryService(RunDiscovery):
         )
 
         async with self._transaction() as transaction:
-            lease = await transaction.operations.claim(invocation=invocation, owner=uuid4().hex)
+            try:
+                lease = await transaction.operations.claim(invocation=invocation, owner=uuid4().hex)
+            except OperationInProgressError:
+                # A concurrent identical start can inspect the winner's durable checkpoint.
+                return (
+                    await transaction.discovery_runs.get(scope=self._scope, run_id=identity)
+                ).snapshot
             if isinstance(lease, OperationOutcome):
                 return (
                     await self._restore_outcome(transaction=transaction, outcome=lease)
@@ -646,7 +726,17 @@ class RunDiscoveryService(RunDiscovery):
         key = DiscoveryIntent.source_key(run_id=snapshot.id, source=task.source)
         draft_id = task.draft_id
         if draft_id is None:
-            await self._checkpoint(worker=worker, status=RunStatus.EXTRACTING)
+            index = run.tasks.index(task)
+            if task.failure is not None and task.completed_processing is None and run.ledger:
+                async with self._resources() as transaction, transaction.begin(read_only=True):
+                    if isinstance(transaction, SourceTransaction):
+                        task = await DiscoveryIntent.completed_capture(
+                            transaction=transaction,
+                            task=task,
+                            original=run.ledger.processings[index],
+                        )
+            await self._checkpoint(worker=worker, status=RunStatus.EXTRACTING, task=task)
+            selected = worker.run.selected_processings
 
             try:
                 draft = await self._wait(
@@ -658,6 +748,7 @@ class RunDiscoveryService(RunDiscovery):
                             request=ExtractionRequest(
                                 context=snapshot.context,
                                 revisions=(task.source,),
+                                processings=(selected[index],) if selected is not None else None,
                                 prompt=snapshot.prompt,
                                 schema=run.schema_json,
                                 callback=None,
@@ -741,9 +832,28 @@ class RunDiscoveryService(RunDiscovery):
             ):
                 return None
 
+            parents: list[DiscoveryDraft] = []
+            if snapshot.parent_run_id is not None:
+                parent = await transaction.discovery_runs.get(
+                    scope=self._scope, run_id=snapshot.parent_run_id
+                )
+                parents = [
+                    await transaction.extraction.draft(identifier=item.draft_id, scope=self._scope)
+                    for item in parent.tasks
+                    if item.source in revisions and item.draft_id is not None
+                ]
+        selected = run.selected_processings
         request = ExtractionRequest(
+            ancestry=tuple(parents),
             context=snapshot.context,
             revisions=revisions,
+            processings=tuple(
+                processing
+                for task, processing in zip(run.tasks, selected, strict=True)
+                if task.source in revisions
+            )
+            if selected is not None
+            else None,
             prompt=snapshot.prompt,
             schema=run.schema_json,
             callback=None,
@@ -760,8 +870,8 @@ class RunDiscoveryService(RunDiscovery):
     ) -> tuple[DomainKernelError, ...]:
         """Summarize the retained scope and coverage failures for the run."""
         errors: list[DomainKernelError] = []
-        receipt = TypeAdapter(dict[str, object]).validate_json(draft.schema_review_receipt or "{}")
-        if receipt.get("post_admission_pending"):
+        checks = DiscoveryHistoryPolicy.checks(draft)
+        if "questions" in checks:
             errors.append(
                 InferenceError(
                     message="The admitted draft has deferred competency-question checks.",
@@ -769,7 +879,7 @@ class RunDiscoveryService(RunDiscovery):
                 )
             )
 
-        if receipt.get("mapping_pending"):
+        if "mapping" in checks:
             errors.append(
                 InferenceError(
                     message="The admitted draft has deferred reference mapping.", retryable=True
@@ -807,11 +917,14 @@ class RunDiscoveryService(RunDiscovery):
                 seen.add(parent)
                 run = await transaction.discovery_runs.get(scope=self._scope, run_id=parent)
                 task = next((task for task in run.tasks if task.source == source), None)
-                if task is None or task.draft_id is None:
+                if task is None:
                     raise StaleStateError(
                         message="Reopen the exact parent draft for the continued source."
                     )
 
+                if task.draft_id is None:
+                    # An unfinished source has no previous windows to exclude.
+                    break
                 result.append(
                     await transaction.extraction.draft(identifier=task.draft_id, scope=self._scope)
                 )

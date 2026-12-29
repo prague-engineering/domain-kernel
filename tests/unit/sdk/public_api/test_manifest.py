@@ -161,12 +161,23 @@ def test_retired_greeting_and_only_approved_inventory_change() -> None:
         "RetentionRecord",
         "inspect_limits",
     }
+    execution = {
+        "DiscoveryHistory",
+        "DiscoveryStep",
+        "DispatchAttempt",
+        "JournalRead",
+        "LogicalRequest",
+        "ProviderReport",
+        "ReaderInvocation",
+        "ReplayAvailability",
+    }
     added = (
         handling
         | storage
         | support
         | evidence
         | strategy
+        | execution
         | review
         | publication
         | exchange

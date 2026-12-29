@@ -15,6 +15,7 @@ from domain_kernel.shared.validators.text_validation import TextValidation
 if TYPE_CHECKING:
     from domain_kernel.discovery.domain.snapshots.discovery_result import DiscoveryResult
     from domain_kernel.discovery.domain.value_objects.execution_decision import ExecutionDecision
+    from domain_kernel.discovery.domain.value_objects.execution_ledger import ExecutionLedger
     from domain_kernel.discovery.domain.value_objects.proposal_admission import ProposalAdmission
     from domain_kernel.discovery.domain.value_objects.sealed_draft import SealedDraft
 
@@ -33,6 +34,7 @@ class DiscoveryRun:
     sealed: SealedDraft | None = None
     admissions: tuple[ProposalAdmission, ...] = ()
     execution: tuple[ExecutionDecision, ...] = ()
+    ledger: ExecutionLedger | None = None
 
     def __post_init__(self) -> None:
         """Require the captured schema bytes and detached exact source checkpoints."""
@@ -61,6 +63,11 @@ class DiscoveryRun:
         ):
             raise ValueError("Use distinct source checkpoints scoped to this project.")
 
+        if self.ledger is not None and (
+            len(self.ledger.processings) != len(tasks)
+            or any(item.header.run_id != self.snapshot.id for item in self.ledger.invocations)
+        ):
+            raise ValueError("Keep the processing selection of every source in run order.")
         object.__setattr__(self, "tasks", tasks)
 
         history = SequenceValidation.snapshot_sequence(
@@ -76,6 +83,16 @@ class DiscoveryRun:
         ):
             raise ValueError("Keep the ordered terminal outcomes for these exact inputs.")
         object.__setattr__(self, "previous_outcomes", history)
+
+    @property
+    def selected_processings(self) -> tuple[tuple[str, ...], ...] | None:
+        """Use completed source captures without changing the registered run intent."""
+        if self.ledger is None:
+            return None
+        return tuple(
+            (task.completed_processing,) if task.completed_processing is not None else original
+            for task, original in zip(self.tasks, self.ledger.processings, strict=True)
+        )
 
     def outcome(self) -> DiscoveryOutcome | None:
         """Capture a completed attempt before any later resume replaces its failures."""

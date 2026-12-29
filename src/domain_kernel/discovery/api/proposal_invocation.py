@@ -6,16 +6,45 @@ from typing import TYPE_CHECKING
 
 from domain_kernel.discovery.api.discovery_input import DiscoveryInput
 from domain_kernel.discovery.api.evidence_reader import EvidenceReader
+from domain_kernel.discovery.application.errors.inference_error import InferenceError
 from domain_kernel.discovery.application.policies.proposal_context_policy import (
     ProposalContextPolicy,
 )
+from domain_kernel.discovery.application.services.submission_service import SubmissionService
+from domain_kernel.shared.errors.stale_state_error import StaleStateError
 
 if TYPE_CHECKING:
+    from domain_kernel.discovery.api.discovery_pipeline import DiscoveryPipeline
     from domain_kernel.discovery.application.services.proposal_service import ProposalService
+    from domain_kernel.discovery.application.services.reader_recorder import ReaderRecorder
+    from domain_kernel.discovery.domain.value_objects.proposal_submission import ProposalSubmission
 
 
 class ProposalInvocation:
     """SDK-owned request factory, deliberately absent from the public root."""
+
+    @staticmethod
+    async def execute(
+        *, owner: ProposalService, pipeline: DiscoveryPipeline, recorder: ReaderRecorder
+    ) -> ProposalSubmission:
+        """Observe only one authorized strategy entry and its verified, detached return."""
+        if owner.scope.descriptor != pipeline.descriptor:
+            raise StaleStateError(message="Select the authorized discovery strategy.")
+        await recorder.custom(owner=owner)
+        try:
+            batch = await pipeline.discover(request=ProposalInvocation.request(owner=owner))
+        except Exception:  # noqa: BLE001 - Third-party failures can contain private inputs.
+            raise InferenceError(
+                message="Inspect the independent reader before proceeding."
+            ) from None
+        try:
+            _ = await owner.capture(batch=batch)
+        except Exception:
+            await recorder.finish(outcome="invalid")
+            raise
+        submission = SubmissionService.sealed(owner=owner)
+        await recorder.returned(submission=submission)
+        return submission
 
     @staticmethod
     def request(*, owner: ProposalService) -> DiscoveryInput:

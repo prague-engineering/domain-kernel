@@ -9,13 +9,11 @@ from typing import TYPE_CHECKING, final
 import pytest
 
 from domain_kernel import (
-    ClientConfiguration,
     ModelRequest,
     ModelResponse,
     RunStatus,
     StaleStateError,
 )
-from domain_kernel._database import SQLiteSettings, SQLiteUnitOfWorkFactory
 from domain_kernel.discovery.application.services.run_discovery_service import RunDiscoveryService
 from tests.support.discovery.create_discovery_workspace import (
     create_discovery_workspace,
@@ -37,8 +35,12 @@ if TYPE_CHECKING:
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
 
-async def test_expired_discovery_worker_cannot_commit_after_takeover(tmp_path: Path) -> None:
-    _, revision = await create_discovery_workspace(path=tmp_path, gateway=None)
+async def test_expired_discovery_worker_cannot_commit_after_takeover(
+    tmp_path: Path, database_backend: DatabaseBackend
+) -> None:
+    _, revision = await create_discovery_workspace(
+        path=tmp_path, gateway=None, config=database_backend.config
+    )
     now = datetime.now(tz=UTC)
     started, finish = asyncio.Event(), asyncio.Event()
 
@@ -53,30 +55,42 @@ async def test_expired_discovery_worker_cannot_commit_after_takeover(tmp_path: P
     def clock() -> datetime:
         return now
 
-    settings = SQLiteSettings(path=tmp_path / ".domain-kernel/state.sqlite3")
     client = client_with_transactions(
-        config=ClientConfiguration(base_dir=tmp_path, model_gateway=fixture_gateway(SlowGateway())),
-        transactions=SQLiteUnitOfWorkFactory(settings=settings, clock=clock),
+        config=database_backend.config.model_copy(
+            update={"model_gateway": fixture_gateway(SlowGateway())}
+        ),
+        transactions=database_backend.factory(clock=clock),
     )
     worker_model = await (await client.get_project(name="recruitment")).get_model(name="locators")
     stale = asyncio.create_task(worker_model.discover(sources=(revision,)))
     try:
-        _ = await asyncio.wait_for(started.wait(), timeout=5)
+        # The injected clock determines lease expiry. Allow cold database setup before the gate.
+        _ = await asyncio.wait_for(started.wait(), timeout=60)
         (interrupted,) = (await worker_model.list_discovery_runs()).items
+        before = await worker_model.get_discovery_history(run_id=interrupted.id)
+        (original,) = before.invocations
+        (attempt,) = original.requests[0].attempts
+        assert attempt.outcome == "possible"
+        assert original.ended_at is None
         now += timedelta(minutes=2)
+        provider = V23Gateway()
         successor = client_with_transactions(
-            config=ClientConfiguration(
-                base_dir=tmp_path, model_gateway=fixture_gateway(V23Gateway())
+            config=database_backend.config.model_copy(
+                update={"model_gateway": fixture_gateway(provider)}
             ),
-            transactions=SQLiteUnitOfWorkFactory(settings=settings, clock=clock),
+            transactions=database_backend.factory(clock=clock),
         )
         reopened = await (await successor.get_project(name="recruitment")).get_model(
             name="locators"
         )
         recovered = await reopened.resume_discovery(run_id=interrupted.id)
+        current = await reopened.get_discovery_history(run_id=interrupted.id)
         finish.set()
         with pytest.raises(StaleStateError):
             _ = await asyncio.wait_for(stale, timeout=5)
+        assert current.invocations == (original,)
+        assert not provider.requests
+        assert await reopened.get_discovery_history(run_id=interrupted.id) == current
         assert recovered.status is RunStatus.FAILED
         assert "unresolved" in recovered.failures[0].issue.message
         assert await reopened.get_discovery_run(run_id=recovered.id) == recovered
