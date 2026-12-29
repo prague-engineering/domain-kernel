@@ -74,7 +74,7 @@ class PillowException(BaseModel):
         affected = {key: items for key, items in findings.items() if items}
         authorized = (
             os.environ.get("GITHUB_ACTIONS") == "true"
-            and os.environ.get("DK_PR163_PILLOW") == _ADVISORY
+            and os.environ.get("DK_PR164_PILLOW") == _ADVISORY
             and os.environ.get("GITHUB_SHA") == revision
         )
         if (
