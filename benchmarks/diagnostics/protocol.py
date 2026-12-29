@@ -139,6 +139,7 @@ class Rule(Artifact):
     """Study decisions have no connection to ordinary discovery options."""
 
     critical_omissions: Labels
+    critical_reviewed_gaps: tuple[Text, ...]
     critical_errors: Labels
     checkpoint: Literal["automated handoff"]
     minimum_usable: Rate

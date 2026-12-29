@@ -27,6 +27,7 @@ from benchmarks.diagnostics.protocol import (
     Rule,
     Task,
 )
+from benchmarks.diagnostics.reconstruction import Link, Reconstruction
 from benchmarks.diagnostics.recording import Attempt, Conditions, Specification, Work
 from benchmarks.diagnostics.trace import (
     Arm,
@@ -55,12 +56,9 @@ class Method(Artifact):
         return fingerprint(json.dumps(self.probes, separators=(",", ":")).encode())
 
     def has_required(self, work: Work) -> bool:
-        """Require a response for each protected stage, in the assigned order."""
+        """Check pass identity and order. A failed edit can leave a real handoff."""
         stages = tuple(send.stage for send in work.final_attempts())
-        return (
-            work.finished_stages()
-            and tuple(stage for stage in stages if stage in self.required) == self.required
-        )
+        return tuple(stage for stage in stages if stage in self.required) == self.required
 
 
 class Methods(Artifact):
@@ -155,7 +153,8 @@ class Submission(Artifact):
         gaps = {
             a.observable
             for a, t in zip(answers, self.traces, strict=True)
-            if t.expected and (a.reviewed == () or a.reopened == ())
+            if (a.reviewed is not None and a.reviewed != t.expected)
+            or (a.reopened is not None and a.reopened != t.expected)
         }
         names = {a.observable for a in answers}
         if (
@@ -185,6 +184,8 @@ class Witness(Artifact):
     build: Digest
     inputs: Digest
     negative_probes: Digest
+    reconstruction: Reconstruction | None
+    links: tuple[Link, ...]
     effective_limits: Limits
     started_at: PositiveInt
     stopped_at: PositiveInt
@@ -196,26 +197,41 @@ class Witness(Artifact):
         self, *, plan: Protocol, item: Fixture, submission: Submission, authority: Authority
     ) -> bool:
         """Compare a submitted record to the independent host copy."""
-        clock = submission.clock
-        stop = self.started_at + (clock.stop_s if clock else 0)
         return (
             self.plan == plan.digest()
             and self.subject == plan.subject
             and self.build == plan.build
             and self.inputs == item.inputs
-            and self.effective_limits == submission.work.conditions.profile.limits
             and self.task_and_tools == plan.task_and_tools
+            and self.reconstruction is not None
+            and self.reconstruction.supports(
+                work=submission.work, traces=submission.traces, links=self.links
+            )
             and self.packet == submission.output_digest == submission.packet().digest()
-            and self.stopped_at == stop
             and self.negative_probes == item.negative_probes
             and self.submission == submission.digest()
             and authority.assignment_time
             <= self.started_at
-            <= stop
+            <= self.stopped_at
             <= submission.observed_at
             < authority.expires_at
-            and submission.work.elapsed_ns <= (stop - self.started_at) * 1_000_000_000
         )
+
+    def measurement_issues(self, submission: Submission) -> tuple[str, ...]:
+        """Do not erase a verified critical finding when work telemetry is incomplete."""
+        reasons: list[str] = []
+        duration = self.stopped_at - self.started_at
+        if (
+            submission.clock is None
+            or submission.clock.stop_s != duration
+            or submission.work.elapsed_ns > duration * 1_000_000_000
+        ):
+            reasons.append("unverified task duration")
+        if self.effective_limits != submission.work.conditions.profile.limits:
+            reasons.append("unverified effective limits")
+        if self.reconstruction and not self.reconstruction.complete:
+            reasons.append("incomplete SDK reconstruction")
+        return tuple(reasons)
 
 
 class Finding(Artifact):
@@ -491,6 +507,7 @@ class Study:
             work.binding_issues(
                 expected=conditions,
                 stages=method.stages,
+                reconstruction=receipt.reconstruction if receipt else None,
                 extraction_only=self.plan.scope == "extraction-only",
             )
         )
@@ -513,6 +530,7 @@ class Study:
         if not self._observed(task, item, method, submission):
             reasons.append("unrelated observations")
         attributable = not reasons
+        reasons.extend(receipt.measurement_issues(submission) if receipt else ())
         if not ordered:
             reasons.append("out of order or overlapping assignments")
         reasons.extend(submission.measurement_issues(conditions))
@@ -592,8 +610,6 @@ class Study:
     def _installed_path(submission: Submission) -> bool:
         """Verify the actual SDK path, including conditional discovery work."""
         work = submission.work
-        if work.terminal != "complete" or not work.finished_stages():
-            return False
         attempts = work.final_attempts()
         if any(_provider(a.stage) != a.spec.stage for a in attempts):
             return False
@@ -612,8 +628,15 @@ class Study:
             required = ("schema-compact-draft", "whole-graph")
             if stages not in (required, (*required, "targeted")):
                 return False
-            if any(t.grounded_gap is not targeted for t in submission.traces):
-                return False
+            for trace in submission.traces:
+                failed = any(
+                    row.stage == Stage.AUTOMATED and row.state == "failed" for row in trace.rows
+                )
+                if failed:
+                    if targeted or trace.grounded_gap is not None:
+                        return False
+                elif trace.grounded_gap is not targeted:
+                    return False
         return _receipts_match(submission)
 
 

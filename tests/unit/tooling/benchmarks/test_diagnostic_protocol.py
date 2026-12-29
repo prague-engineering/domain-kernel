@@ -75,6 +75,7 @@ def test_late_missing_backdated_changed_or_wrong_scope() -> None:
 @pytest.mark.parametrize(
     "omit",
     [
+        "critical_reviewed_gaps",
         "improvement",
         "noninferiority",
         "correction_s",

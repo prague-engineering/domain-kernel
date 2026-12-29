@@ -61,6 +61,7 @@ def rule() -> Rule:
         critical_errors=("reversal", "false payer"),
         critical_omissions=("holiday exception", "charge distinction"),
         checkpoint="automated handoff",
+        critical_reviewed_gaps=(),
         minimum_usable=0.8,
         improvement=0.1,
         noninferiority=0.05,

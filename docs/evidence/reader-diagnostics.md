@@ -192,6 +192,35 @@ adds `targeted`. The two edits share a provider schema and each needs its
 own returned response. Direct needs one `procurement_direct` send. Bind
 raw and edit readings to their SDK attempt identities. Preserve failures
 and missing receipts even if the terminal summary claims success.
+The installed harness checks unique direct IDs and counts proposals
+plus clarifications against its 128-item limit. Each compact edit has
+one attempt. A later successful draft never overwrites the first return.
+
+### Verify what reached review
+
+With separate input and reproduction rights, use
+[`reconstruct`](../../benchmarks/diagnostics/reconstruction.py) in a
+fresh workspace under host network denial. Pass the approved packet,
+authorized input root and the original work record. This check calls
+the installed paired harness with saved responses only. It has no live
+transport. It differs from `replay`, which only reads sealed rows.
+Reconstruction requires every SDK request in sequence, including
+the actual changing draft, grounded gaps and attempt number. It ignores
+only per-run identities and acquisition metadata. Missing returns,
+unexplained requests or different review inputs cannot earn credit.
+Keep a failed reconstruction as a limitation alongside the original.
+
+Have the independent host supply this reconstruction in the witness.
+For each nonempty canonical value in the first answer and automated
+handoff, an independent reader supplies a `Link` in trace, stage and
+value order. Use the complete corresponding meaning or clarification
+as the literal quote. Match the first answer against the original
+structured return and the handoff against the reconstructed proposals.
+An empty answer has no support link. These checks verify presence.
+Independent assessors must still judge the semantic mapping, source
+support, missing facts, ambiguity and negative probes. Withhold an
+unrepresentable projection. Recheck the authorized snapshot separately
+before reconstruction and preserve original and replayed records apart.
 
 Release only the neutral `Submission.packet()` and authorized reference
 material to each judge. Inspect free text for method disclosures first.
@@ -213,8 +242,15 @@ or costs. Keep clocks through confirmation, including waits. Record setup
 and training separately. Count contiguous correction intervals as one
 episode. An observed human change requires measured correction time.
 Withhold a grade for unrelated work. A separately verified veto survives
-missing costs. A critical omission at automated handoff still
-vetoes that method in the profile after a successful human correction.
+missing costs, incomplete delivery and missing effort measurements.
+A critical omission at automated handoff still vetoes that method in
+the profile after a successful human correction. A new reviewed or
+reopened discrepancy makes a family unusable. Apply the separately
+signed `critical_reviewed_gaps` list to those gaps. An empty list
+limits automatic omission vetoes to handoff. Preserve independently
+confirmed critical errors at any checkpoint. A changed canonical
+review or reopened value cannot silently earn credit for the expected
+answer. A semantic equivalent requires an independent canonical mark.
 Record direct minus compact for paired family utility and mean resource
 differences per assignment. Keep the veto, minimum usefulness, resource
 checks, practical margins and whole-interval equivalence checks separate.

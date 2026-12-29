@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import json
 from typing import TYPE_CHECKING
 
 import pytest
+from pydantic import JsonValue, TypeAdapter
 
-from benchmarks.diagnostics.freight import DIRECT, DRAFT, ISSUED, PARSED, REVIEW, exercise
+from benchmarks.diagnostics.freight import DIRECT, DRAFT, ISSUED, PARSED, REVIEW, exercise, packet
 from benchmarks.diagnostics.parity import Material, Passage, Question, Role
+from benchmarks.diagnostics.reconstruction import reconstruct
+from benchmarks.diagnostics.recording import Specification
 from benchmarks.diagnostics.trace import Stage
+from benchmarks.procurement_run import DirectDraft
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -55,6 +60,19 @@ async def test_two_installed_paths_and_reopened_result(tmp_path: Path) -> None:
     for result in (compact, direct):
         work = result.work
         assert material.matches(work, extraction_only=True)
+        folder = "direct" if work.arm == "direct" else "compact"
+        rebuilt = await reconstruct(
+            packet=packet(),
+            root=tmp_path / folder / "inputs",
+            workspace=tmp_path / (folder + "-replay"),
+            work=work,
+        )
+        assert rebuilt.matches(work)
+        assert rebuilt.complete
+        assert {p.meaning for p in rebuilt.terminal.proposals} == {
+            "Freight estimate USD 80",
+            "Final freight charge USD 95",
+        }
         assert work.finished_stages()
         assert work.terminal == "complete"
         assert work.total_tokens(output=False) == 0
@@ -102,7 +120,31 @@ async def test_observe_first_and_terminal_independently(
     assert (rows[Stage.AUTOMATED].state == "failed") == (mode in {"rejected", "bad-review"})
     assert (result.work.terminal == "incomplete") == (mode in {"rejected", "bad-review"})
 
+    if mode == "conflated":
+        first, check = result.work.attempts
+        assert check.raw is not None
+        rejected = check.raw.replace('["E1.1", "E1.2"]', '["E1.99"]')
+        assert rejected != check.raw
+        altered = check.model_copy(update={"raw": rejected})
+        assert altered.structured()
+        incomplete = await reconstruct(
+            packet=packet(),
+            root=tmp_path / mode / "inputs",
+            workspace=tmp_path / "replay-incomplete",
+            work=result.work.model_copy(update={"attempts": (first, altered)}),
+        )
+        assert not incomplete.complete
+        assert [p.meaning for p in incomplete.terminal.proposals] == ["Freight estimate USD 80"]
+
     if mode == "targeted":
+        rebuilt = await reconstruct(
+            packet=packet(),
+            root=tmp_path / mode / "inputs",
+            workspace=tmp_path / "replay-target",
+            work=result.work,
+        )
+        assert rebuilt.matches(result.work)
+        assert rebuilt.complete
         assert [send.stage for send in result.work.attempts] == [
             "schema-compact-draft",
             "whole-graph",
@@ -111,6 +153,20 @@ async def test_observe_first_and_terminal_independently(
         assert rows[Stage.AUTOMATED].outcome == "ok"
         assert rows[Stage.REPAIR].outcome == "changed"
         assert result.trace.grounded_gap is True
+        first, whole, last = result.work.attempts
+        assert whole.raw
+        reply = TypeAdapter(dict[str, JsonValue]).validate_json(whole.raw)
+        assert reply["checks"]
+        reply["checks"] = []
+        changed = whole.model_copy(update={"raw": json.dumps(reply)})
+        no_trigger = result.work.model_copy(update={"attempts": (first, changed, last)})
+        with pytest.raises(ValueError, match="attempts remain"):
+            _ = await reconstruct(
+                packet=packet(),
+                root=tmp_path / mode / "inputs",
+                workspace=tmp_path / "replay-no-gap",
+                work=no_trigger,
+            )
 
 
 @pytest.mark.parametrize("arm", ["open", "direct"])
@@ -148,3 +204,60 @@ async def test_recovered_draft_keeps_first_failure_and_later_review(tmp_path: Pa
     assert (workspace / "attempts.json").read_bytes() == result.work.model_dump_json().encode()
     assert result.terminal is not None
     assert (workspace / "terminal.json").read_bytes() == result.terminal.model_dump_json().encode()
+
+
+async def test_rebuild_refuses_a_detached_draft_or_extra_review_attempt(tmp_path: Path) -> None:
+    original = await exercise(workspace=tmp_path / "original", arm="open", mode="positive")
+    first, review = original.work.attempts
+    payload = TypeAdapter(dict[str, JsonValue]).validate_json(review.request_bytes)
+    context = payload["context_json"]
+    assert isinstance(context, str)
+    frame = TypeAdapter(dict[str, JsonValue]).validate_json(context)
+    frame["draft"] = {"concepts": [], "relationships": [], "questions": []}
+    payload["context_json"] = json.dumps(frame)
+    changed = review.model_copy(update={"request_bytes": json.dumps(payload)})
+    assert Specification.from_payload(changed.request_bytes) == review.spec
+    for name, calls in (("alternative", (first, changed)), ("extra", (first, review, review))):
+        work = original.work.model_copy(update={"attempts": calls})
+        with pytest.raises(ValueError, match=r"Different SDK request|attempts remain"):
+            _ = await reconstruct(
+                packet=packet(),
+                root=tmp_path / "original" / "inputs",
+                workspace=tmp_path / name,
+                work=work,
+            )
+
+
+async def test_rebuild_applies_the_unchanged_direct_limits(tmp_path: Path) -> None:
+    original = await exercise(workspace=tmp_path / "original", arm="direct", mode="positive")
+    (answer,) = original.work.attempts
+    assert answer.raw is not None
+    draft = DirectDraft.model_validate_json(answer.raw)
+    assert {p.id for p in draft.proposals} == {"estimate", "final"}
+    for name, change in (
+        ("at-limit", {"clarifications": ("unsure",) * 126}),
+        ("over", {"clarifications": ("unsure",) * 127}),
+        ("duplicate", {"proposals": (*draft.proposals, draft.proposals[0])}),
+    ):
+        modified = answer.model_copy(
+            update={"raw": draft.model_copy(update=change).model_dump_json()}
+        )
+        work = original.work.model_copy(update={"attempts": (modified,)})
+        if name == "at-limit":
+            assert modified.structured()
+            rebuilt = await reconstruct(
+                packet=packet(),
+                root=tmp_path / "original" / "inputs",
+                workspace=tmp_path / name,
+                work=work,
+            )
+            assert rebuilt.complete
+        else:
+            assert not modified.structured()
+            with pytest.raises(ValueError, match="frozen schema"):
+                _ = await reconstruct(
+                    packet=packet(),
+                    root=tmp_path / "original" / "inputs",
+                    workspace=tmp_path / name,
+                    work=work,
+                )

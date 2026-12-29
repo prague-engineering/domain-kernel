@@ -164,7 +164,12 @@ def test_a_missing_required_observation_cannot_be_outvoted_by_successes() -> Non
     )
     assert result.missing == ("0",)
     assert result.minimum_met is None
-    assert ORDINARY.model_copy(update={"reviewed_gaps": ("Holiday Exception ",)}).veto(rule())
+    late = ORDINARY.model_copy(update={"reviewed_gaps": ("Holiday Exception ",)})
+    assert not late.veto(rule())
+    both = rule().model_copy(update={"critical_reviewed_gaps": ("holiday exception",)})
+    assert late.veto(both)
+    assert CRITICAL.veto(both)
+    assert not rows[1].model_copy(update={"grade": late}).usable(rule())
 
 
 def test_measure_resource_increases_and_require_the_full_band() -> None:

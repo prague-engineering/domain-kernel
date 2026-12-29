@@ -3,20 +3,22 @@
 import json
 from dataclasses import asdict, dataclass, field
 from time import monotonic_ns
-from typing import TYPE_CHECKING, Literal, Self, override
+from typing import TYPE_CHECKING, Literal, Protocol, Self, override
 
 from pydantic import BaseModel, JsonValue, NonNegativeInt, PositiveInt, TypeAdapter
 
 from benchmarks.diagnostics.protocol import Limits, Profile
 from benchmarks.diagnostics.trace import Arm, Artifact, Digest, Text, fingerprint
-from benchmarks.procurement_run import DirectDraft
+from benchmarks.procurement_run import REVIEW_CAP, DirectDraft
 from domain_kernel import ModelGateway, ModelRequest, ModelResponse
+from domain_kernel.discovery.application.errors.inference_error import InferenceError
 from domain_kernel.discovery.application.errors.truncated_response_error import (
     TruncatedResponseError,
 )
 from domain_kernel.discovery.application.protocols.schema_discovery_gateway import (
     SchemaDiscoveryGateway,
 )
+from domain_kernel.discovery.application.schemas.compact.draft import _Draft
 from domain_kernel.discovery.application.schemas.compact.orientation import _Orientation
 from domain_kernel.discovery.application.schemas.compact.span_draft import _SpanDraft
 from domain_kernel.discovery.application.schemas.compact.span_repair import _SpanRepair
@@ -56,15 +58,16 @@ def normalize_inputs(inputs: JsonValue) -> None:
                             _stable_source(processing.get("source"))
 
 
-def _template(payload: str) -> str:
+def request_digest(payload: str, *, static: bool) -> str:
     """Pin fixed SDK context, source roles, citation locations and limits alongside text."""
     data = _OBJECT.validate_json(payload)
     for key in ("scope", "request_id"):
         _ = data.pop(key, None)
     context = data.pop("context_json", None)
     frame = _OBJECT.validate_json(context) if isinstance(context, str) else {}
-    _ = frame.pop("attempt", None)
-    if frame.get("review_pass") in ("whole-graph", "targeted"):
+    if static:
+        _ = frame.pop("attempt", None)
+    if static and frame.get("review_pass") in ("whole-graph", "targeted"):
         _ = frame.pop("draft", None)
         if frame.get("review_pass") == "targeted":
             _ = frame.pop("grounded_gaps", None)
@@ -113,7 +116,7 @@ class Specification(Artifact):
             instructions=fingerprint(request.instructions.encode()),
             response_schema=fingerprint(request.response_schema_json.encode()),
             groups=tuple(fingerprint(i.text.encode()) for i in request.inputs),
-            template=_template(payload),
+            template=request_digest(payload, static=True),
         )
 
     @classmethod
@@ -152,11 +155,23 @@ class Attempt(Artifact):
             and self.request_id == request.request_id
             and self.spec == recorded
             and self.stage == frame.get("review_pass", recorded.stage)
+            and (frame.get("attempt") is None or type(frame["attempt"]) is int)
             and self.sdk_attempt == frame.get("attempt")
             and (not recorded.stage.startswith("schema-compact-") or self.sdk_attempt is not None)
             and (self.status != "returned" or (bool(self.raw) and self.model == expected_model))
             and (self.model is None or self.model == expected_model)
         )
+
+    def exchange(self) -> str:
+        """Pin the ordered full request and actual reply for independent SDK reconstruction."""
+        values = (
+            self.sequence,
+            request_digest(self.request_bytes, static=False),
+            self.status,
+            self.model,
+            self.raw,
+        )
+        return fingerprint(json.dumps(values, separators=(",", ":")).encode())
 
     def structured(self) -> bool:
         """Use the installed reader's structural contracts without rerunning inference."""
@@ -165,16 +180,30 @@ class Attempt(Artifact):
         try:
             match self.spec.stage:
                 case "schema-compact-orientation":
-                    _ = _Orientation.model_validate_json(self.raw)
+                    overview = _Orientation.model_validate_json(self.raw)
+                    request = _Envelope.model_validate_json(self.request_bytes, strict=True)
+                    frame = _OBJECT.validate_json(request.context_json or "{}")
+                    scope = frame.get("question_scope")
+                    if not isinstance(scope, dict) or not _orientation_matches(
+                        overview, scope, len(request.inputs)
+                    ):
+                        return False
                 case "schema-compact-draft":
-                    _ = _SpanDraft.model_validate_json(self.raw)
+                    draft = _SpanDraft.model_validate_json(self.raw)
+                    _Draft.require_distinct(entries=draft.entries(), maximum=REVIEW_CAP)
+                    if draft.unresolved_facets:
+                        return False
                 case "schema-compact-repair":
                     _ = _SpanRepair.model_validate_json(self.raw)
                 case "procurement_direct":
-                    _ = DirectDraft.model_validate_json(self.raw)
+                    direct = DirectDraft.model_validate_json(self.raw)
+                    if len(direct.proposals) + len(direct.clarifications) > REVIEW_CAP or len(
+                        {p.id for p in direct.proposals}
+                    ) != len(direct.proposals):
+                        return False
                 case _:
                     _ = _OBJECT.validate_json(self.raw)
-        except ValueError:
+        except (ValueError, InferenceError):
             return False
         return True
 
@@ -182,6 +211,16 @@ class Attempt(Artifact):
     def identity(self) -> str:
         """Distinguish repeated sends of the same request."""
         return f"{self.sequence}/{fingerprint(self.request_bytes.encode())}"
+
+
+def _orientation_matches(overview: _Orientation, scope: dict[str, JsonValue], count: int) -> bool:
+    """Check original questions and citation ranges before admitting a selection."""
+    return (
+        len(overview.focus) == len(scope)
+        and {row.question_id for row in overview.focus} == scope.keys()
+        and all(1 <= n <= count for row in overview.focus for n in row.passages)
+        and all(1 <= n <= count for item in overview.entries for n in item.citations)
+    )
 
 
 def envelope(request: ModelRequest) -> str:
@@ -265,6 +304,12 @@ class Conditions(Artifact):
     work: Literal["cold", "reused"]
 
 
+class _Replayed(Protocol):
+    """Match this assignment against the host's independently rebuilt exchanges."""
+
+    def matches(self, work: "Work") -> bool: ...
+
+
 class Work(Artifact):
     """Record all transport activity including selection. Unknown is never measured zero."""
 
@@ -291,7 +336,12 @@ class Work(Artifact):
         return total
 
     def binding_issues(
-        self, *, expected: Conditions, stages: tuple[Specification, ...], extraction_only: bool
+        self,
+        *,
+        expected: Conditions,
+        stages: tuple[Specification, ...],
+        extraction_only: bool,
+        reconstruction: _Replayed | None = None,
     ) -> tuple[str, ...]:
         """Check the assignment, stage sequence and the independently tracked transport."""
         issues: list[str] = []
@@ -308,6 +358,10 @@ class Work(Artifact):
             issues.append("changed request or model")
         if not self.ordered(stages):
             issues.append("missing or reordered attempt")
+        if any(
+            s.stage.startswith("schema-compact-") or s.stage == "procurement_direct" for s in stages
+        ) and (reconstruction is None or not reconstruction.matches(self)):
+            issues.append("missing or different SDK reconstruction")
         return tuple(issues)
 
     def consumption_issues(self, expected: Conditions) -> tuple[str, ...]:
@@ -328,11 +382,19 @@ class Work(Artifact):
         return tuple(issues)
 
     def audit(
-        self, *, expected: Conditions, stages: tuple[Specification, ...], extraction_only: bool
+        self,
+        *,
+        expected: Conditions,
+        stages: tuple[Specification, ...],
+        extraction_only: bool,
+        reconstruction: _Replayed | None = None,
     ) -> tuple[str, ...]:
         """Reconcile both identity and consumption for a single task."""
         return self.binding_issues(
-            expected=expected, stages=stages, extraction_only=extraction_only
+            expected=expected,
+            stages=stages,
+            extraction_only=extraction_only,
+            reconstruction=reconstruction,
         ) + self.consumption_issues(expected)
 
     def final_attempts(self) -> tuple[Attempt, ...]:
@@ -377,13 +439,18 @@ class Work(Artifact):
         """Each serial stage starts at one. Retries must be contiguous and in order."""
         previous = -1
         count = 0
-        for send in self.attempts:
+        for index, send in enumerate(self.attempts):
             if send.spec not in stages:
                 return False
             position = stages.index(send.spec)
             if position < previous:
                 return False
             count = count + 1 if previous == position else 1
+            if count > 1 and (
+                send.stage in ("whole-graph", "targeted", "procurement_direct")
+                or self.attempts[index - 1].structured()
+            ):
+                return False
             if (send.sdk_attempt or 1) != count:
                 return False
             previous = position

@@ -3,321 +3,37 @@
 import json
 
 import pytest
+from pydantic import JsonValue, TypeAdapter
 
-from benchmarks.diagnostics.grading import Assessment, Clock, Vote
-from benchmarks.diagnostics.parity import Material, Passage, Question, Role
-from benchmarks.diagnostics.protocol import Task
-from benchmarks.diagnostics.recording import Attempt, Conditions, Specification, Work
-from benchmarks.diagnostics.study import Method, Methods, Study, Submission, Witness
-from benchmarks.diagnostics.trace import Key, Reading, Stage, Trace, fingerprint
-from tests.support.diagnostic import PIN, authority, plan, register
-
-DRAFT = "schema-compact-draft"
-DIRECT = "procurement_direct"
-MATERIAL = Material(
-    variant="one",
-    purpose="check charges",
-    as_of="2026-01-01",
-    questions=(Question(id="question", text="When is the amount due?"),),
-    roles=(
-        Role(
-            role="observed_practice",
-            publisher="store",
-            effective_from=None,
-            effective_until=None,
-            supersedes=None,
-        ),
-    ),
-    passages=(
-        Passage(
-            parsed=fingerprint(b"due by Friday"),
-            issued=fingerprint(b"[E1.1] due by Friday"),
-            citations=fingerprint(b'{"evidence": [{"locator": "cell A1"}], "is_table": false}'),
-        ),
-    ),
+from benchmarks.diagnostics.recording import Specification
+from benchmarks.diagnostics.study import Methods, Study, Submission
+from benchmarks.diagnostics.trace import Stage, Trace
+from benchmarks.procurement_run import DirectDraft
+from benchmarks.procurement_score import Blind
+from domain_kernel.discovery.application.schemas.compact.span_draft import _SpanDraft
+from tests.support.diagnostic import PIN
+from tests.support.diagnostic_records import (
+    DIRECT,
+    DRAFT,
+    FACTS,
+    MATERIAL,
+    observed_witness,
+    scripted_attempt,
+    simulated_study,
+    simulated_submission,
 )
 
 
-def _send(stage: str, position: int) -> Attempt:
-    repair = stage in ("whole-graph", "targeted")
-    direct = stage == DIRECT
-    context: dict[str, object] = {
-        "purpose": "check charges",
-        "as_of": "2026-01-01",
-        "source_context": [{"role": "observed_practice", "publisher": "store"}],
-    }
-    if not direct:
-        context.update({"attempt": 1, "question_scope": {"question": "When is the amount due?"}})
-    if not repair:
-        context["competency_questions"] = [{"id": "question", "text": "When is the amount due?"}]
-    else:
-        context["review_pass"] = stage
-        context["question_targets"] = [
-            {"facet_id": 1, "question_id": "question", "text": "When is the amount due?"}
-        ]
-    if stage == "targeted":
-        context["grounded_gaps"] = [{"question_id": "question"}]
-    if stage == DRAFT:
-        context["original_passages"] = [1]
-    payload = json.dumps(
-        {
-            "request_id": stage,
-            "provider_stage": "schema-compact-repair" if repair else stage,
-            "context_json": json.dumps(context),
-            "timeout_seconds": 600.0,
-            "response_schema_json": "{}",
-            "instructions": "answer",
-            "discovery_output_bytes": None if direct else 524288,
-            "inputs": [
-                {
-                    "evidence": [{"locator": "cell A1"}],
-                    "is_table": False,
-                    "text": "due by Friday" if direct else "[E1.1] due by Friday",
-                }
-            ],
-        }
-    )
-    raw = '{"concepts":[],"relationships":[],"questions":[],"unresolved_facets":[]}'
-    if repair:
-        raw = (
-            '{"drop":[],"upsert":{"concepts":[],"relationships":[],"questions":[]},'
-            '"checks":[],"label_edits":[],"label_flags":[]}'
-        )
-    elif direct:
-        raw = '{"proposals":[],"clarifications":[]}'
-    return Attempt(
-        sequence=position,
-        request_id=stage,
-        sdk_attempt=None if direct else 1,
-        request_bytes=payload,
-        spec=Specification.from_payload(payload),
-        stage=stage,
-        elapsed_ns=1,
-        status="returned",
-        raw=raw,
-        model="model/a",
-        provider_receipt=stage,
-        input_tokens=0,
-        output_tokens=0,
-    )
-
-
-def _sends(task: Task, *, targeted: bool) -> tuple[Attempt, ...]:
-    if task.arm == "direct":
-        return (_send(DIRECT, 1),)
-    ordinary = (_send(DRAFT, 1), _send("whole-graph", 2))
-    return (*ordinary, _send("targeted", 3)) if targeted else ordinary
-
-
-def _trace(
-    task: Task,
-    observable: str = "holiday exception",
-    *,
-    missing: str | None = None,
-    targeted: bool = False,
-) -> Trace:
-    key = Key(
-        family="mortgage",
-        variant="one",
-        source=PIN,
-        parser=PIN,
-        capture=PIN,
-        question="question",
-        arm=task.arm,
-        profile=task.profile,
-        run=task.blind_id,
-        observable=observable,
-        origin="synthetic",
-    )
-    absent: tuple[Stage, ...] = (
-        (Stage.REPAIR,)
-        if task.arm == "open"
-        else (Stage.ADMITTED, Stage.RECONCILED, Stage.AUTOMATED, Stage.REPAIR)
-    )
-    sends = _sends(task, targeted=targeted)
-    receipts = {
-        stage: send.identity
-        for stage, send in zip((Stage.RAW, Stage.AUTOMATED, Stage.REPAIR), sends, strict=False)
-    }
-    if targeted and task.arm == "open":
-        absent = ()
-    readings = {
-        stage: Reading(
-            value=("defer",), evidence="original term", elapsed_ns=1, receipt=receipts.get(stage)
-        )
-        for stage in Stage
-        if stage not in absent
-    }
-    if missing == observable:
-        checkpoint = Stage.RECONCILED if task.arm == "open" else Stage.NORMALIZED
-        readings[checkpoint] = Reading(
-            value=(), evidence="absent in automated output", elapsed_ns=1
-        )
-    return Trace.collect(
-        key=key,
-        expected=("defer",),
-        readings=readings,
-        grounded_gap=targeted if task.arm == "open" else None,
-    )
-
-
-def _study() -> Study:
-    host = authority()
-    original = plan()
-    methods = Methods(
-        materials=(MATERIAL,),
-        items=tuple(
-            Method(
-                variant="one",
-                arm=task.arm,
-                stages=tuple(send.spec for send in _sends(task, targeted=True)),
-                required=tuple(send.stage for send in _sends(task, targeted=False)),
-                negative_probes=PIN,
-                probes=tuple(
-                    ("question", name, _trace(task, name).expected_digest())
-                    for name in ("holiday exception", "minor note")
-                ),
-            )
-            for task in original.tasks[:2]
-        ),
-    )
-    fixture = (
-        register()
-        .entries[0]
-        .model_copy(
-            update={
-                "expectations": methods.items[0].expectation_pin(),
-                "questions": MATERIAL.question_pin(),
-                "inputs": MATERIAL.digest(),
-            }
-        )
-    )
-    current = register().model_copy(update={"entries": (fixture,)})
-    updated = original.model_copy(
-        update={"methods": methods.digest(), "register_digest": current.digest()}
-    )
-    release = tuple(
-        approval.model_copy(update={"plan": updated.digest()}) for approval in host.released
-    )
-    return Study(
-        plan=updated,
-        authority=host.model_copy(
-            update={
-                "released": release,
-                "m11_protocol": updated.digest(),
-                "m06_register": current.digest(),
-            }
-        ),
-        approvals=release,
-        register=current,
-        methods=methods,
-    )
-
-
-def _submission(
-    task: Task, order: int, *, missing: str | None = None, targeted: bool = False
-) -> Submission:
-    traces = tuple(
-        _trace(task, name, missing=missing, targeted=targeted)
-        for name in ("holiday exception", "minor note")
-    )
-    profile = next(profile for profile in plan().profiles if profile.name == task.profile)
-    observed = Conditions(
-        profile=profile,
-        evidence=PIN,
-        questions=MATERIAL.question_pin(),
-        schema_meaning=PIN,
-        retrieval=PIN,
-        order=order,
-        work="cold",
-    )
-    sends = _sends(task, targeted=targeted)
-    work = Work(
-        arm=task.arm,
-        conditions=observed,
-        attempts=sends,
-        transport_identities=tuple(send.identity for send in sends),
-        effective_output_limits=(8192,) * len(sends),
-        cost_micro_usd=0,
-        context_tokens=42,
-        elapsed_ns=len(sends),
-        terminal="complete",
-        reason="observed",
-    )
-    assessment = Assessment(
-        omitted=(missing,) if missing else (),
-        critical=(),
-        integrity_regression=False,
-        unsupported_consequential=False,
-        reviewed_gaps=(),
-        failed_probes=(),
-        unsupported=(),
-    )
-    votes = tuple(
-        Vote(
-            reviewer=name,
-            blind_id=task.blind_id,
-            output_digest=PIN,
-            sealed_at=25,
-            arm_access_at=None,
-            peer_access_at=None,
-            assessment=assessment,
-            rationale="supported",
-        )
-        for name in ("judge1", "judge2")
-    )
-    clock = Clock(
-        setup_s=0,
-        training_s=0,
-        intervals=(("correction", 0, 3), ("confirmation", 3, 4)),
-        end="confirmed",
-        stop_s=4,
-    )
-    row = Submission(
-        blind_id=task.blind_id,
-        observed_at=4 * order + 6,
-        output_digest=PIN,
-        work=work,
-        traces=traces,
-        clock=clock,
-        initial=(),
-        resolution=None,
-    )
-    row = row.model_copy(update={"output_digest": row.packet().digest()})
-    return row.model_copy(
-        update={
-            "initial": tuple(
-                v.model_copy(update={"output_digest": row.evidence_digest()}) for v in votes
-            )
-        }
-    )
-
-
-def _witness(study: Study, row: Submission) -> Witness:
-    return Witness(
-        blind_id=row.blind_id,
-        plan=study.plan.digest(),
-        started_at=4 * row.work.conditions.order,
-        stopped_at=4 * row.work.conditions.order + 4,
-        effective_limits=row.work.conditions.profile.limits,
-        task_and_tools=PIN,
-        packet=row.packet().digest(),
-        subject=PIN,
-        build=PIN,
-        inputs=MATERIAL.digest(),
-        negative_probes=PIN,
-        submission=row.digest(),
-    )
-
-
 def test_close_ledger_by_profile_and_withhold_incomplete_assignments() -> None:
-    study = _study()
+    study = simulated_study()
     study.preflight(at=4)
     for at in (3, 100):
         with pytest.raises(PermissionError, match="session"):
             study.preflight(at=at)
-    submissions = tuple(_submission(task, order) for order, task in enumerate(study.plan.tasks, 1))
-    witnesses = tuple(_witness(study, row) for row in submissions)
+    submissions = tuple(
+        simulated_submission(task, order) for order, task in enumerate(study.plan.tasks, 1)
+    )
+    witnesses = tuple(observed_witness(study, row) for row in submissions)
     hosted, local = study.reconcile(submissions, witnesses=witnesses)
     assert hosted.origin == local.origin == "synthetic"
     assert hosted.protocol == local.protocol == study.plan.digest()
@@ -346,9 +62,9 @@ def test_close_ledger_by_profile_and_withhold_incomplete_assignments() -> None:
 
 
 def test_stale_evidence_and_unmatched_receipts_withhold_credit() -> None:
-    study = _study()
-    original = _submission(study.plan.tasks[0], 1)
-    receipt = _witness(study, original)
+    study = simulated_study()
+    original = simulated_submission(study.plan.tasks[0], 1)
+    receipt = observed_witness(study, original)
     for change in (
         {"subject": "2" * 64},
         {"build": "2" * 64},
@@ -379,13 +95,13 @@ def test_stale_evidence_and_unmatched_receipts_withhold_credit() -> None:
         {"output_digest": "4" * 64},
     ):
         changed = original.model_copy(update=changes)
-        rows = study.reconcile((changed,), witnesses=(_witness(study, changed),))
+        rows = study.reconcile((changed,), witnesses=(observed_witness(study, changed),))
         assert rows[0].findings[0].delivery.grade is None
         assert rows[0].compact.minimum_met is None
 
 
 def test_a_sealed_method_cannot_change_independent_questions() -> None:
-    study = _study()
+    study = simulated_study()
     left, right = study.methods.items
     methods = Methods(
         materials=(MATERIAL,),
@@ -411,11 +127,12 @@ def test_a_sealed_method_cannot_change_independent_questions() -> None:
 
 @pytest.mark.parametrize("missing", ["holiday exception", "minor note"])
 def test_corrected_omission_in_both_profiles_uses_the_precommitted_veto(missing: str) -> None:
-    study = _study()
+    study = simulated_study()
     cases = tuple(
-        _submission(task, order, missing=missing) for order, task in enumerate(study.plan.tasks, 1)
+        simulated_submission(task, order, missing=missing)
+        for order, task in enumerate(study.plan.tasks, 1)
     )
-    independent = tuple(_witness(study, row) for row in cases)
+    independent = tuple(observed_witness(study, row) for row in cases)
     for result in study.reconcile(cases, witnesses=independent):
         for arm in (result.direct, result.compact):
             assert bool(arm.vetoed) == (missing == "holiday exception")
@@ -427,20 +144,20 @@ def test_corrected_omission_in_both_profiles_uses_the_precommitted_veto(missing:
         assert "arm" not in packet.model_dump_json()
         omitted = next(a for a in packet.answers if a.observable == missing)
         assert omitted.handoff == ()
-        assert omitted.reviewed == omitted.reopened == ("defer",)
+        assert omitted.reviewed == omitted.reopened == (FACTS[missing],)
         assert {vote.reviewer for vote in row.initial} == {"judge1", "judge2"}
 
 
 def test_contradictory_votes_even_with_new_seals_are_unresolved() -> None:
-    study = _study()
-    row = _submission(study.plan.tasks[0], 1, missing="holiday exception")
+    study = simulated_study()
+    row = simulated_submission(study.plan.tasks[0], 1, missing="holiday exception")
     for labels in ((), ("Holiday exception ",), ("minor note",)):
         initial = tuple(
             v.model_copy(update={"assessment": v.assessment.model_copy(update={"omitted": labels})})
             for v in row.initial
         )
         changed = row.model_copy(update={"initial": initial})
-        report = study.reconcile((changed,), witnesses=(_witness(study, changed),))[0]
+        report = study.reconcile((changed,), witnesses=(observed_witness(study, changed),))[0]
         assert report.compact.minimum_met is None
         assert report.findings[0].delivery.grade is None
 
@@ -460,8 +177,8 @@ def _regrade(row: Submission) -> Submission:
 
 @pytest.mark.parametrize("defect", ["elapsed", "correction", "family", "arm"])
 def test_corrupt_fresh_record_cannot_grant_credit_or_misattribute_veto(defect: str) -> None:
-    study = _study()
-    original = _submission(
+    study = simulated_study()
+    original = simulated_submission(
         study.plan.tasks[0],
         1,
         missing="minor note" if defect in ("elapsed", "correction") else "holiday exception",
@@ -502,7 +219,7 @@ def test_corrupt_fresh_record_cannot_grant_credit_or_misattribute_veto(defect: s
     else:
         row = original.model_copy(update={"work": w.model_copy(update={"arm": "direct"})})
     fresh = Submission.model_validate_json(_regrade(row).model_dump_json())
-    report = study.reconcile((fresh,), witnesses=(_witness(study, fresh),))[0]
+    report = study.reconcile((fresh,), witnesses=(observed_witness(study, fresh),))[0]
     assert report.compact.minimum_met is None
     assert not report.compact.vetoed
     assert not report.compact.usable
@@ -514,9 +231,9 @@ def test_corrupt_fresh_record_cannot_grant_credit_or_misattribute_veto(defect: s
 def test_failed_final_pass_cannot_hide_behind_a_shared_provider_stage(
     stage: str, status: str
 ) -> None:
-    study = _study()
-    original = _submission(study.plan.tasks[0], 1, targeted=True)
-    valid = study.reconcile((original,), witnesses=(_witness(study, original),))[0]
+    study = simulated_study()
+    original = simulated_submission(study.plan.tasks[0], 1, targeted=True)
+    valid = study.reconcile((original,), witnesses=(observed_witness(study, original),))[0]
     assert valid.compact.usable == ("mortgage",)
     calls = tuple(
         call.model_copy(update={"status": status, "raw": "{"}) if call.stage == stage else call
@@ -524,7 +241,7 @@ def test_failed_final_pass_cannot_hide_behind_a_shared_provider_stage(
     )
     work = original.work.model_copy(update={"attempts": calls})
     row = _regrade(original.model_copy(update={"work": work}))
-    report = study.reconcile((row,), witnesses=(_witness(study, row),))[0]
+    report = study.reconcile((row,), witnesses=(observed_witness(study, row),))[0]
     assert not report.compact.usable
     assert "missing installed path or unmatched repair" in report.findings[0].limitations
     assert "incomplete assignment" in report.findings[0].limitations
@@ -532,13 +249,13 @@ def test_failed_final_pass_cannot_hide_behind_a_shared_provider_stage(
 
 
 def test_conditional_repair_requires_its_own_receipt_and_positive_trigger() -> None:
-    study = _study()
+    study = simulated_study()
     task = study.plan.tasks[0]
-    with_gap = _submission(task, 1, targeted=True)
-    without = _submission(task, 1)
+    with_gap = simulated_submission(task, 1, targeted=True)
+    without = simulated_submission(task, 1)
     for left, right in ((with_gap, without), (without, with_gap)):
         row = _regrade(left.model_copy(update={"work": right.work}))
-        report = study.reconcile((row,), witnesses=(_witness(study, row),))[0]
+        report = study.reconcile((row,), witnesses=(observed_witness(study, row),))[0]
         assert "missing installed path or unmatched repair" in report.findings[0].limitations
         assert not report.compact.usable
     original = with_gap.traces[0]
@@ -559,18 +276,20 @@ def test_conditional_repair_requires_its_own_receipt_and_positive_trigger() -> N
         }
     )
     row = _regrade(with_gap.model_copy(update={"traces": (wrong, *with_gap.traces[1:])}))
-    assert not study.reconcile((row,), witnesses=(_witness(study, row),))[0].compact.usable
+    assert not study.reconcile((row,), witnesses=(observed_witness(study, row),))[0].compact.usable
 
 
 @pytest.mark.parametrize("start", [5, 4])
 def test_host_times_must_confirm_signed_serial_order(start: int) -> None:
-    study = _study()
-    first, second = (_submission(task, i) for i, task in enumerate(study.plan.tasks[:2], 1))
-    first_receipt = _witness(study, first)
-    second_receipt = _witness(study, second)
+    study = simulated_study()
+    first, second = (
+        simulated_submission(task, i) for i, task in enumerate(study.plan.tasks[:2], 1)
+    )
+    first_receipt = observed_witness(study, first)
+    second_receipt = observed_witness(study, second)
     if start == first_receipt.started_at:
         first = _regrade(first.model_copy(update={"observed_at": 13}))
-        first_receipt = _witness(study, first).model_copy(
+        first_receipt = observed_witness(study, first).model_copy(
             update={"started_at": 8, "stopped_at": 12}
         )
     second_receipt = second_receipt.model_copy(
@@ -582,14 +301,14 @@ def test_host_times_must_confirm_signed_serial_order(start: int) -> None:
 
 
 def test_confirmed_critical_veto_survives_unknown_cost() -> None:
-    study = _study()
-    original = _submission(study.plan.tasks[0], 1, missing="holiday exception")
+    study = simulated_study()
+    original = simulated_submission(study.plan.tasks[0], 1, missing="holiday exception")
     row = _regrade(
         original.model_copy(
             update={"work": original.work.model_copy(update={"cost_micro_usd": None})}
         )
     )
-    report = study.reconcile((row,), witnesses=(_witness(study, row),))[0]
+    report = study.reconcile((row,), witnesses=(observed_witness(study, row),))[0]
     assert report.compact.vetoed == (row.blind_id,)
     assert report.compact.minimum_met is False
     assert report.compact.missing == (row.blind_id,)
@@ -606,9 +325,10 @@ def test_confirmed_critical_veto_survives_unknown_cost() -> None:
     ],
 )
 def test_common_inputs_prevent_independently_resealed_method_drift(before: str, after: str) -> None:
-    study = _study()
+    study = simulated_study()
     for order, task in enumerate(study.plan.tasks[:2], 1):
-        work = _submission(task, order).work
+        row = simulated_submission(task, order)
+        work = row.work
         for i, send in enumerate(work.attempts):
             payload = send.request_bytes.replace(before, after)
             assert payload != send.request_bytes
@@ -619,8 +339,11 @@ def test_common_inputs_prevent_independently_resealed_method_drift(before: str, 
             changed = work.model_copy(
                 update={"attempts": calls, "transport_identities": tuple(c.identity for c in calls)}
             )
-            assert not changed.binding_issues(
-                expected=work.conditions, stages=tuple(c.spec for c in calls), extraction_only=True
+            assert "missing or different SDK reconstruction" in changed.binding_issues(
+                expected=work.conditions,
+                stages=tuple(c.spec for c in calls),
+                extraction_only=True,
+                reconstruction=observed_witness(study, row).reconstruction,
             )
             assert not MATERIAL.matches(changed, extraction_only=True)
             assert not MATERIAL.matches(changed, extraction_only=False)
@@ -630,8 +353,8 @@ def test_common_inputs_prevent_independently_resealed_method_drift(before: str, 
 def test_small_observed_usage_does_not_certify_effective_deadlines_or_bytes(
     before: str, after: str
 ) -> None:
-    study = _study()
-    row = _submission(study.plan.tasks[0], 1)
+    study = simulated_study()
+    row = simulated_submission(study.plan.tasks[0], 1)
     work = row.work
     first, review = work.attempts
     payload = review.request_bytes.replace(before, after)
@@ -646,10 +369,16 @@ def test_small_observed_usage_does_not_certify_effective_deadlines_or_bytes(
         }
     )
     issues = changed.audit(
-        expected=work.conditions, stages=(first.spec, altered.spec), extraction_only=True
+        expected=work.conditions,
+        stages=(first.spec, altered.spec),
+        extraction_only=True,
+        reconstruction=observed_witness(study, row).reconstruction,
     )
-    assert issues == ("unverified or conflicting per-send allowance",)
-    receipt = _witness(study, row)
+    assert issues == (
+        "missing or different SDK reconstruction",
+        "unverified or conflicting per-send allowance",
+    )
+    receipt = observed_witness(study, row)
     mismatch = receipt.model_copy(
         update={"effective_limits": receipt.effective_limits.model_copy(update={"output_bytes": 8})}
     )
@@ -658,16 +387,259 @@ def test_small_observed_usage_does_not_certify_effective_deadlines_or_bytes(
 
 @pytest.mark.parametrize("stage", [DRAFT, "whole-graph", "targeted", DIRECT])
 def test_valid_json_with_no_required_fields_cannot_override_a_failed_response(stage: str) -> None:
-    study = _study()
+    study = simulated_study()
     index = int(stage == DIRECT)
-    row = _submission(study.plan.tasks[index], index + 1, targeted=True)
+    row = simulated_submission(study.plan.tasks[index], index + 1, targeted=True)
     calls = tuple(
         call.model_copy(update={"raw": "{}"}) if call.stage == stage else call
         for call in row.work.attempts
     )
     work = row.work.model_copy(update={"attempts": calls})
     fresh = _regrade(row.model_copy(update={"work": work}))
-    report = study.reconcile((fresh,), witnesses=(_witness(study, fresh),))[0]
+    report = study.reconcile((fresh,), witnesses=(observed_witness(study, fresh),))[0]
     assert not report.findings[index].delivery.complete
     assert not report.findings[index].delivery.grade
     assert report.findings[index].delivery.failed
+
+
+@pytest.mark.parametrize("stage", [Stage.REVIEWED, Stage.REOPENED])
+def test_unresolved_final_discrepancy_cannot_be_graded_usable(stage: Stage) -> None:
+    study = simulated_study()
+    original = simulated_submission(study.plan.tasks[1], 2)
+    first, second = original.traces
+    changed = Trace.collect(
+        key=first.key,
+        expected=first.expected,
+        readings={
+            r.stage: r.reading.model_copy(update={"value": ("collect immediately",)})
+            if r.stage == stage
+            else r.reading
+            for r in first.rows
+            if r.reading
+        },
+    )
+    row = _regrade(original.model_copy(update={"traces": (changed, second)}))
+    report = study.reconcile((row,), witnesses=(observed_witness(study, row),))[0]
+    assert not report.direct.usable
+    assert report.direct.minimum_met is not True
+
+
+def test_incomplete_execution_preserves_a_witnessed_veto() -> None:
+    study = simulated_study()
+    original = simulated_submission(study.plan.tasks[0], 1, missing="holiday exception")
+    row = _regrade(
+        original.model_copy(
+            update={"work": original.work.model_copy(update={"terminal": "incomplete"})}
+        )
+    )
+    report = study.reconcile((row,), witnesses=(observed_witness(study, row),))[0]
+    assert report.compact.vetoed == (row.blind_id,)
+    assert report.compact.minimum_met is False
+    assert not report.compact.usable
+
+
+def test_installed_review_has_no_retry_even_when_measured() -> None:
+    study = simulated_study()
+    work = simulated_submission(study.plan.tasks[0], 1).work
+    first, second = work.attempts
+    payload = second.request_bytes.replace('attempt\\": 1', 'attempt\\": 2')
+    assert payload != second.request_bytes
+    retry = second.model_copy(update={"request_bytes": payload, "sdk_attempt": 2, "sequence": 3})
+    calls = (first, second, retry)
+    revised = work.model_copy(
+        update={
+            "attempts": calls,
+            "transport_identities": tuple(c.identity for c in calls),
+            "elapsed_ns": 3,
+            "effective_output_limits": (8192,) * 3,
+        }
+    )
+    assert "missing or reordered attempt" in revised.binding_issues(
+        expected=work.conditions, stages=study.methods.items[0].stages, extraction_only=True
+    )
+
+
+@pytest.mark.parametrize("index", [0, 1])
+def test_empty_provider_graph_cannot_supply_a_positive_observation(index: int) -> None:
+    study = simulated_study()
+    original = simulated_submission(study.plan.tasks[index], index + 1)
+    work = original.work
+    first = work.attempts[0]
+    empty = (
+        '{"proposals":[],"clarifications":[]}'
+        if index
+        else '{"concepts":[],"relationships":[],"questions":[],"unresolved_facets":[]}'
+    )
+    calls = (first.model_copy(update={"raw": empty}), *work.attempts[1:])
+    row = _regrade(
+        original.model_copy(update={"work": work.model_copy(update={"attempts": calls})})
+    )
+    report = study.reconcile((row,), witnesses=(observed_witness(study, row),))[0]
+    assert not report.findings[index].delivery.complete
+    assert not report.findings[index].delivery.grade
+
+
+def test_full_reconstruction_detects_changes_to_dynamic_review_fields() -> None:
+    study = simulated_study()
+    original = simulated_submission(study.plan.tasks[0], 1, targeted=True)
+    receipt = observed_witness(study, original)
+    proof = receipt.reconstruction
+    assert proof is not None
+    work = original.work
+    for i, change in ((1, "draft"), (2, "draft"), (2, "grounded_gaps")):
+        attempt = work.attempts[i]
+        # An alternative projection is never submitted to a model.
+        packet = TypeAdapter(dict[str, JsonValue]).validate_json(attempt.request_bytes)
+        context = packet["context_json"]
+        assert isinstance(context, str)
+        frame = TypeAdapter(dict[str, JsonValue]).validate_json(context)
+        frame[change] = [{"unexpected": "unrelated book"}]
+        packet["context_json"] = json.dumps(frame)
+        payload = json.dumps(packet)
+        assert Specification.from_payload(payload) == attempt.spec
+        changed = attempt.model_copy(update={"request_bytes": payload})
+        calls = (*work.attempts[:i], changed, *work.attempts[i + 1 :])
+        revised = work.model_copy(
+            update={"attempts": calls, "transport_identities": tuple(c.identity for c in calls)}
+        )
+        assert not proof.matches(revised)
+        assert "missing or different SDK reconstruction" in revised.binding_issues(
+            expected=work.conditions,
+            stages=study.methods.items[0].stages,
+            extraction_only=True,
+            reconstruction=proof,
+        )
+        row = _regrade(original.model_copy(update={"work": revised}))
+        report = study.reconcile((row,), witnesses=(observed_witness(study, row),))[0]
+        assert report.findings[0].delivery.grade is None
+        assert report.compact.minimum_met is None
+
+
+def test_independent_links_require_both_returns_and_terminal_support() -> None:
+    study = simulated_study()
+    row = simulated_submission(study.plan.tasks[0], 1)
+    original = observed_witness(study, row)
+    proof = original.reconstruction
+    assert proof is not None
+    empty = proof.model_copy(update={"terminal": Blind(id=row.blind_id)})
+    for change in (
+        {"reconstruction": None},
+        {"reconstruction": empty},
+        {"links": ()},
+        {
+            "links": (
+                original.links[0].model_copy(update={"quote": "not in this answer"}),
+                *original.links[1:],
+            )
+        },
+    ):
+        updated = original.model_copy(update=change)
+        report = study.reconcile((row,), witnesses=(updated,))[0]
+        assert report.findings[0].delivery.grade is None
+        assert report.compact.minimum_met is None
+
+
+def test_unchanged_direct_contract_refuses_duplicate_proposals_and_total_over_128() -> None:
+    raw = scripted_attempt(DIRECT, 1)
+    assert raw.raw is not None
+    original = DirectDraft.model_validate_json(raw.raw)
+    assert len(original.proposals) == len(FACTS)
+    for extra, accepted in ((126, True), (127, False)):
+        payload = original.model_copy(update={"clarifications": ("unsure",) * extra})
+        assert raw.model_copy(update={"raw": payload.model_dump_json()}).structured() is accepted
+    duplicate = original.model_copy(
+        update={"proposals": (*original.proposals, original.proposals[0])}
+    )
+    assert not raw.model_copy(update={"raw": duplicate.model_dump_json()}).structured()
+
+
+def test_compact_validation_rejects_duplicate_proposal_names_and_unresolved_facets() -> None:
+    raw = scripted_attempt(DRAFT, 1)
+    assert raw.raw is not None
+    original = _SpanDraft.model_validate_json(raw.raw)
+    for change in ({"unresolved_facets": [1]}, {"concepts": original.concepts * 2}):
+        changed = original.model_copy(update=change)
+        assert not raw.model_copy(update={"raw": changed.model_dump_json()}).structured()
+
+
+@pytest.mark.parametrize("index", [0, 1])
+def test_missing_detailed_clock_cannot_erase_confirmed_harm(index: int) -> None:
+    study = simulated_study()
+    original = simulated_submission(study.plan.tasks[index], index + 1, missing="holiday exception")
+    row = _regrade(original.model_copy(update={"clock": None}))
+    report = study.reconcile((row,), witnesses=(observed_witness(study, row),))[0]
+    arm = report.compact if index == 0 else report.direct
+    assert arm.minimum_met is False
+    assert arm.vetoed == (row.blind_id,)
+    assert arm.missing == (row.blind_id,)
+    assert not arm.usable
+    assert report.criteria is None
+
+
+def test_late_human_omission_is_a_failed_delivery_not_a_handoff_veto() -> None:
+    study = simulated_study()
+    original = simulated_submission(study.plan.tasks[1], 2)
+    first, second = original.traces
+    changed = Trace.collect(
+        key=first.key,
+        expected=first.expected,
+        readings={
+            r.stage: r.reading.model_copy(update={"value": ()})
+            if r.stage in (Stage.REVIEWED, Stage.REOPENED)
+            else r.reading
+            for r in first.rows
+            if r.reading
+        },
+    )
+    marks = tuple(
+        v.model_copy(
+            update={
+                "assessment": v.assessment.model_copy(
+                    update={"reviewed_gaps": ("holiday exception",)}
+                )
+            }
+        )
+        for v in original.initial
+    )
+    row = _regrade(original.model_copy(update={"traces": (changed, second), "initial": marks}))
+    report = study.reconcile((row,), witnesses=(observed_witness(study, row),))[0]
+    assert not report.direct.usable
+    assert report.direct.minimum_met is False
+    assert not report.direct.vetoed
+    assert report.findings[1].delivery.grade is not None
+
+
+def test_a_failed_edit_can_still_leave_a_confirmed_critical_omission() -> None:
+    study = simulated_study()
+    original = simulated_submission(study.plan.tasks[0], 1, missing="holiday exception")
+    draft, edit = original.work.attempts
+    calls = (draft, edit.model_copy(update={"raw": "{"}))
+    work = original.work.model_copy(update={"attempts": calls, "terminal": "incomplete"})
+    traces = tuple(
+        Trace.collect(
+            key=trace.key,
+            expected=trace.expected,
+            grounded_gap=None,
+            readings={
+                r.stage: r.reading.model_copy(update={"failure": "invalid edit"})
+                if r.stage == Stage.AUTOMATED
+                else r.reading
+                for r in trace.rows
+                if r.reading
+            },
+        )
+        for trace in original.traces
+    )
+    row = _regrade(original.model_copy(update={"work": work, "traces": traces}))
+    host = observed_witness(study, row)
+    assert host.reconstruction is not None
+    rebuilt = host.reconstruction.model_copy(
+        update={"complete": False, "exchanges": tuple(c.exchange() for c in calls)}
+    )
+    witness = host.model_copy(update={"reconstruction": rebuilt})
+    report = study.reconcile((row,), witnesses=(witness,))[0]
+    assert not report.compact.usable
+    assert report.compact.failures == report.compact.missing == (row.blind_id,)
+    assert report.compact.vetoed == (row.blind_id,)
+    assert report.compact.minimum_met is False
+    assert report.criteria is None

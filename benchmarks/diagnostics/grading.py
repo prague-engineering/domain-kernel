@@ -100,15 +100,19 @@ class Assessment(Artifact):
     unsupported: tuple[Text, ...]
 
     def veto(self, rule: Rule) -> bool:
-        """A critical omission alone disqualifies this method on this profile."""
+        """Evaluate confirmed handoff omissions and later gaps at their own signed checkpoints."""
         return bool(
             self.critical
             or self.integrity_regression
             or self.unsupported_consequential
-            or {
-                name.strip().casefold() for name in (*self.omitted, *self.reviewed_gaps)
-            }.intersection(name.strip().casefold() for name in rule.critical_omissions)
+            or _critical(self.omitted, rule.critical_omissions)
+            or _critical(self.reviewed_gaps, rule.critical_reviewed_gaps)
         )
+
+
+def _critical(observed: tuple[str, ...], signed: tuple[str, ...]) -> bool:
+    names = {name.strip().casefold() for name in signed}
+    return any(name.strip().casefold() in names for name in observed)
 
 
 class Vote(Artifact):

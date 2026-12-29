@@ -74,6 +74,15 @@ async def test_long_table_selection_and_conflicting_instructions(tmp_path: Path)
         profile=PROFILE.name,
     )
     assert outcome.complete
+    assert all(send.structured() for send in recorder.attempts)
+    orientation = recorder.attempts[0]
+    assert orientation.raw
+    for changed in (
+        orientation.raw.replace('"charges"', '"wrong_question"'),
+        orientation.raw.replace('"passages": [1]', '"passages": [20]'),
+    ):
+        assert changed != orientation.raw
+        assert not orientation.model_copy(update={"raw": changed}).structured()
     assert tuple(send.spec.digest() for send in recorder.attempts) == STAGES
     overview, draft, review = script.arrivals
     assert [len(r.inputs) for r in script.arrivals] == [19, 2, 2]
