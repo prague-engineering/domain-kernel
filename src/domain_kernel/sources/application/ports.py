@@ -134,6 +134,36 @@ class SourceReader(Protocol, metaclass=ABCMeta):
         """List immediate children using a query-bound cursor."""
 
 
+class WindowedSourceReader(SourceReader, metaclass=ABCMeta):
+    """Keep the original remote query bound to a cursor as the traversal budget shrinks."""
+
+    @override
+    async def list_children(
+        self,
+        *,
+        location: ReaderLocation,
+        limits: SourceSelectionLimits,
+        limit: int = 100,
+        cursor: PageCursor | None = None,
+    ) -> Page[SourceEntry]:
+        """Use the entire requested window on an individual page request."""
+        return await self.list_window(
+            location=location, limits=limits, limit=limit, cursor=cursor, remaining=limit
+        )
+
+    @abstractmethod
+    async def list_window(
+        self,
+        *,
+        location: ReaderLocation,
+        limits: SourceSelectionLimits,
+        limit: int,
+        cursor: PageCursor | None,
+        remaining: int,
+    ) -> Page[SourceEntry]:
+        """Read at most the unspent entries or one probe under the original query."""
+
+
 @dataclass(frozen=True, kw_only=True)
 class ParsedChunk:
     """One bounded host parser result with a section and optional page locator."""

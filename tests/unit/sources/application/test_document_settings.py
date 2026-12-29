@@ -42,6 +42,9 @@ def test_parse_limit_preserves_default_and_python_origin(seconds: int | None) ->
     assert timer.state is (dk.LimitState.DISABLED if seconds is None else dk.LimitState.KNOWN)
     assert path in timer.explanation
     assert str(seconds if seconds is not None else "disabled") in timer.explanation
+    if seconds is None:
+        assert "disabled disabled" not in timer.explanation
+        assert "disabled seconds" not in timer.explanation
     assert report["source_selection.listing_timeout_seconds"].effective == 60  # noqa: PLR2004
 
 

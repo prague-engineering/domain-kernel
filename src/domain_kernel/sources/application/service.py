@@ -150,7 +150,15 @@ from domain_kernel.sources.domain.parsed_codec import canonical_capture
 from domain_kernel.sources.domain.statements import StatementOrigin, StatementPayload
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Generator, Mapping, Sequence
+    from collections.abc import (
+        AsyncGenerator,
+        Awaitable,
+        Callable,
+        Coroutine,
+        Generator,
+        Mapping,
+        Sequence,
+    )
 
     from domain_kernel.configuration import SourceSelectionLimits
     from domain_kernel.data_handling import DataAuthority
@@ -411,6 +419,13 @@ async def source_transaction(
         yield transaction
 
 
+def _matches_listing(*, entry: SourceEntry | None, origin: FileOrigin) -> bool:
+    """Compare like guards for readers that acquire a more precise version than they list."""
+    if entry is None or entry.provider_version is None:
+        return True
+    return entry.provider_version == (origin.listing_version or origin.provider_version)
+
+
 def _source_intent(*, request: CaptureRequest) -> tuple[str | None, str | None]:
     if type(request.source) not in (
         PDF,
@@ -648,6 +663,13 @@ def _source_resource(*, source: Source) -> AuditResource:
 
 
 _SOURCE_HEARTBEAT_SECONDS = 20
+
+
+async def with_source_lease[T](
+    *, work: Coroutine[object, object, T], renew: Callable[[], Awaitable[None]]
+) -> T:
+    """Renew source claims while waiting for admission and performing external work."""
+    return await LeaseRenewal.run(work=work, renew=renew, interval=_SOURCE_HEARTBEAT_SECONDS)
 
 
 @dataclass(kw_only=True)
@@ -979,7 +1001,7 @@ class Sources:
                     active.items = renewed
 
             try:
-                acquired, artifact, intent = await LeaseRenewal.run(
+                acquired, artifact, intent = await with_source_lease(
                     work=self._acquire_original(
                         request=request,
                         source=source,
@@ -991,7 +1013,6 @@ class Sources:
                         store_name=store_name,
                     ),
                     renew=renew,
-                    interval=_SOURCE_HEARTBEAT_SECONDS,
                 )
                 return await self._commit(
                     captured=acquired.ingestion,
@@ -1540,11 +1561,7 @@ class Sources:
             not isinstance(origin, FileOrigin)
             or (location.reader, location.path, reader.provider_scope)
             != (origin.reader, origin.location, origin.provider_scope)
-            or (
-                entry is not None
-                and entry.provider_version is not None
-                and origin.provider_version != entry.provider_version
-            )
+            or not _matches_listing(entry=entry, origin=origin)
         ):
             raise IdempotencyConflictError
 
@@ -1703,11 +1720,7 @@ class Sources:
                 acquired.origin.reader != location.reader
                 or acquired.origin.location != location.path
                 or acquired.origin.provider_scope != reader.provider_scope
-                or (
-                    request.expected_entry is not None
-                    and request.expected_entry.provider_version is not None
-                    and acquired.origin.provider_version != request.expected_entry.provider_version
-                )
+                or not _matches_listing(entry=request.expected_entry, origin=acquired.origin)
                 or (
                     descriptor.expected_hash is not None
                     and descriptor.expected_hash != acquired.content_hash
@@ -2100,6 +2113,7 @@ class Sources:
                     or acquired.origin.provider_scope != origin.provider_scope
                     or acquired.origin.location != origin.location
                     or acquired.origin.provider_version != origin.provider_version
+                    or acquired.origin.listing_version != origin.listing_version
                     or acquired.byte_length != revision.byte_length
                     or acquired.content_hash != digest
                 ):

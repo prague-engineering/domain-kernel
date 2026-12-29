@@ -165,7 +165,10 @@ offsets in that resolved passage, including overlaps. Resolve an exact row
 before calling `cell(locator=CellRange(sheet="csv", cells="B3"))`. The
 column and row must both belong to the cited sheet and record. Passage
 offsets refer to normalized characters. CSV row numbers count logical
-records including the header. See [position checks](../../tests/integration/sources/test_document_formats.py)
+records including the header. Before a selected CSV header, the SDK
+records each omitted record's actual field count. Adjacent records with
+the same width can share an omission range. A one-field title above a
+two-field header occupies only `A1`. See [position checks](../../tests/integration/sources/test_document_formats.py)
 and [authored and cell checks](../../tests/integration/sources/test_document_intake.py).
 
 #### Inclusive resource controls
@@ -533,6 +536,13 @@ A fixed worker pool shares the client's processing capacity across simultaneous 
 
 Listing budgets apply across the entire call, including entries removed by filters. The selected-file limit includes unsupported formats and counts each independently named document. The general source batch counts files after deduplication.
 
+The SDK checks the remaining allowance on every continuation. It can probe
+one further entry to distinguish an empty page from an exceeded limit.
+Custom readers must honor the requested page size, which can decrease
+between calls. S3 reduces `MaxKeys`. Graph requires the original opaque
+continuation URL. Its metadata byte limit still applies. The reader checks
+the returned count before mapping an excess page to drive items.
+
 The SDK expands and checks selections before reading their contents.
 
 Exceeding a limit fails explicitly rather than accepting a silently truncated selection.
@@ -607,9 +617,20 @@ Matching retries reuse the recorded selection. Newly arrived files require a new
 
 A failed listing may be retried until its first complete capture.
 
-Manifest metadata, attribution and the replay outcome commit together before child ingestion begins. Individual source commits remain independent and attributed.
+The SDK renews the selection claim in short transactions while the operation
+waits for a slot and lists the folder. The listing clock starts on admission.
+Losing the claim stops the listing. Only the current owner can commit the
+manifest, attribution and replay outcome together before child ingestion
+begins. Each child has its own commit and attribution.
 
 Generated child keys preserve their manifest guards, including when retrying only a subset of the selected files.
+
+For a listed S3 object or SharePoint item, the reader verifies the entry's
+identity and ETag before returning bytes. `FileOrigin.provider_version`
+records the acquired version. When the verified listing token differs,
+`FileOrigin.listing_version` preserves it for guarded replay and copy
+recovery. Reopening original bytes still requires the acquired version
+and digest. See the [provider checks](../../tests/integration/sources/infrastructure/test_remote_adapters.py).
 
 Explicit `SourceInput` keys retain the ordinary single-source replay contract.
 

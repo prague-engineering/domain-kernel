@@ -38,6 +38,7 @@ from domain_kernel.sources.infrastructure.aws import (
     S3Connection,
     run_s3_request,
 )
+from domain_kernel.sources.infrastructure.sqlite_sources import SQLiteSources
 from tests.support.document_parser import TextParser
 
 if TYPE_CHECKING:
@@ -143,6 +144,10 @@ async def test_s3_pages_and_reads_the_inspected_version(
                 limit=1,
                 cursor=first.next_cursor,
             )
+        with pytest.raises(StaleStateError):
+            _ = await reader.list_children(
+                location=folder, limits=limits, limit=2, cursor=first.next_cursor
+            )
         second = await reader.list_children(
             location=folder, limits=limits, limit=1, cursor=first.next_cursor
         )
@@ -164,6 +169,14 @@ async def test_s3_pages_and_reads_the_inspected_version(
                 origin=acquired.origin,
                 byte_length=acquired.byte_length,
             )
+        stub.add_response(
+            "head_object",
+            {"ETag": '"other"', "VersionId": "first-version", "ContentLength": len(_CONTENT)},
+            {**target, "VersionId": "first-version"},
+        )
+        with pytest.raises(SourceRevisionMismatchError):
+            async with reader.open(location=file.location, limits=_LIMITS, expected=historical):
+                pytest.fail("The same version ID must still match its original listing ETag.")
         stub.add_client_error(
             "head_object",
             service_error_code="NoSuchVersion",
@@ -266,6 +279,18 @@ async def test_graph_download_keeps_credentials_at_graph(*, outside_host: bool) 
                     byte_length=acquired.byte_length,
                 )
             updated = True
+            current = dk.SourceEntry(
+                location=location,
+                kind=SourceEntryKind.FILE,
+                provider_scope=reader.provider_scope,
+                provider_item_id="record",
+                provider_version='"updated"',
+            )
+            with pytest.raises(SourceRevisionMismatchError):
+                async with reader.open(
+                    location=location, limits=_LIMITS, expected=pinned, expected_entry=current
+                ):
+                    pytest.fail("The new listing cannot authorize opening an earlier version.")
             async with reader.open(
                 location=location, limits=_LIMITS, expected=pinned
             ) as historical:
@@ -758,3 +783,311 @@ async def test_repeated_cancellation_waits_for_blocking_reader(
     assert finished.is_set()
     await asyncio.sleep(0)
     assert "exception in shielded future" not in caplog.text
+
+
+def _remote_host(*, root: Path, name: str, reader: dk.SourceReader, maximum: int = 3) -> dk.Client:
+    return dk.Client(
+        config=dk.ClientConfiguration(
+            base_dir=root,
+            inference=dk.InferencePolicy(offline=True),
+            source_selection=SourceSelectionLimits(max_listing_entries=maximum),
+        ),
+        integrations=dk.ClientIntegrations(
+            source_readers={name: reader}, format_parsers={"document": TextParser()}
+        ),
+    )
+
+
+async def _guarded_folder(
+    *, root: Path, name: str, reader: dk.SourceReader, recover: bool
+) -> tuple[dk.Project, dk.Evidence]:
+    folder = dk.SourceFolder(
+        location=ReaderLocation(reader=name, path="."),
+        idempotency_key="saved-listing",
+        retain_original=dk.CopyTo(store="artifacts") if recover else None,
+    )
+    initial = await _remote_host(root=root, name=name, reader=reader).create_project(name="orders")
+    first = await initial.ingest_documents(folder=folder)
+    (refusal,) = first.failures
+    assert refusal.code == "source_revision_mismatch"
+    assert isinstance(refusal.input, dk.SourceInput)
+    assert not (await initial.list_sources()).items
+
+    async def reopen() -> dk.Project:
+        return await _remote_host(root=root, name=name, reader=reader).get_project(name="orders")
+
+    if recover:
+
+        async def interrupt(*_args: object, **_kwargs: object) -> None:
+            raise dk.SourceReadError(message="Receipt write interrupted.", retryable=True)
+
+        writing = await reopen()
+        with pytest.MonkeyPatch.context() as injection:
+            injection.setattr(SQLiteSources, "add_result", interrupt)
+            stopped = await writing.ingest_documents(documents=[refusal.input])
+        (attempt,) = stopped.failures
+        assert attempt.code == "source_read"
+        assert attempt.retryable
+        assert not (await writing.list_sources()).items
+
+    host = await reopen()
+    subset = await host.ingest_documents(documents=[refusal.input])
+    assert not subset.failures, [(f.code, f.message) for f in subset.failures]
+    (outcome,) = subset.successes
+    receipt = outcome.ingested_source
+    assert receipt.revision_id.value == Hashing.hash_bytes(content=_CONTENT).value
+    assert receipt.evidence
+    assert (receipt.retained_original is not None) == recover
+    replay = await reopen()
+    assert await replay.ingest_documents(folder=folder) == subset
+    assert await replay.ingest_documents(documents=[refusal.input]) == subset
+    (citation,) = receipt.evidence
+    assert citation.source == receipt.revision
+    return replay, citation
+
+
+@pytest.mark.usefixtures("no_document_dispatch")
+@pytest.mark.parametrize("version", [None, "first-version"])
+@pytest.mark.parametrize("recover", [False, True])
+async def test_s3_preserves_listing_guard_and_acquired_revision(
+    tmp_path: Path, s3_api: S3Client, s3_config: S3Reader, version: str | None, *, recover: bool
+) -> None:
+    from botocore.response import StreamingBody  # noqa: PLC0415 - Optional provider fixture.
+    from botocore.stub import Stubber  # noqa: PLC0415 - Optional provider fixture.
+
+    target = {"Bucket": "sources-test", "Key": "manuals/order.md"}
+    listing = {"Bucket": "sources-test", "Prefix": "manuals/", "Delimiter": "/", "MaxKeys": 3}
+    pin = {} if version is None else {"VersionId": version}
+    attrs = {"ContentLength": len(_CONTENT), "ETag": _ETAG, **pin}
+    with Stubber(s3_api) as stub:
+        stub.add_response(
+            "list_objects_v2",
+            {
+                "IsTruncated": False,
+                "Contents": [{"Key": target["Key"], "ETag": _ETAG, "Size": len(_CONTENT)}],
+            },
+            listing,
+        )
+        stub.add_response("head_object", {**attrs, "ETag": '"other"'}, target)
+        stub.add_response("head_object", attrs, target)
+        stub.add_response(
+            "get_object",
+            {**attrs, "Body": StreamingBody(BytesIO(_CONTENT), len(_CONTENT))},
+            {**target, **pin, "IfMatch": _ETAG},
+        )
+        replay, citation = await _guarded_folder(
+            root=tmp_path,
+            name="inputs",
+            reader=dk.S3ReaderAdapter(config=s3_config, client=s3_api),
+            recover=recover,
+        )
+        origin = citation.source.origin
+        assert isinstance(origin, dk.FileOrigin)
+        assert origin.provider_version == (
+            "etag:" + _ETAG if version is None else "version:" + version
+        )
+        assert origin.listing_version == (None if version is None else "etag:" + _ETAG)
+        stub.assert_no_pending_responses()
+        if recover:
+            stub.add_client_error(
+                "head_object",
+                service_error_code="NoSuchKey",
+                http_status_code=404,
+                expected_params={**target, **pin},
+            )
+        else:
+            stub.add_response("head_object", attrs, {**target, **pin})
+            stub.add_response(
+                "get_object",
+                {**attrs, "Body": StreamingBody(BytesIO(_CONTENT), len(_CONTENT))},
+                {**target, **pin, "IfMatch": _ETAG},
+            )
+        exact = await replay.get_evidence(evidence=citation)
+        assert exact.excerpt == _CONTENT.decode()
+        stub.assert_no_pending_responses()
+
+
+@pytest.mark.usefixtures("no_document_dispatch")
+@pytest.mark.parametrize("recover", [False, True])
+async def test_graph_preserves_listing_guard_and_acquired_revision(
+    tmp_path: Path, *, recover: bool
+) -> None:
+    if find_spec("httpx") is None:
+        pytest.skip("Install the sharepoint extra.")
+    import httpx  # noqa: PLC0415 - Optional provider fixture.
+
+    listed = downloads = resolutions = 0
+    updated = False
+    item = {
+        "id": "record",
+        "name": "order.md",
+        "eTag": _ETAG,
+        "size": len(_CONTENT),
+        "file": {"mimeType": "text/markdown"},
+        "webUrl": "https://publisher.sharepoint.com/sites/example/order.md",
+        "parentReference": {"driveId": "drive", "id": "approved"},
+    }
+
+    def respond(request: Request) -> Response:
+        nonlocal listed, downloads, resolutions
+        resource = request.url.path
+        if resource.endswith("/items/approved/children"):
+            listed += 1
+            return httpx.Response(200, json={"value": [item]})
+        if resource.endswith("/items/approved:/order.md"):
+            resolutions += 1
+            return httpx.Response(
+                200, json={**item, "eTag": '"changed"'} if resolutions == 1 or updated else item
+            )
+        if resource.endswith("/items/record/versions"):
+            return httpx.Response(200, json={"value": [{"id": "4.0" if updated else "3.0"}]})
+        route = "/items/record/versions/3.0/content" if updated else "/items/record/content"
+        assert resource.endswith(route)
+        downloads += 1
+        return httpx.Response(200, content=_CONTENT)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as remote:
+        reader = dk.SharePointReaderAdapter(
+            config=_configured_sharepoint(), credentials=_Token(), client=remote
+        )
+        replay, citation = await _guarded_folder(
+            root=tmp_path, name="docs", reader=reader, recover=recover
+        )
+        origin = citation.source.origin
+        assert isinstance(origin, dk.FileOrigin)
+        assert origin.provider_version is not None
+        assert origin.listing_version == _ETAG
+        assert '"version_id":"3.0"' in origin.provider_version
+        assert (listed, downloads, resolutions) == (1, 1, 3)
+        updated = True
+        exact = await replay.get_evidence(evidence=citation)
+        assert exact.excerpt == _CONTENT.decode()
+        assert (listed, downloads, resolutions) == (1, 2, 4)
+
+
+@pytest.mark.usefixtures("no_document_dispatch")
+@pytest.mark.parametrize(("first", "total"), [(1, 2), (1, 3), (1, 4), (3, 6)])
+async def test_s3_request_never_exceeds_remaining_entries_or_one_probe(
+    tmp_path: Path, s3_api: S3Client, s3_config: S3Reader, first: int, total: int
+) -> None:
+    from botocore.stub import Stubber  # noqa: PLC0415 - Optional provider fixture.
+
+    maximum = 3
+    client = _remote_host(
+        root=tmp_path,
+        name="inputs",
+        reader=dk.S3ReaderAdapter(config=s3_config, client=s3_api),
+        maximum=maximum,
+    )
+    project = await client.create_project(name="orders")
+    folder = dk.SourceFolder(
+        location=ReaderLocation(reader="inputs", path="."), exclude=["**/*.txt"]
+    )
+    with Stubber(s3_api) as stub:
+        visited = 0
+        while visited < total and visited <= maximum:
+            allowance = max(1, maximum - visited)
+            until = first if visited == 0 else min(visited + allowance, total)
+            params = {
+                "Bucket": "sources-test",
+                "Prefix": "manuals/",
+                "Delimiter": "/",
+                "MaxKeys": allowance,
+            }
+            if visited:
+                params["ContinuationToken"] = str(visited)
+            response = {
+                "IsTruncated": until < total,
+                **({"NextContinuationToken": str(until)} if until < total else {}),
+                "Contents": [
+                    {"Key": f"manuals/{i}.txt", "ETag": _ETAG} for i in range(visited, until)
+                ],
+            }
+            stub.add_response("list_objects_v2", response, params)
+            visited = until
+        result = await project.ingest_documents(folder=folder)
+        stub.assert_no_pending_responses()
+    if total <= maximum:
+        assert not result.items
+    else:
+        (failure,) = result.failures
+        assert failure.limit is not None
+        assert failure.limit.path == "source_selection.max_listing_entries"
+        assert failure.observed == maximum + 1
+    assert not (await project.list_sources()).items
+
+
+@pytest.mark.usefixtures("no_document_dispatch")
+@pytest.mark.parametrize(("first", "count"), [(1, 2), (1, 3), (1, 4), (3, 3), (3, 4), (3, 6)])
+async def test_graph_caps_mapped_children_across_opaque_continuations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first: int, count: int
+) -> None:
+    if find_spec("httpx") is None:
+        pytest.skip("Install the sharepoint extra.")
+    import httpx  # noqa: PLC0415 - Optional provider fixture.
+
+    maximum = 3
+    visible: list[str] = []
+    keys: list[bytes] = []
+
+    def respond(request: Request) -> Response:
+        keys.append(request.url.query)
+        route = "/v1.0/drives/drive/items/approved/children"
+        assert request.url.path == route
+        if len(keys) == 1:
+            assert request.url.params["$top"] == str(maximum)
+        else:
+            assert request.url.query == b"opaque=next"
+        start = 0 if len(keys) == 1 else first
+        stop = first if start == 0 else count
+        items = [
+            {
+                "name": f"item-{number}.txt",
+                "id": f"entry-{number}",
+                "eTag": _ETAG,
+                "size": 1,
+                "file": {"mimeType": "text/plain"},
+                "parentReference": {"driveId": "drive", "id": "approved"},
+            }
+            for number in range(start, stop)
+        ]
+        if start == 0:
+            return httpx.Response(
+                200,
+                json={
+                    "value": items,
+                    "@odata.nextLink": "https://graph.microsoft.com" + route + "?opaque=next",
+                },
+            )
+        return httpx.Response(200, json={"value": items})
+
+    convert = dk.SourceEntry.__post_init__
+
+    def observe(entry: dk.SourceEntry) -> None:
+        visible.append(entry.location.path)
+        convert(entry)
+
+    monkeypatch.setattr(dk.SourceEntry, "__post_init__", observe)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as remote:
+        reader = dk.SharePointReaderAdapter(
+            config=_configured_sharepoint(), credentials=_Token(), client=remote
+        )
+        project = await _remote_host(
+            root=tmp_path, name="docs", reader=reader, maximum=maximum
+        ).create_project(name="orders")
+        result = await project.ingest_documents(
+            folder=dk.SourceFolder(
+                location=ReaderLocation(reader="docs", path="."), exclude=["**/*.txt"]
+            )
+        )
+    if count <= maximum:
+        assert not result.items
+    else:
+        (failure,) = result.failures
+        assert failure.limit is not None
+        assert failure.limit.path == "source_selection.max_listing_entries"
+        assert failure.observed == maximum + 1
+    assert keys[1:] == [b"opaque=next"]
+    assert len(visible) <= maximum + 1
+    assert not (await project.list_sources()).items

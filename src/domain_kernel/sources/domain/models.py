@@ -42,13 +42,14 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True, kw_only=True)
 class FileOrigin:
-    """Provider metadata captured with the verified original bytes."""
+    """Acquisition pin and, when distinct, the verified version from the listing."""
 
     reader: str
     provider_scope: str
     location: str
     provider_version: str | None
     acquired_at: datetime
+    listing_version: str | None = field(default=None, metadata={"omit_none": True})
     kind: Literal["file"] = field(default="file", init=False)
 
     def __post_init__(self) -> None:
@@ -58,6 +59,10 @@ class FileOrigin:
         TextValidation.require_text(value=self.location, field="Relative source path")
         if self.provider_version is not None:
             TextValidation.require_text(value=self.provider_version, field="Provider version")
+        if self.listing_version is not None:
+            TextValidation.require_text(value=self.listing_version, field="Listing version")
+            if self.provider_version is None:
+                raise ValueError("Record the acquired version alongside a listing version")
         RuntimeTypeValidation.require_exact(
             value=self.acquired_at, expected=datetime, field="Acquisition time"
         )

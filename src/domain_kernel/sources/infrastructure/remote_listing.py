@@ -21,11 +21,20 @@ _MAX_CURSOR_LENGTH = 32_768
 
 
 def listing_binding(
-    *, scope: str, location: ReaderLocation, limits: SourceSelectionLimits, limit: int
+    *,
+    scope: str,
+    location: ReaderLocation,
+    limits: SourceSelectionLimits,
+    limit: int,
+    remaining: int,
 ) -> str:
-    """Verify page size and seal the provider-independent selection."""
+    """Validate both bounds and bind the cursor only to the stable query."""
     RuntimeTypeValidation.require_exact(value=limit, expected=int, field="Listing page size")
-    if not 1 <= limit <= min(1000, limits.max_listing_entries):
+    RuntimeTypeValidation.require_exact(value=remaining, expected=int, field="Listing allowance")
+    if (
+        not 1 <= limit <= min(1000, limits.max_listing_entries)
+        or not 1 <= remaining <= limits.max_listing_entries
+    ):
         raise ResourceLimitError(message="Request a bounded page of remote source entries.")
     return Hashing.hash_json(value=(scope, location.reader, location.path, limit)).value
 

@@ -64,7 +64,12 @@ from domain_kernel.sources.application.manifests import (
     SourceManifest,
     child_request_key,
 )
-from domain_kernel.sources.application.service import CaptureRequest, source_transaction
+from domain_kernel.sources.application.ports import WindowedSourceReader
+from domain_kernel.sources.application.service import (
+    CaptureRequest,
+    source_transaction,
+    with_source_lease,
+)
 from domain_kernel.sources.domain.bounds import BoundExceededError
 from domain_kernel.sources.domain.document_formats import (
     DocumentFormat,
@@ -240,47 +245,26 @@ class SourceBatch:
                         )
                     budget.matched(count=len(manifest.items))
                     return manifest
+            active = claim
+
+            async def renew() -> None:
+                nonlocal active
+                async with transaction.begin():
+                    refreshed = await transaction.operations.renew(invocation=request, lease=active)
+                active = refreshed
+
             try:
-                limits = self._document_limits or self._runtime.source_limits
-                async with self._runtime.gate:
-                    entries = await supervise(
-                        limit=limits["source_selection.listing_timeout_seconds"],
-                        work=SourceBatch._expand(
-                            selection=folder, reader=reader, runtime=self._runtime, budget=budget
-                        ),
-                    )
-                identity = SourceManifestId(
-                    value=("document-" if self._document_limits else "") + uuid4().hex
-                )
-                content = ManifestPayload(
-                    id=identity,
-                    project_id=self._project_id,
-                    provider_scope=reader.provider_scope,
-                    selection=folder,
-                    actor=actor,
-                    request_hash=request.request_hash,
-                    created_at=datetime.now(tz=UTC),
-                    items=tuple(
-                        self._folder_item(entry=item, folder=folder, manifest_id=identity)
-                        for item in entries
+                manifest = await with_source_lease(
+                    work=self._select_manifest(
+                        request=request, folder=folder, reader=reader, budget=budget
                     ),
-                )
-                manifest = SourceManifest(
-                    id=identity,
-                    project_id=content.project_id,
-                    provider_scope=content.provider_scope,
-                    selection=content.selection,
-                    actor=content.actor,
-                    request_hash=content.request_hash,
-                    created_at=content.created_at,
-                    items=content.items,
-                    content_hash=content.fingerprint(),
+                    renew=renew,
                 )
                 async with transaction.begin():
-                    renewed = await transaction.operations.renew(invocation=request, lease=claim)
+                    renewed = await transaction.operations.renew(invocation=request, lease=active)
                     await transaction.sources.add_manifest(
                         project_id=self._project_id,
-                        identifier=identity,
+                        identifier=manifest.id,
                         content=manifest.model_dump_json().encode(),
                         entry_keys=tuple(
                             item.input.idempotency_key
@@ -296,11 +280,11 @@ class SourceBatch:
                             action=AuditAction.CAPTURE_SOURCE_MANIFEST,
                             outcome=AuditOutcome.SUCCEEDED,
                             actor=actor,
-                            recorded_at=content.created_at,
+                            recorded_at=manifest.created_at,
                             before=(),
                             after=(
                                 AuditResource(
-                                    resource_id=identity,
+                                    resource_id=manifest.id,
                                     revision=None,
                                     content_hash=manifest.content_hash,
                                 ),
@@ -311,16 +295,61 @@ class SourceBatch:
                         invocation=request,
                         lease=renewed,
                         outcome=OperationOutcome(
-                            resource_kind="source_manifest", resource_id=identity.value
+                            resource_kind="source_manifest", resource_id=manifest.id.value
                         ),
                     )
             except BaseException:
                 with suppress(StaleStateError):
                     async with transaction.begin():
-                        await transaction.operations.release(invocation=request, lease=claim)
+                        await transaction.operations.release(invocation=request, lease=active)
                 raise
             else:
                 return manifest
+
+    async def _select_manifest(
+        self,
+        *,
+        request: Invocation,
+        folder: SourceFolder,
+        reader: SourceReader,
+        budget: _ListingBudget,
+    ) -> SourceManifest:
+        """Wait outside the traversal clock and build the selection outside a transaction."""
+        limits = self._document_limits or self._runtime.source_limits
+        async with self._runtime.gate:
+            entries = await supervise(
+                limit=limits["source_selection.listing_timeout_seconds"],
+                work=SourceBatch._expand(
+                    selection=folder, reader=reader, runtime=self._runtime, budget=budget
+                ),
+            )
+        identity = SourceManifestId(
+            value=("document-" if self._document_limits else "") + uuid4().hex
+        )
+        content = ManifestPayload(
+            id=identity,
+            project_id=self._project_id,
+            provider_scope=reader.provider_scope,
+            selection=folder,
+            actor=request.actor,
+            request_hash=request.request_hash,
+            created_at=datetime.now(tz=UTC),
+            items=tuple(
+                self._folder_item(entry=item, folder=folder, manifest_id=identity)
+                for item in entries
+            ),
+        )
+        return SourceManifest(
+            id=identity,
+            project_id=content.project_id,
+            provider_scope=content.provider_scope,
+            selection=content.selection,
+            actor=content.actor,
+            request_hash=content.request_hash,
+            created_at=content.created_at,
+            items=content.items,
+            content_hash=content.fingerprint(),
+        )
 
     async def _selection(
         self,
@@ -562,14 +591,23 @@ class SourceBatch:
         found: dict[str, SourceEntry] = {}
         cursors: set[str] = set()
         cursor = None
-        # Freeze the page size for query-bound cursors. Leave one probe when only an
-        # empty directory can still fit. Count all pages against the traversal total.
+        # Keep directory and cursor identity stable. Recompute the work allowance on
+        # every request, with one probe to distinguish an empty page at the boundary.
         previous = budget.used
-        remaining = max(1, budget.maximum - previous)
-        limits = runtime.selection.model_copy(update={"max_listing_entries": remaining})
+        directory = max(1, budget.maximum - previous)
+        limits = runtime.selection.model_copy(update={"max_listing_entries": directory})
         while True:
+            remaining = max(1, budget.maximum - budget.used)
             try:
-                if remaining < _DEFAULT_PAGE_SIZE:
+                if isinstance(reader, WindowedSourceReader):
+                    page = await reader.list_window(
+                        location=folder,
+                        limits=limits,
+                        limit=min(directory, _DEFAULT_PAGE_SIZE),
+                        cursor=cursor,
+                        remaining=remaining,
+                    )
+                elif remaining < _DEFAULT_PAGE_SIZE:
                     page = await reader.list_children(
                         location=folder, limits=limits, limit=remaining, cursor=cursor
                     )

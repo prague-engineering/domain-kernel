@@ -19,7 +19,11 @@ from domain_kernel.shared.errors.source_read_error import SourceReadError
 from domain_kernel.shared.hashing import Hashing
 from domain_kernel.sources.application.contracts import ReaderLocation, SourceEntry, SourceEntryKind
 from domain_kernel.sources.application.deadlines import run_blocking
-from domain_kernel.sources.application.ports import AcquiredSource, SourceBuffer, SourceReader
+from domain_kernel.sources.application.ports import (
+    AcquiredSource,
+    SourceBuffer,
+    WindowedSourceReader,
+)
 from domain_kernel.sources.domain.bounds import BoundExceededError, check_bound
 from domain_kernel.sources.domain.errors.source_revision_mismatch_error import (
     SourceRevisionMismatchError,
@@ -74,7 +78,7 @@ class EntraTokenProvider(Protocol):
 
 
 class _Children(BaseModel):
-    value: list[_Item]
+    value: list[dict[str, object]]
     next_link: str | None = Field(default=None, alias="@odata.nextLink")
 
 
@@ -209,7 +213,7 @@ async def _request(  # noqa: PLR0913 - Bind the exact URL, auth and resource lim
 
 
 @final
-class SharePointReaderAdapter(SourceReader):
+class SharePointReaderAdapter(WindowedSourceReader):
     """Acquire approved documents and bounded folder pages through Graph."""
 
     def __init__(
@@ -299,17 +303,20 @@ class SharePointReaderAdapter(SourceReader):
         return item
 
     @override
-    async def list_children(
+    async def list_window(
         self,
         *,
         location: ReaderLocation,
         limits: SourceSelectionLimits,
-        limit: int = 100,
-        cursor: PageCursor | None = None,
+        limit: int,
+        cursor: PageCursor | None,
+        remaining: int,
     ) -> Page[SourceEntry]:
         """Page through immediate children of the inspected approved folder."""
         parts = self._relative(location=location, allow_root=True)
-        binding = listing_binding(scope=self._scope, location=location, limits=limits, limit=limit)
+        binding = listing_binding(
+            scope=self._scope, location=location, limits=limits, limit=limit, remaining=remaining
+        )
         continuation = read_continuation(cursor=cursor, binding=binding)
         token = (
             await run_blocking(call=lambda: self._credentials.get_token(scope=_SCOPE))
@@ -333,13 +340,29 @@ class SharePointReaderAdapter(SourceReader):
                 params={"$select": _FIELDS, "$top": str(limit)} if continuation is None else None,
             )
         children = _decode(payload=payload, model=_Children)
-        if len(children.value) > limit or len({item.name for item in children.value}) != len(
-            children.value
-        ):
-            raise SourceReadError(message="Graph returned an invalid or overfull page of children.")
+        if len(children.value) > limit:
+            raise SourceReadError(message="Graph returned an overfull page of children.")
+        # The opaque continuation cannot be rewritten with a smaller $top. Bound its
+        # metadata first, then stop before converting an excess page to drive items.
+        if len(children.value) > remaining:
+            raise BoundExceededError(
+                path="source_selection.max_listing_entries",
+                observed=limits.max_listing_entries + 1,
+                message="Choose a folder selection with fewer entries",
+            )
         entries: list[SourceEntry] = []
-        for item in children.value:
+        names: set[str] = set()
+        for row in children.value:
+            try:
+                item = _Item.model_validate(row, strict=True)
+            except ValidationError:
+                raise SourceReadError(
+                    message="Graph returned an invalid SharePoint response."
+                ) from None
             self._require_child(item=item, parent_id=folder)
+            if item.name in names:
+                raise SourceReadError(message="Graph returned duplicate children.")
+            names.add(item.name)
             entries.append(
                 SharePointEntryMapper.from_item(
                     item=item, parts=parts, reader=self._config.name, scope=self._scope
@@ -405,9 +428,9 @@ class SharePointReaderAdapter(SourceReader):
 
     def _expected_pin(
         self, *, location: ReaderLocation, expected: SourceRevision | None
-    ) -> _Pin | None:
+    ) -> tuple[_Pin | None, str | None]:
         if expected is None:
-            return None
+            return None, None
         origin = expected.origin
         if (
             not isinstance(origin, FileOrigin)
@@ -417,9 +440,12 @@ class SharePointReaderAdapter(SourceReader):
         ):
             raise SourceRevisionMismatchError
         try:
-            return _Pin.model_validate_json(origin.provider_version)
+            pin = _Pin.model_validate_json(origin.provider_version)
         except ValidationError:
             raise SourceRevisionMismatchError from None
+        if origin.listing_version is not None and origin.listing_version != pin.etag:
+            raise SourceRevisionMismatchError
+        return pin, origin.listing_version
 
     @override
     @asynccontextmanager
@@ -433,7 +459,7 @@ class SharePointReaderAdapter(SourceReader):
     ) -> AsyncGenerator[AcquiredSource]:
         """Read and verify the approved exact document revision in a bounded buffer."""
         parts = self._relative(location=location)
-        pin = self._expected_pin(location=location, expected=expected)
+        pin, listing_version = self._expected_pin(location=location, expected=expected)
         if expected_entry is not None and (
             expected_entry.location != location
             or expected_entry.provider_scope != self._scope
@@ -447,14 +473,17 @@ class SharePointReaderAdapter(SourceReader):
             async with self._connection() as connection:
                 item = await self._resolve(parts=parts, client=connection, token=token)
                 current = await self._current_pin(connection=connection, item=item, token=token)
-                if expected_entry is not None and (
-                    expected_entry.provider_item_id != current.item_id
-                    or expected_entry.provider_version != current.etag
-                ):
-                    raise SourceRevisionMismatchError
                 chosen = current if pin is None else pin
                 if chosen.item_id != current.item_id:
                     raise SourceRevisionMismatchError
+                if expected_entry is not None:
+                    if (
+                        chosen != current
+                        or expected_entry.provider_item_id != current.item_id
+                        or expected_entry.provider_version != current.etag
+                    ):
+                        raise SourceRevisionMismatchError
+                    listing_version = current.etag
                 data = await self._download(
                     connection=connection,
                     item=item,
@@ -488,6 +517,7 @@ class SharePointReaderAdapter(SourceReader):
                     provider_scope=self._scope,
                     location=location.path,
                     provider_version=chosen.model_dump_json(),
+                    listing_version=listing_version,
                     acquired_at=datetime.now(tz=UTC),
                 ),
                 byte_length=len(data),

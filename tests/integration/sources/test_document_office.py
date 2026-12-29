@@ -23,15 +23,19 @@ pytestmark = [
 ]
 
 
-async def _project(*, root: Path, processing: dk.InMemoryProcessing) -> dk.Project:
+def _client(*, root: Path, processing: dk.InMemoryProcessing) -> dk.Client:
     reader = FilesystemReader(name="inputs", root="inputs")
     (root / "inputs").mkdir(exist_ok=True)
-    return await dk.Client(
+    return dk.Client(
         config=dk.ClientConfiguration(base_dir=root, readers=[reader], processing=processing),
         integrations=dk.ClientIntegrations(
             format_parsers=dict.fromkeys(("word", "excel", "csv", "document"), dk.DoclingParser())
         ),
-    ).create_project(name="orders")
+    )
+
+
+async def _project(*, root: Path, processing: dk.InMemoryProcessing) -> dk.Project:
+    return await _client(root=root, processing=processing).create_project(name="orders")
 
 
 def _entries(*, excel: bool) -> dict[str, bytes]:
@@ -228,3 +232,37 @@ async def test_excel_header_beyond_the_applicable_bound(
     assert failure.value.limit == expected
     assert failure.value.observed == row
     assert not (await project.list_sources()).items
+
+
+@pytest.mark.parametrize(
+    ("preamble", "header", "omitted"),
+    [
+        (b"Label,Context,Third\n", 2, ("A1:C1",)),
+        (b"Label\n", 2, ("A1",)),
+        (b"First\nSecond\nLonger,Title,Here\n", 4, ("A1:A2", "A3:C3")),
+        (b'"Title\ncontinued",Context,Third\n', 2, ("A1:C1",)),
+        (b"Label,Context\n", 2, ("A1:B1",)),
+    ],
+)
+async def test_csv_omissions_follow_actual_record_widths(
+    tmp_path: Path,
+    preamble: bytes,
+    header: int,
+    omitted: tuple[str, ...],
+) -> None:
+    project = await _project(root=tmp_path, processing=dk.InMemoryProcessing())
+    source = dk.CSV(path="report.csv", header_row=header)
+    _ = (tmp_path / "inputs" / "report.csv").write_bytes(preamble + ledger.CSV)
+    result = await project.ingest_document(document=source, idempotency_key="saved")
+    assert result.intake is not None
+    assert result.intake.omitted == tuple(
+        dk.CellRange(sheet="csv", cells=address) for address in omitted
+    )
+    assert result.evidence[1].locator == dk.CellRange(
+        sheet="csv", cells=f"A{header + 2}:B{header + 2}"
+    )
+    (tmp_path / "inputs" / "report.csv").unlink()
+    reopened = await _client(root=tmp_path, processing=dk.InMemoryProcessing()).get_project(
+        name="orders"
+    )
+    assert await reopened.ingest_document(document=source, idempotency_key="saved") == result

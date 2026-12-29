@@ -623,7 +623,7 @@ class DoclingParser(FormatParser):
                 else CSV(location=descriptor.resolved_location())
             )
             payload = csv_payload(raw=payload, descriptor=csv, limits=limits)
-            option = csv_options(descriptor=csv, limits=limits, tables=tables)
+            option = csv_options(descriptor=csv, limits=limits, tables=tables, coverage=coverage)
         else:
             option = self._format_options(
                 kind=kind,
@@ -651,13 +651,17 @@ class DoclingParser(FormatParser):
             limits=limits,
             kind=kind,
         )
-        if kind in (DocumentFormat.CSV, DocumentFormat.XLSX, DocumentFormat.XLS):
+        if kind is DocumentFormat.CSV:
+            yield from tables
+            yield from coverage
+            return
+        if kind in (DocumentFormat.XLSX, DocumentFormat.XLS):
             yield from coverage
             for table in tables:
                 yield table
                 yield from empty_table_unit(
                     table=table,
-                    header_row=descriptor.header_row if isinstance(descriptor, (CSV, Excel)) else 1,
+                    header_row=descriptor.header_row if isinstance(descriptor, Excel) else 1,
                 )
             return
         # Account for the native conversion before the mapper discards unselected pages.

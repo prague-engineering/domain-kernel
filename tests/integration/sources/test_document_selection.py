@@ -6,6 +6,7 @@ import asyncio
 import os
 import sqlite3
 from contextlib import asynccontextmanager, closing
+from datetime import UTC, datetime, timedelta
 from threading import Event
 from typing import TYPE_CHECKING
 
@@ -19,10 +20,14 @@ from domain_kernel.sources.infrastructure.mappers.filesystem_entry_mapper import
     FilesystemEntryMapper,
 )
 from tests.support.document_parser import ObservedOfficeParser, TextParser, office_input
+from tests.support.persistence.client import client_with_transactions
+from tests.support.persistence.slow_operation_clock import SlowOperationClock
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
     from pathlib import Path
+
+    from tests.support.persistence.database_backend import DatabaseBackend
 
 
 pytestmark = [
@@ -472,7 +477,7 @@ async def test_listing_passes_remaining_budget_and_rejects_mixed_selectors_befor
     assert not reader.listed
     result = await project.ingest_documents(folder=folder)
     assert not result.failures
-    assert reader.page_sizes == [(3, 3), (3, 3), (1, 1)]
+    assert reader.page_sizes == [(3, 3), (2, 3), (1, 1)]
     assert [path for path, _ in reader.opened] == ["Reports/Nested/one.md"]
     _ = (nested / "excluded.txt").write_text("Ignore")
     after = await project.ingest_documents(folder=folder)
@@ -647,3 +652,139 @@ async def test_explicit_copy_denial_stays_with_its_item(
     assert reader.opened == [("allowed.md", None)]
     reopened = await client.get_project(name="orders")
     assert [s.name for s in (await reopened.list_sources()).items] == ["allowed"]
+
+
+@pytest.mark.parametrize(("duration", "allowed"), [(60, 60), (75, 90)])
+async def test_bound_folder_renews_its_claim_while_listing(
+    tmp_path: Path,
+    database_backend: DatabaseBackend,
+    monkeypatch: pytest.MonkeyPatch,
+    duration: int,
+    allowed: int,
+) -> None:
+    clock = SlowOperationClock()
+    epoch = clock()
+
+    def now() -> datetime:
+        return epoch + timedelta(seconds=duration) if clock.finished else clock()
+
+    def elapsed() -> int:
+        return (now() - epoch) // timedelta(microseconds=1) * 1000
+
+    monkeypatch.setattr(deadlines, "monotonic_ns", elapsed)
+    clock.observe_renewals(monkeypatch=monkeypatch)
+    monkeypatch.setattr(
+        "domain_kernel.sources.application.service._SOURCE_HEARTBEAT_SECONDS", 0.005
+    )
+    reports = tmp_path / "inputs" / "Reports"
+    reports.mkdir(parents=True)
+    file = reports / "one.md"
+    _ = file.write_bytes(b"An order")
+    entered: list[str] = []
+
+    original = FilesystemSourceReader.list_children
+
+    async def hold(
+        self: FilesystemSourceReader,
+        *,
+        location: dk.ReaderLocation,
+        limits: dk.SourceSelectionLimits,
+        limit: int | None = None,
+        cursor: dk.PageCursor | None = None,
+    ) -> dk.Page[dk.SourceEntry]:
+        entered.append(location.path)
+        await asyncio.to_thread(clock.wait_for_renewal)
+        return await original(self, location=location, limits=limits, limit=limit, cursor=cursor)
+
+    monkeypatch.setattr(FilesystemSourceReader, "list_children", hold)
+
+    def open_client() -> dk.Client:
+        return client_with_transactions(
+            config=database_backend.config.model_copy(
+                update={
+                    "source_selection": dk.SourceSelectionLimits(listing_timeout_seconds=allowed)
+                }
+            ),
+            transactions=database_backend.factory(clock=now),
+            integrations=dk.ClientIntegrations(
+                source_readers={"inputs": FilesystemSourceReader(root=tmp_path / "inputs")},
+                format_parsers={"document": TextParser()},
+            ),
+        )
+
+    project = await open_client().create_project(name="orders")
+    folder = dk.SourceFolder(location=_ROOT, idempotency_key="frozen")
+    result = await project.ingest_documents(folder=folder)
+    assert clock.finished
+    assert len(result.successes) == 1
+    assert not result.failures
+    file.unlink()
+    reopened = await open_client().get_project(name="orders")
+    assert await reopened.ingest_documents(folder=folder) == result
+    assert entered == ["Reports"]
+
+
+async def test_expired_listing_drains_after_takeover_and_replays_the_winner(
+    tmp_path: Path, database_backend: DatabaseBackend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = datetime.now(tz=UTC)
+    monkeypatch.setattr("domain_kernel.sources.application.service._SOURCE_HEARTBEAT_SECONDS", 0.05)
+    root = tmp_path / "inputs"
+    reports = root / "Reports"
+    reports.mkdir(parents=True)
+    file = reports / "winner.md"
+    _ = file.write_bytes(b"An order")
+    entered = asyncio.Event()
+    drained = asyncio.Event()
+    original = FilesystemSourceReader.list_children
+
+    async def hold_first(
+        self: FilesystemSourceReader,
+        *,
+        location: dk.ReaderLocation,
+        limits: dk.SourceSelectionLimits,
+        limit: int | None = None,
+        cursor: dk.PageCursor | None = None,
+    ) -> dk.Page[dk.SourceEntry]:
+        if not entered.is_set():
+            entered.set()
+            try:
+                _ = await asyncio.Event().wait()
+            finally:
+                drained.set()
+        return await original(self, location=location, limits=limits, limit=limit, cursor=cursor)
+
+    monkeypatch.setattr(FilesystemSourceReader, "list_children", hold_first)
+
+    def client() -> dk.Client:
+        return client_with_transactions(
+            config=database_backend.config,
+            transactions=database_backend.factory(clock=lambda: now),
+            integrations=dk.ClientIntegrations(
+                source_readers={"inputs": FilesystemSourceReader(root=root)},
+                format_parsers={"document": TextParser()},
+            ),
+        )
+
+    project = await client().create_project(name="orders")
+    competitor = await client().get_project(name="orders")
+    folder = dk.SourceFolder(location=_ROOT, idempotency_key="frozen")
+    original_owner = asyncio.create_task(project.ingest_documents(folder=folder))
+    try:
+        _ = await asyncio.wait_for(entered.wait(), timeout=15)
+        pending = await competitor.ingest_documents(folder=folder)
+        (busy,) = pending.failures
+        assert busy.code == "operation_in_progress"
+        now += timedelta(minutes=2)
+        result = await competitor.ingest_documents(folder=folder)
+        _ = await asyncio.wait_for(drained.wait(), timeout=15)
+        (lost,) = (await original_owner).failures
+        assert lost.code == "stale_state"
+    finally:
+        _ = original_owner.cancel()
+        _ = await asyncio.gather(original_owner, return_exceptions=True)
+    assert len(result.successes) == 1
+    assert not result.failures
+    file.unlink()
+    assert await project.ingest_documents(folder=folder) == result
+    assert len((await project.list_sources()).items) == 1

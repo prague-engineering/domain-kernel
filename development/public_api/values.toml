@@ -213,7 +213,7 @@
 "ExtractionProvenance" = { construction = "keywords", processing_fingerprint = "str", extractor_id = "str", extractor_version = "str", provider_model_id = "str | None = None", provider_endpoint = "str | None = None", provider_request_id = "str | None = None", input_tokens = "int | None = None", output_tokens = "int | None = None" }
 "FileDescriptor" = { alias = "Annotated[PDF | CSV | Excel | Word | Document | Ontology, Field(discriminator='format')]" }
 "FileInput" = { path = "str | Path | None = None", location = "ReaderLocation | None = None", expected_hash = "ContentHash | None = None" }
-"FileOrigin" = { construction = "keywords", reader = "str", provider_scope = "str", location = "str", provider_version = "str | None", acquired_at = "datetime", kind = "derived Literal['file'] = 'file'" }
+"FileOrigin" = { construction = "keywords", reader = "str", provider_scope = "str", location = "str", provider_version = "str | None", acquired_at = "datetime", listing_version = "str | None = None", kind = "derived Literal['file'] = 'file'" }
 "FilesystemReader" = { type = "derived Literal['filesystem'] = 'filesystem'", name = "NonEmpty", root = "str | Path" }
 "FilesystemStore" = { type = "derived Literal['filesystem'] = 'filesystem'", name = "NonEmpty", root = "str | Path" }
 "Flow" = { construction = "keywords", id = "FlowId", name = "str", display_name = "str", source_id = "ProcessNodeId", target_id = "ProcessNodeId", kind = "FlowKind", condition_id = "ConditionId | None", evidence = "tuple[()]" }

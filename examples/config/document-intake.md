@@ -150,7 +150,9 @@ parser ID, version and options in `processing`, effective `limits`,
 `policy_fingerprint`, `selected_pages` and location-specific `coverage`.
 Inspect each unit's `status`. Empty, unsupported, unreadable and deferred
 portions have distinct meanings. Check `omitted` for excluded locations.
-These include unselected sheets and page gaps. A long excluded interval can
+These include unselected sheets, page gaps and CSV records before a selected
+header. A three-field title before a two-field CSV header occupies `A1:C1`.
+A long excluded interval can
 use one external key of the form `pdf/pages/1001-2300`. A subset reader
 that returns only pages 4 and 8 still establishes the gaps 1–3 and 5–7.
 It cannot establish how many pages follow page 8 without an inventory.
@@ -277,6 +279,11 @@ If your parser raises `ResourceLimitError`, supply its typed `limit` and
 the measured `observed` amount when known. The SDK uses the applicable
 setting from the host to render advice for that operation. It discards
 private parser messages. An unknown setting gets general advice.
+
+The folder listing clock starts after admission. The SDK renews the
+selection claim during the wait and enumeration. On loss of ownership,
+reopen the project and retry the same key to recover the committed
+selection. If no selection was committed, the retry can list again.
 
 Set finite timeouts on blocking provider calls and bound access to the
 filesystem. A cancelled operation keeps its slot until its reader releases

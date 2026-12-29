@@ -7,6 +7,7 @@ from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from importlib import import_module
 from io import BytesIO
+from itertools import groupby, islice
 from typing import TYPE_CHECKING, Protocol, override, runtime_checkable
 from zipfile import ZipFile
 
@@ -336,11 +337,24 @@ def csv_table(
     )
 
 
+def _csv_preamble(*, rows: Sequence[Sequence[str]], header_row: int) -> Iterator[CoverageUnit]:
+    """Group only adjacent omitted records with the same actual field count."""
+    start = 1
+    for width, records in groupby(islice(rows, header_row - 1), key=len):
+        stop = start + sum(1 for _ in records) - 1
+        yield CoverageUnit(
+            locator=TabularDataMapper.cell_range(name="csv", start=start, stop=stop, width=width),
+            status=CoverageStatus.OMITTED,
+        )
+        start = stop + 1
+
+
 def csv_options(
     *,
     descriptor: CSV,
     limits: ProcessingLimits,
     tables: list[ParsedTable],
+    coverage: list[CoverageUnit],
 ) -> object:
     """Validate Docling's logical rows before projecting them into the SDK table."""
     from docling.backend.csv_backend import CsvDocumentBackend  # noqa: PLC0415
@@ -351,13 +365,10 @@ def csv_options(
         @override
         def convert(self) -> DoclingDocument:
             document = super().convert()
-            tables.append(
-                csv_table(
-                    rows=self.csv_data,
-                    header_row=descriptor.header_row,
-                    limits=limits,
-                )
-            )
+            table = csv_table(rows=self.csv_data, header_row=descriptor.header_row, limits=limits)
+            tables.append(table)
+            coverage.extend(_csv_preamble(rows=self.csv_data, header_row=descriptor.header_row))
+            coverage.extend(empty_table_unit(table=table, header_row=1))
             return document
 
     return CsvFormatOption(

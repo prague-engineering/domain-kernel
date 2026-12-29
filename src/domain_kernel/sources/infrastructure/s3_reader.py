@@ -12,7 +12,11 @@ from domain_kernel.shared.domain.validators.path_validation import PathValidatio
 from domain_kernel.shared.errors.source_read_error import SourceReadError
 from domain_kernel.shared.hashing import Hashing
 from domain_kernel.sources.application.contracts import ReaderLocation, SourceEntry, SourceEntryKind
-from domain_kernel.sources.application.ports import AcquiredSource, SourceBuffer, SourceReader
+from domain_kernel.sources.application.ports import (
+    AcquiredSource,
+    SourceBuffer,
+    WindowedSourceReader,
+)
 from domain_kernel.sources.domain.bounds import BoundExceededError
 from domain_kernel.sources.domain.errors.source_revision_mismatch_error import (
     SourceRevisionMismatchError,
@@ -78,7 +82,7 @@ def read_s3_body(*, response: GetObjectOutputTypeDef, limit: int) -> bytes:
 
 
 @final
-class S3ReaderAdapter(SourceReader):
+class S3ReaderAdapter(WindowedSourceReader):
     """Read and enumerate approved S3 objects with exact revision and byte guards."""
 
     def __init__(
@@ -120,6 +124,8 @@ class S3ReaderAdapter(SourceReader):
             request["ContinuationToken"] = token
         with self._connection.open() as client:
             page = s3_request(call=lambda: client.list_objects_v2(**request))
+        if len(page.get("Contents", [])) + len(page.get("CommonPrefixes", [])) > limit:
+            raise SourceReadError(message="S3 returned an overfull page of children.")
         items = S3EntryMapper.from_listing(
             page=page,
             prefix=prefix,
@@ -127,8 +133,8 @@ class S3ReaderAdapter(SourceReader):
             reader=self._config.name,
             scope=self._scope,
         )
-        if len(items) > limit or len({row.location.path for row in items}) != len(items):
-            raise SourceReadError(message="S3 returned an invalid or overfull page of children.")
+        if len({row.location.path for row in items}) != len(items):
+            raise SourceReadError(message="S3 returned duplicate children.")
         following: str | None = page.get("NextContinuationToken", "")
         if page.get("IsTruncated", False):
             if not following or following == token:
@@ -138,21 +144,26 @@ class S3ReaderAdapter(SourceReader):
         return Page(items=items, next_cursor=next_page(token=following, binding=binding))
 
     @override
-    async def list_children(
+    async def list_window(
         self,
         *,
         location: ReaderLocation,
         limits: SourceSelectionLimits,
-        limit: int = 100,
-        cursor: PageCursor | None = None,
+        limit: int,
+        cursor: PageCursor | None,
+        remaining: int,
     ) -> Page[SourceEntry]:
         """List and page only the immediate children under the configured prefix."""
         relative = self._relative(location=location, allow_root=True)
         prefix = self._prefix + (relative + "/" if relative else "")
-        binding = listing_binding(scope=self._scope, location=location, limits=limits, limit=limit)
+        binding = listing_binding(
+            scope=self._scope, location=location, limits=limits, limit=limit, remaining=remaining
+        )
         token = read_continuation(cursor=cursor, binding=binding)
         return await run_s3_request(
-            call=lambda: self._children(prefix=prefix, limit=limit, binding=binding, token=token)
+            call=lambda: self._children(
+                prefix=prefix, limit=min(limit, remaining), binding=binding, token=token
+            )
         )
 
     def _fetch(
@@ -211,6 +222,7 @@ class S3ReaderAdapter(SourceReader):
         relative = self._relative(location=location)
         key = self._prefix + relative
         pin = None
+        entry_guard = None
         if expected is not None:
             origin = expected.origin
             if (
@@ -221,7 +233,7 @@ class S3ReaderAdapter(SourceReader):
             ):
                 raise SourceRevisionMismatchError
             pin = origin.provider_version
-        entry_guard = None
+            entry_guard = origin.listing_version
         if expected_entry is not None:
             if (
                 expected_entry.location != location
@@ -229,6 +241,7 @@ class S3ReaderAdapter(SourceReader):
                 or expected_entry.provider_item_id != key
                 or expected_entry.kind is not SourceEntryKind.FILE
                 or expected_entry.provider_version is None
+                or (entry_guard is not None and entry_guard != expected_entry.provider_version)
             ):
                 raise SourceRevisionMismatchError
             entry_guard = expected_entry.provider_version
@@ -255,6 +268,7 @@ class S3ReaderAdapter(SourceReader):
                     provider_scope=self._scope,
                     location=relative,
                     provider_version=version,
+                    listing_version=entry_guard if entry_guard != version else None,
                     acquired_at=datetime.now(tz=UTC),
                 ),
                 byte_length=len(data),

@@ -130,11 +130,15 @@ class LimitRecord:
             f"{c.path}={c.value if c.value is not None else c.state.value}"
             for c in self.constraints
         )
-        value = self.effective if self.effective is not None else self.state.value
+        effective = (
+            f"{self.state.value} {self.effective} {self.unit}"
+            if self.effective is not None
+            else f"{self.state.value} (unit {self.unit})"
+        )
         return (
             f"{self.operation} uses {self.path} "
             f"({self.origin.value}, configured {self.configured}). "
-            f"Effective {self.state.value} {value} {self.unit}. Constraints {facts}. "
+            f"Effective {effective}. Constraints {facts}. "
             f"Controlled by {', '.join(self.controlling)}. {self.next_action}"
         )
 
