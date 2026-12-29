@@ -139,6 +139,14 @@ The check includes the configured path and the target of a symbolic link. Multip
 
 The database can change after preparation. At transaction entry a read-only connection checks the journal mode and holds a read lock until the operation obtains its own lock. A deferred read must touch the database to acquire that lock. A writer uses `BEGIN IMMEDIATE`. If another writer needs to finish, the SDK releases the temporary reader before waiting. A recognized SQLite busy error at commit is retryable after rollback. For an unknown outcome follow [transaction recovery](#uncertain-transaction-outcomes).
 
+### Back up and restore local SQLite
+
+Follow the [operator procedure](../sqlite-maintenance.md) to create a private snapshot with [WorkspaceMaintenance](../../src/domain_kernel/maintenance/api.py). Maintenance requires local writer exclusion and settled external work. The [snapshot reader](../../src/domain_kernel/maintenance/snapshot_reader.py) holds SQLite writer lock ranges in a separate process while SQLite interprets the private main and WAL pair. Closing an extra descriptor in the application process could release its SQLite locks. Ordinary inspection retains the WAL refusal above.
+
+A [logical inventory](../../src/domain_kernel/maintenance/inventory.py) covers the mapped records, exact pins, stored wire 2.0 bundles, audit-selected filesystem copies and explicit absences. A separate receipt binds the physical backup and the measured origin. Restore appends a held installation. An independent process checks the inventory and installation separately and publishes with one exclusive directory move. See the [depot and interruption checks](../../tests/integration/sdk/test_maintenance.py).
+
+Only restored copies have the additional SQLite table `dk_restore` and family `restoration` version 1. The registry requires both, with an exact definition and a closed [installation and work history](../../src/domain_kernel/shared/infrastructure/persistence/restoration.py). Each new installation starts held. Changes use the existing reserved writer and append an actor, binding or withdrawal and decision at the inspected version. No existing workspace needs a schema change. Restored copies require a reader that understands this family. PostgreSQL does not acquire it.
+
 ### WS-1 recognition and writes
 
 The [SQLite manifest](../../src/domain_kernel/shared/infrastructure/persistence/workspace_format.py) binds WS-1 to schema 16, the [mapped tables and indexes](../../src/domain_kernel/shared/infrastructure/persistence/schema_metadata.py) and the SQLite-only `dk_record_format` table. The `DKWS` application ID identifies the file type. Only `dk_schema` owns the relational revision. An application ID by itself grants no permission to initialize or write.

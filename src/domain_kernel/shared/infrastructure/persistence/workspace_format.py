@@ -294,3 +294,7 @@ FAMILIES: Final = (
 # These four roots are intentionally allowed only by their enclosing codec.
 EXTRA_ROOTS: Final = frozenset({_BatchedDraft, _ProposalBatch, CompiledSnapshot, DomainModelBundle})
 RECORD_VERSIONS: Final = tuple(sorted((family.name, family.version) for family in FAMILIES))
+
+# Optional on restored SQLite copies only. Never change an original to add this family.
+RESTORATION: Final = ("restoration", 1)
+RESTORE_TABLE: Final = "CREATE TABLE dk_restore (sequence INTEGER PRIMARY KEY, entry BLOB NOT NULL)"
