@@ -98,8 +98,9 @@ jobs:
       fail-fast: false
       max-parallel: 4
       matrix:
+        # Queue both interpreters' longer installs while the SDK groups run.
+        group: [combined, media, documents, base, specialty]
         python: ['3.13', '3.14']
-        group: [base, documents, specialty, media, combined]
     services:
       postgres:
         image: postgres:18.6-bookworm@sha256:f1ea2a1a4fb7b68d4836be1fdcb8a6466a89b072158bf9d97663600538c294c5
