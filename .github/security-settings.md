@@ -40,8 +40,10 @@ against compromise of the administrator account itself.
 ## Actions and vulnerability reporting
 
 `actions-permissions.json` requires SHA pins and selects an allowlist.
-`allowed-actions.json` permits the nine action repositories currently in CI, with
-no blanket exception for verified publishers or GitHub-owned actions. Review and
+`allowed-actions.json` permits the action repositories used in CI, with
+no blanket exception for verified publishers or GitHub-owned actions. It permits
+`actions/cache` only at the reviewed commit. When upgrading that action, review
+the new commit and apply its exact allowlist entry before running CI. Review and
 update the allowlist when adding an action, including nested actions. Apply the
 files to the `/actions/permissions` and `/actions/permissions/selected-actions`
 repository API endpoints respectively, using `PUT --input`.

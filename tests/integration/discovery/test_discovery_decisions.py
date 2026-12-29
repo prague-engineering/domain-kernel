@@ -70,6 +70,8 @@ _PAIRS = (
 )
 _SCOPE = "Verify the directed responsibilities stated by the owner."
 _DEADLINE = 5
+# Journal and workspace reservations share the stage budget with the simulated call.
+_TIMEOUT_STAGE_SECONDS = 2.0
 _ELIGIBLE_COUNT = 2
 type _Setting = Literal[
     "default", "opt-out", "custom", "foreign", "mixed", "timeout", "partial", "failed-fallback"
@@ -267,7 +269,7 @@ async def _exercise(  # noqa: PLR0915 - Keep the existing default transport fixt
         directory=tmp_path / "audit",
         profile="openai-luna-xhigh-fixture",
         proposal_batching=True,
-        stage_timeout_seconds=0.2 if setting == "timeout" else 300.0,
+        stage_timeout_seconds=_TIMEOUT_STAGE_SECONDS if setting == "timeout" else 300.0,
         decisions_enabled=False if setting == "opt-out" else None,
         stage_routes={
             DiscoveryStage.ENDPOINTS: DiscoveryStageRoute(
@@ -307,6 +309,7 @@ async def _exercise(  # noqa: PLR0915 - Keep the existing default transport fixt
         with pytest.raises(InferenceError, match="timed out"):
             _ = await model.extract_proposals(source_revisions=[source.revision])
         assert attempts.count("decisions") == 1
+        assert attempts.count("decisions-cancelled") == 1
         assert not endpoint_requests
         return
     if setting == "failed-fallback":
@@ -440,7 +443,12 @@ def _classification(
         assert 0 < timeout_seconds <= _DEADLINE
         sent.append(_MAP.validate_python(body))
         if setting == "timeout":
-            await asyncio.Future[None]()
+            assert timeout_seconds <= _TIMEOUT_STAGE_SECONDS
+            try:
+                await asyncio.Future[None]()
+            except asyncio.CancelledError:
+                attempts.append("decisions-cancelled")
+                raise
         return _answer_packet(body=body, setting=setting)
 
     return classify

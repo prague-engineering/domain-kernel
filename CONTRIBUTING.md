@@ -176,10 +176,27 @@ Verify changed SDK behaviour through its public entry points wherever applicable
 
 Distinguish deterministic fixture-based verification from live provider evidence. Passing a test against controlled model responses does not establish the quality of live discovery.
 
-Use the Python 3.13 SDK job to compare statement and branch coverage. It runs the SDK
-suite against SQLite and disposable PostgreSQL, including Python subprocesses. The job summary
-lists the selected test and skip counts. Download `sdk-coverage` for the JSON and HTML reports.
-Python 3.14 checks compatibility; notebook and provisioned-asset checks have their own evidence.
+CI runs eight [SDK test groups](development/sdk_checks.py) on each Python version.
+Four groups cover discovery. The others cover review, workspace and reconciliation,
+other integration tests, and the complete pre-commit unit selection. Local hooks still
+run the unit suite. CI runs that selection once with coverage while the locked package
+jobs run the remaining Python hooks and verify distributions.
+
+On pull requests and pushes to main, one job per Python version prepares the
+locked document wheels. Jobs that need them restore the uv cache and still run
+their own locked installs. Independent consumer installations, dependency audits,
+tag builds and manual runs do not use that cache.
+
+Retry a failed SDK group from its GitHub Actions job to rerun that group and its
+dependents. The coverage jobs compare every recorded pytest ID against a fresh
+collection for the same revision and interpreter. Missing groups, duplicate tests,
+failed cases and changed reports block the required quality checks. Successful
+siblings from the same run remain usable on retry.
+
+Use the Python 3.13 SDK coverage job to compare statement and branch coverage across
+SQLite, disposable PostgreSQL and Python subprocesses. Its summary lists the test and
+skip counts. Download `sdk-coverage` for JSON and HTML reports. Python 3.14 checks
+compatibility. Notebook and provisioned-asset checks have their own evidence.
 Compare only runs with the same test selection, adapters and coverage configuration.
 There is no minimum threshold. Add tests that protect behavior, not just lines.
 

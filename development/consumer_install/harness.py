@@ -2,11 +2,8 @@
 
 from __future__ import annotations
 
-import hashlib
 import os
 import shutil
-from http import HTTPStatus
-from http.client import HTTPSConnection
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
 from urllib.parse import urlsplit
@@ -18,6 +15,7 @@ from development.consumer_install.inventory import Inventory
 from development.consumer_install.matrix import ROOT
 from development.consumer_install.report import parse_cases, save
 from development.consumer_install.tools import HarnessTools
+from development.consumer_install.vocabulary import provision_vocabulary
 from development.package_profiles import CHECKS
 from development.wire2.check import check_consumer
 
@@ -27,30 +25,6 @@ if TYPE_CHECKING:
     from development.consumer_install.report import Verdict
 
 _HERE = Path(__file__).parent
-
-
-def provision_vocabulary(*, root: Path) -> Path:
-    """Stage tiktoken's pinned data file before prohibiting consumer network access."""
-    host = "openaipublic.blob.core.windows.net"
-    path = "/encodings/o200k_base.tiktoken"
-    expected = "446a9538cb6c348e3516120d7c08b09f57c36495e2acfffe59a5bf8b0cfb1a2d"
-    connection = HTTPSConnection(host, timeout=45)
-    try:
-        connection.request("GET", path)
-        response = connection.getresponse()
-        if response.status != HTTPStatus.OK:
-            raise OSError("Unable to provision the offline o200k_base vocabulary")
-        data = response.read()
-    finally:
-        connection.close()
-    if hashlib.sha256(data).hexdigest() != expected:
-        raise ValueError("Unexpected o200k_base vocabulary digest")
-    cache = root / "vocabulary"
-    cache.mkdir()
-    # Match the cache name used by tiktoken. SHA-256 above verifies the data.
-    key = hashlib.sha1(f"https://{host}{path}".encode(), usedforsecurity=False).hexdigest()
-    _ = (cache / key).write_bytes(data)
-    return cache
 
 
 def _import_roots(site: Path) -> set[str]:

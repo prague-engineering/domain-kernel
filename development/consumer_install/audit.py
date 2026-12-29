@@ -68,10 +68,12 @@ def fetch_metadata(*, host: str, path: str, data: bytes | None = None) -> bytes:
 
 def _registry_file(selection: Selection) -> RegistryFile:
     """Select the precise distribution file. Never use the first release upload time."""
-    raw = fetch_metadata(
-        host="pypi.org",
-        path=f"/pypi/{quote(selection.name, safe='')}/{quote(selection.version, safe='')}/json",
-    )
+    path = f"/pypi/{quote(selection.name, safe='')}/{quote(selection.version, safe='')}/json"
+    try:
+        raw = fetch_metadata(host="pypi.org", path=path)
+    except TimeoutError:
+        # A timed-out connection is closed. Retry this read once with a fresh connection.
+        raw = fetch_metadata(host="pypi.org", path=path)
     files = [f for f in _Release.model_validate_json(raw).urls if f.filename == selection.filename]
     if len(files) != 1 or not files[0].digests.get("sha256"):
         msg = f"Unverified PyPI file {selection.filename}"

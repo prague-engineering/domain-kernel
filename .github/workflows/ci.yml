@@ -67,12 +67,20 @@ jobs:
           python-version: '3.13'
           enable-cache: false
       - run: uv build --no-sources
+      - name: Restore the offline tokenizer input
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: dist/o200k_base.tiktoken
+          key: o200k-v1-${{ hashFiles('development/consumer_install/vocabulary.py') }}
+      - name: Verify the vocabulary once before distributing it to isolated consumers
+        run: python3 -m development.consumer_install.vocabulary dist/o200k_base.tiktoken
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: independent-inputs
           path: |
             dist/*.whl
             dist/*.tar.gz
+            dist/o200k_base.tiktoken
           if-no-files-found: error
           retention-days: 7
 
@@ -81,7 +89,7 @@ jobs:
     needs: [candidate, security]
     if: always() && !cancelled() && needs.candidate.result == 'success'
     env:
-      DK_PR157_PILLOW: ${{ needs.security.outputs.pillow }}
+      DK_PR163_PILLOW: ${{ needs.security.outputs.pillow }}
     runs-on: ubuntu-latest
     # Clean Debian userspace with no system JRE. The observer also checks bundled files.
     container: debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
@@ -90,8 +98,9 @@ jobs:
       fail-fast: false
       max-parallel: 4
       matrix:
+        # Queue both interpreters' longer installs while the SDK groups run.
+        group: [combined, media, documents, base, specialty]
         python: ['3.13', '3.14']
-        group: [base, documents, specialty, media, combined]
     services:
       postgres:
         image: postgres:18.6-bookworm@sha256:f1ea2a1a4fb7b68d4836be1fdcb8a6466a89b072158bf9d97663600538c294c5
@@ -120,10 +129,12 @@ jobs:
         with:
           name: independent-inputs
           path: ${{ runner.temp }}/candidate
+          digest-mismatch: error
       - name: Run isolated installations and audit their actual resolutions
         shell: bash
         env:
           DK_TEST_POSTGRES_DSN: postgresql://dk_tour:disposable-ci@postgres:5432/domain_kernel
+          DK_TEST_VOCABULARY: ${{ runner.temp }}/candidate/o200k_base.tiktoken
           GROUP: ${{ matrix.group }}
           PYTHON: ${{ matrix.python }}
         run: |
@@ -151,12 +162,41 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  # One writer per Python version. Only uv's locked wheel cache is shared.
+  # Fresh installation, audit, tag and manual runs never consume this cache.
+  document_cache:
+    if: github.event_name != 'schedule'
+    name: Locked document downloads (Python ${{ matrix.python }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.13', '3.14']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        id: uv
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: ${{ matrix.python }}
+          enable-cache: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+          cache-dependency-glob: uv.lock
+          cache-suffix: documents-${{ env.UV_VERSION }}
+          prune-cache: false
+          save-cache: true
+      - name: Fetch locked document wheels without installing the project
+        if: (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && steps.uv.outputs.cache-hit != 'true'
+        run: uv sync --locked --no-install-project --no-default-groups --no-build --extra documents
+
   quality:
     if: always() && github.event_name != 'schedule'
     name: Quality (Python ${{ matrix.python }})
-    needs: [candidate, locked, independent, security]
+    needs: [candidate, document_cache, locked, sdk, sdk_report, independent, security]
     env:
-      DK_PR157_PILLOW: ${{ needs.security.outputs.pillow }}
+      DK_PR163_PILLOW: ${{ needs.security.outputs.pillow }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
@@ -176,10 +216,12 @@ jobs:
         with:
           name: independent-inputs
           path: ${{ runner.temp }}/candidate
+          digest-mismatch: error
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: consumer-*
           path: ${{ runner.temp }}/reports
+          digest-mismatch: error
       - name: Require 34 complete installation reports for the same candidate
         run: |
           uv run --locked python -m development.consumer_install verify \
@@ -189,22 +231,25 @@ jobs:
         if: always()
         run: |
           test '${{ needs.candidate.result }}' = success
+          test '${{ needs.document_cache.result }}' = success
           test '${{ needs.independent.result }}' = success
           test '${{ needs.locked.result }}' = success
+          test '${{ needs.sdk.result }}' = success
+          test '${{ needs.sdk_report.result }}' = success
           test '${{ needs.security.result }}' = success
 
-  locked:
+  sdk:
     if: github.event_name != 'schedule'
-    name: Locked quality (Python ${{ matrix.python }})
-    needs: candidate
+    name: SDK ${{ matrix.group }} (Python ${{ matrix.python }})
+    needs: [candidate, document_cache]
     runs-on: ubuntu-latest
-    # Both versions run the full SDK suite and isolated package checks.
-    timeout-minutes: 90
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         python: ['3.13', '3.14']
-    services:
+        group: [schema, extraction, pipeline, discovery, review, workspace, integration, unit]
+    services: &sdk-databases
       postgres:
         image: postgres:18.6-bookworm@sha256:f1ea2a1a4fb7b68d4836be1fdcb8a6466a89b072158bf9d97663600538c294c5
         env:
@@ -220,12 +265,166 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - &document-uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: ${{ env.UV_VERSION }}
-          python-version: ${{ matrix.python }}
-          enable-cache: true
+          python-version: ${{ matrix.python || '3.13' }}
+          enable-cache: >-
+            ${{ (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
+            && (!matrix.group || matrix.group == 'integration' || matrix.group == 'discovery') }}
           cache-dependency-glob: uv.lock
+          cache-suffix: documents-${{ env.UV_VERSION }}
+          prune-cache: false
+          save-cache: false
+      - name: Install locked extras for this test group
+        shell: bash
+        env:
+          GROUP: ${{ matrix.group }}
+        run: |
+          # Only the source and document-window groups exercise Docling.
+          # Avoid several GB of PyTorch and CUDA wheels in each other group.
+          documents=()
+          case "$GROUP" in discovery|integration) documents=(--extra documents) ;; esac
+          uv sync --locked --extra ontology --extra linkml --extra discovery-workflow \
+            --extra inference --extra matching --extra s3 --extra sharepoint --extra postgres \
+            "${documents[@]}"
+      - &sdk-inputs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: independent-inputs
+          path: ${{ runner.temp }}/candidate
+          digest-mismatch: error
+      - &sdk-tokenizer
+        name: Stage the pinned offline tokenizer for document tests
+        shell: bash
+        env:
+          DK_TEST_VOCABULARY: ${{ runner.temp }}/candidate/o200k_base.tiktoken
+        run: |
+          uv run --locked --no-sync python - <<'PY' >> "$GITHUB_ENV"
+          import os
+          from pathlib import Path
+          from development.consumer_install.vocabulary import provision_vocabulary
+
+          directory = provision_vocabulary(root=Path(os.environ["RUNNER_TEMP"]))
+          print(f"TIKTOKEN_CACHE_DIR={directory}")
+          PY
+      - name: Run the selected tests with branch and subprocess coverage
+        env:
+          DK_TEST_POSTGRES_DSN: postgresql://dk_tour:disposable-ci@127.0.0.1:55432/domain_kernel
+          GROUP: ${{ matrix.group }}
+        run: >-
+          uv run --locked --no-sync python -u -m development.sdk_checks
+          --group "$GROUP" --output "$RUNNER_TEMP/results"
+      - name: Preserve only this successful group for the current run
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sdk-${{ matrix.python }}-${{ matrix.group }}
+          path: ${{ runner.temp }}/results
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  sdk_report:
+    name: SDK coverage and controls (Python ${{ matrix.python }})
+    needs: sdk
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.13', '3.14']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - *document-uv
+      - &sdk-environment
+        name: Install the locked SDK test environment
+        run: >-
+          uv sync --locked --extra ontology --extra linkml --extra documents --extra discovery-workflow
+          --extra inference --extra matching --extra s3 --extra sharepoint --extra postgres
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: sdk-${{ matrix.python }}-*
+          path: ${{ runner.temp }}/groups
+          digest-mismatch: error
+      - name: Check the complete selection and combine coverage and mandatory controls
+        shell: bash
+        run: |
+          report="$RUNNER_TEMP/sdk-coverage"
+          uv run --locked --no-sync python -m development.sdk_checks \
+            --reports "$RUNNER_TEMP/groups" --output "$report"
+          uv run --locked --no-sync python -m development.consumer_install.controls \
+            --junit "$RUNNER_TEMP"/groups/*/pytest.xml --output "$RUNNER_TEMP/controls"
+          export COVERAGE_FILE="$report/.coverage"
+          uv run --locked --no-sync coverage report --show-missing
+          uv run --locked --no-sync coverage json -o "$report/coverage.json"
+      - name: Preserve mandatory control outcomes
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: consumer-controls-${{ matrix.python }}
+          path: ${{ runner.temp }}/controls/controls.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+      - name: Summarize SDK coverage
+        if: matrix.python == '3.13'
+        run: |
+          report="$RUNNER_TEMP/sdk-coverage"
+          COVERAGE_FILE="$report/.coverage" uv run --locked --no-sync coverage html -d "$report/html"
+          uv run --locked --no-sync python - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          import os
+          from pathlib import Path
+          from xml.etree import ElementTree
+
+          report = Path(os.environ["RUNNER_TEMP"]) / "sdk-coverage"
+          totals = json.loads((report / "coverage.json").read_text(encoding="utf-8"))["totals"]
+          files = (report.parent / "groups").glob("*/pytest.xml")
+          suites = [ElementTree.parse(path).getroot().find("testsuite") for path in files]
+          tests = sum(int(suite.attrib["tests"]) for suite in suites)
+          skipped = sum(int(suite.attrib["skipped"]) for suite in suites)
+          print("### SDK coverage (Python 3.13, SQLite and PostgreSQL)")
+          print(f"\nCollected: {tests}; skipped: {skipped}.")
+          print("\n| Metric | Covered / total | Coverage |")
+          print("| --- | ---: | ---: |")
+          for name, count, total in (
+              ("Statements", "covered_lines", "num_statements"),
+              ("Branches", "covered_branches", "num_branches"),
+          ):
+              print(f"| {name} | {totals[count]:,} / {totals[total]:,} | "
+                    f"{totals[count] / totals[total]:.1%} |")
+          PY
+      - name: Preserve SDK coverage reports
+        if: matrix.python == '3.13'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sdk-coverage
+          path: |
+            ${{ runner.temp }}/sdk-coverage/coverage.json
+            ${{ runner.temp }}/sdk-coverage/html
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  locked:
+    if: github.event_name != 'schedule'
+    name: Locked quality (Python ${{ matrix.python }})
+    needs: [candidate, document_cache]
+    runs-on: ubuntu-latest
+    # Verify distributions independently while SDK groups run on the same candidate.
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.13', '3.14']
+    services: *sdk-databases
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - *document-uv
       - name: Verify committed and synchronized lockfile
         run: |
           git ls-files --error-unmatch uv.lock
@@ -248,82 +447,15 @@ jobs:
           if os.environ['RELEASE_TAG'] != expected:
               sys.exit(f'Release tag must be {expected}')
           PY
-      - name: Lint, format, strict types, fast unit tests, and repository hygiene
-        # These two JavaScript hooks run in the required Documentation quality job.
+      - name: Lint, format, strict types and repository hygiene
+        # Documentation quality owns the JS hooks. SDK unit runs the full
+        # pre-commit test selector with coverage on each interpreter.
         env:
-          SKIP: docs-format,docs-lint
+          SKIP: docs-format,docs-lint,pytest
         run: uv run --locked pre-commit run --all-files
-      - name: Stage the pinned offline tokenizer for document tests
-        shell: bash
-        run: |
-          uv run --locked --no-sync python - <<'PY' >> "$GITHUB_ENV"
-          import os
-          from pathlib import Path
-          from development.consumer_install.harness import provision_vocabulary
-
-          directory = provision_vocabulary(root=Path(os.environ["RUNNER_TEMP"]))
-          print(f"TIKTOKEN_CACHE_DIR={directory}")
-          PY
-      - name: SDK suite with coverage (notebook tooling has its own job)
-        env:
-          DK_TEST_POSTGRES_DSN: postgresql://dk_tour:disposable-ci@127.0.0.1:55432/domain_kernel
-        run: |
-          report="$RUNNER_TEMP/sdk-coverage"
-          pytest_args=("--junitxml=$report/pytest.xml")
-          if [ '${{ matrix.python }}' = '3.13' ]; then
-            pytest_args+=("--cov-report=json:$report/coverage.json" "--cov-report=html:$report/html")
-          fi
-          uv run --locked --extra ontology --extra linkml --extra documents --extra discovery-workflow --extra inference \
-            --extra matching --extra s3 --extra sharepoint --extra postgres \
-            pytest -m "not notebook" --cov --cov-report=term-missing "${pytest_args[@]}"
-          uv run --locked --no-sync python -m development.consumer_install.controls \
-            --junit "$report/pytest.xml" --output "$RUNNER_TEMP/controls"
-        shell: bash
-      - name: Preserve mandatory control outcomes
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: consumer-controls-${{ matrix.python }}
-          path: ${{ runner.temp }}/controls/controls.json
-          if-no-files-found: error
-          retention-days: 14
-      - name: Summarize SDK coverage
-        if: matrix.python == '3.13'
-        run: |
-          uv run --locked --no-sync python - <<'PY' >> "$GITHUB_STEP_SUMMARY"
-          import json
-          import os
-          from pathlib import Path
-          from xml.etree import ElementTree
-
-          report = Path(os.environ["RUNNER_TEMP"]) / "sdk-coverage"
-          totals = json.loads((report / "coverage.json").read_text(encoding="utf-8"))["totals"]
-          suite = ElementTree.parse(report / "pytest.xml").getroot().find("testsuite")
-          assert suite is not None
-          print("### SDK coverage (Python 3.13, SQLite and PostgreSQL)")
-          print(f"\nCollected: {suite.attrib['tests']}; skipped: {suite.attrib['skipped']}.")
-          print("\n| Metric | Covered / total | Coverage |")
-          print("| --- | ---: | ---: |")
-          for name, count, total in (
-              ("Statements", "covered_lines", "num_statements"),
-              ("Branches", "covered_branches", "num_branches"),
-          ):
-              print(f"| {name} | {totals[count]:,} / {totals[total]:,} | "
-                    f"{totals[count] / totals[total]:.1%} |")
-          PY
-      - name: Preserve SDK coverage reports
-        if: matrix.python == '3.13'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: sdk-coverage
-          path: |
-            ${{ runner.temp }}/sdk-coverage/coverage.json
-            ${{ runner.temp }}/sdk-coverage/html
-          if-no-files-found: error
-          retention-days: 7
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: independent-inputs
-          path: ${{ runner.temp }}/candidate
+      - *sdk-environment
+      - *sdk-inputs
+      - *sdk-tokenizer
       - name: Build wheel and source distribution twice and compare
         run: |
           uv build --no-sources
@@ -387,9 +519,12 @@ jobs:
 
   notebook:
     if: github.event_name != 'schedule'
+    needs: document_cache
     name: Notebook preview
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      ROBOT_SHA256: '53cd275c8e4c0dad1fc2c1c34174876795cd7d6b6926e1444adcbb0cb3c7ab26'
     services:
       postgres:
         image: postgres:18.6-bookworm@sha256:f1ea2a1a4fb7b68d4836be1fdcb8a6466a89b072158bf9d97663600538c294c5
@@ -406,12 +541,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          version: ${{ env.UV_VERSION }}
-          python-version: '3.13'
-          enable-cache: true
-          cache-dependency-glob: uv.lock
+      - *document-uv
       - name: Install locked notebook development tooling
         run: uv sync --locked --group notebook --extra documents --extra ontology --extra linkml --extra s3 --extra sharepoint --extra postgres
       - name: Check pairing, capability coverage, source pins and saved outputs
@@ -433,12 +563,27 @@ jobs:
           tests/integration/discovery/test_discovery_recovery.py tests/integration/discovery/test_discovery_lease_takeover.py
           tests/integration/discovery/test_discovery_workflow.py tests/integration/sources/test_source_ingestion.py
           tests/integration/sources/test_artifact_delivery.py
+      - name: Restore pinned notebook ontologies
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/tour-originals
+          key: tour-ontologies-v1-${{ hashFiles('examples/notebooks/fixtures/ontology-acquisition.json') }}
+      - name: Restore the pinned ROBOT engine
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/robot-1.9.11.jar
+          key: tour-robot-v1-${{ env.ROBOT_SHA256 }}
       - name: Provision exact formal engine and notebook ontologies
         run: |
           jar="$RUNNER_TEMP/robot-1.9.11.jar"
-          curl --fail --silent --show-error --location --proto '=https' --retry 2 \
-            "https://github.com/ontodev/robot/releases/download/v1.9.11/robot.jar" -o "$jar"
-          printf '%s  %s\n' 53cd275c8e4c0dad1fc2c1c34174876795cd7d6b6926e1444adcbb0cb3c7ab26 "$jar" \
+          test ! -L "$jar"
+          test ! -L "$RUNNER_TEMP/tour-originals"
+          if [ ! -e "$jar" ]; then
+            curl --fail --silent --show-error --location --proto '=https' --retry 2 \
+              "https://github.com/ontodev/robot/releases/download/v1.9.11/robot.jar" -o "$jar"
+          fi
+          test -f "$jar"
+          printf '%s  %s\n' "$ROBOT_SHA256" "$jar" \
             | sha256sum --check --strict
           uv run --locked --no-sync --offline python -m examples.notebooks.originals \
             --directory "$RUNNER_TEMP/tour-originals" --group ontologies --download
@@ -448,8 +593,14 @@ jobs:
         run: >-
           uv run --locked --no-sync --offline pytest
           tests/integration/modeling/interchange/test_ontology_reasoning.py tests/integration/modeling/interchange/test_ontology_modules.py
+      - name: Restore pinned manufacturing PDFs
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/manufacturing
+          key: tour-manufacturing-v1-${{ hashFiles('examples/notebooks/fixtures/manufacturing-acquisition.json') }}
       - name: Provision the pinned manufacturing publisher PDFs
         run: |
+          test ! -L "$RUNNER_TEMP/manufacturing"
           uv run --locked --no-sync python -m examples.notebooks.originals \
             --group manufacturing --directory "$RUNNER_TEMP/manufacturing" --download
           printf 'DK_TEST_MANUFACTURING_ORIGINALS=%s\n' "$RUNNER_TEMP/manufacturing" >> "$GITHUB_ENV"
@@ -483,8 +634,7 @@ jobs:
         with:
           version: ${{ env.UV_VERSION }}
           python-version: '3.13'
-          enable-cache: true
-          cache-dependency-glob: uv.lock
+          enable-cache: false
       # Native audit includes all extras and dependency groups without installing them.
       - name: Audit locked dependencies
         id: audit
@@ -497,6 +647,7 @@ jobs:
 
   docs:
     if: github.event_name != 'schedule'
+    needs: document_cache
     name: Documentation quality
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -518,10 +669,7 @@ jobs:
         with:
           version: ${{ env.PNPM_VERSION }}
           run_install: false
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          version: ${{ env.UV_VERSION }}
-          python-version: '3.13'
+      - *document-uv
       - run: pnpm install --frozen-lockfile
       - run: pnpm --filter @domain-kernel/docs exec playwright install --with-deps chromium
       - run: pnpm check:docs

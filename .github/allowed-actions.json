@@ -3,6 +3,7 @@
   "verified_allowed": false,
   "patterns_allowed": [
     "actions/attest@*",
+    "actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
     "actions/checkout@*",
     "actions/download-artifact@*",
     "actions/upload-artifact@*",
