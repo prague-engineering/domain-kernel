@@ -469,3 +469,45 @@ async def test_native_pdf_counts_text_and_chunks_before_page_selection(
             for item in result.evidence
             if isinstance(item.locator, dk.DocumentSpan) and item.locator.section is None
         ] == [dk.DocumentSpan(page=p, start=0, end=len(ledger.DUPLICATE)) for p in (4, 8)]
+
+
+@pytest.mark.parametrize(("initial", "changed"), [(7, 8), (8, 7)])
+async def test_reopen_pdf_after_a_page_cap_change_preserves_exact_capture(
+    tmp_path: Path, initial: int, changed: int
+) -> None:
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    _ = (inputs / "report.pdf").write_bytes(ledger.report_pdf())
+    limited = await _client(root=tmp_path, retain=False, max_pages=initial).create_project(
+        name="orders"
+    )
+    selected = dk.PDF(path="report.pdf", pages=[4, 7])
+    original = await limited.ingest_document(document=selected, idempotency_key="earlier")
+    assert original.intake is not None
+    tail = dk.ExternalLocation(key="pdf/pages/8-8")
+    assert (tail in original.intake.omitted) is (initial < len(ledger.PAGES))
+    citation, _ = _pages(receipt=original)
+    other = await _client(root=tmp_path, retain=False, max_pages=changed).get_project(name="orders")
+    assert (await other.get_evidence(evidence=citation)).excerpt == ledger.DUPLICATE
+    with pytest.raises(dk.IdempotencyConflictError, match="reacquire"):
+        _ = await other.ingest_document(document=selected, idempotency_key="earlier")
+    fresh = await other.ingest_document_revision(
+        source=await other.get_source(source_id=original.source_id),
+        document=selected,
+        idempotency_key="again",
+    )
+    assert fresh.intake is not None
+    assert (tail in fresh.intake.omitted) is (changed < len(ledger.PAGES))
+    assert fresh.revision == original.revision
+    assert fresh.intake.policy_fingerprint != original.intake.policy_fingerprint
+    assert fresh.processing_fingerprint == original.processing_fingerprint
+    assert fresh.evidence == original.evidence
+    assert (await limited.get_evidence(evidence=citation)).excerpt == ledger.DUPLICATE
+    strict = await _client(root=tmp_path, retain=False, max_pages=6).get_project(name="orders")
+    with pytest.raises(dk.ResourceLimitError) as denied:
+        _ = await strict.get_evidence(evidence=citation)
+    assert (
+        denied.value.limit
+        == dk.inspect_limits(operation=strict.get_evidence)["processing.max_pages"]
+    )
+    assert denied.value.observed == original.intake.selected_pages[-1]

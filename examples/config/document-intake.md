@@ -150,9 +150,11 @@ parser ID, version and options in `processing`, effective `limits`,
 `policy_fingerprint`, `selected_pages` and location-specific `coverage`.
 Inspect each unit's `status`. Empty, unsupported, unreadable and deferred
 portions have distinct meanings. Check `omitted` for excluded locations.
-These include unselected sheets and page gaps. A long excluded tail uses
-one external key of the form `pdf/pages/1001-2300`. Completion of a
-selection makes no claim about omitted input. No model is called.
+These include unselected sheets and page gaps. A long excluded interval can
+use one external key of the form `pdf/pages/1001-2300`. A subset reader
+that returns only pages 4 and 8 still establishes the gaps 1–3 and 5–7.
+It cannot establish how many pages follow page 8 without an inventory.
+Completion of a selection makes no claim about omitted input. No model is called.
 
 Save the exact citation if you need to reopen a selected passage. Two
 selections on the same bytes can share a revision. Passing only the revision
@@ -162,6 +164,9 @@ returns its receipt and leaves the newer capture in place.
 For an existing citation, inspect `dk.inspect_limits(operation=project.get_evidence)`.
 The current settings bound the read, even when the SDK has kept the text
 or a single excerpt. A read refusal leaves the original citation intact.
+Changing the page cap can change how omitted pages are grouped. An existing
+citation still resolves if the active settings permit the read and the
+original bytes, parser, selection and normalized result match.
 If the host denies parser cleanup, restore its ability to stop and collect
 its own workers before retrying.
 
@@ -210,7 +215,10 @@ that ceiling first. The SDK cannot grant permission or bypass host policy.
 A batch reports the same reason and advice on the affected failure.
 Do not retry the whole folder under a new key just to retry one item.
 Use its returned `SourceInput` with `ingest_documents(documents=[item])`
-to preserve the original guard.
+to preserve the original guard. Leave `dk-document-entry-sha256:` followed
+by 64 lowercase hexadecimal digits to the SDK for these child keys.
+In an explicit list, a denied request to copy an original affects only
+that item. Check each outcome before retrying.
 
 ### Resolve other refusals
 
@@ -264,6 +272,11 @@ respect limits inside their own libraries and report physical positions
 and unavailable portions accurately. Report all physical pages for a full
 PDF, even empty pages. Keep processed and omitted positions disjoint. Avoid
 process-local state, background services and detached children.
+
+If your parser raises `ResourceLimitError`, supply its typed `limit` and
+the measured `observed` amount when known. The SDK uses the applicable
+setting from the host to render advice for that operation. It discards
+private parser messages. An unknown setting gets general advice.
 
 Set finite timeouts on blocking provider calls and bound access to the
 filesystem. A cancelled operation keeps its slot until its reader releases

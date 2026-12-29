@@ -92,16 +92,24 @@ class BoundExceededError(ResourceLimitError):
 
     path: str
 
-    def __init__(self, *, path: str, observed: int | None, message: str) -> None:
+    def __init__(self, *, path: str, observed: float | None, message: str) -> None:
         """Attach the stable setting path before returning across an adapter boundary."""
         self.path = path
         super().__init__(message=message, observed=observed)
 
     def reported(self, *, limits: LimitReport) -> ResourceLimitError:
         """Keep measured values and the original source of the controlling setting."""
-        return ResourceLimitError(
-            message=str(self), limit=limits[self.path], observed=self.observed
+        # A registered parser can report a narrower constraint by its own name.
+        # Only the host's applicable records may supply a limit and its remedy.
+        record = next(
+            (
+                limit
+                for limit in limits
+                if limit.path == self.path or any(c.path == self.path for c in limit.constraints)
+            ),
+            None,
         )
+        return ResourceLimitError(message=str(self), limit=record, observed=self.observed)
 
 
 def check_bound(*, path: str, observed: int, maximum: int, message: str) -> None:

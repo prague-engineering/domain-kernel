@@ -86,6 +86,15 @@ its final extension. The display label defaults to the filename stem. For
 Override either independently. Supply distinct names for colliding files.
 Use an explicit list when folder defaults would collide.
 
+For an explicit list, the SDK checks each copy permission before opening
+that input. A denial leaves other admitted items eligible for processing.
+For a folder-wide copy request, the SDK checks permission before listing.
+Reuse the returned `SourceInput` to retry a child. Document operations reserve
+`dk-document-entry-sha256:` followed by 64 lowercase hexadecimal digits for
+[generated child keys](../../src/domain_kernel/sources/application/manifests.py).
+An ordinary key that shares only the prefix remains available. Legacy source
+operations still accept caller keys without a matching manifest.
+
 A `Statement` or `ParsedSource` needs at least one name on creation.
 `name="order-27"` alone supplies both fields. `display_name="Order 27"`
 alone derives `order-27`. Supply a valid lookup name explicitly if the
@@ -140,7 +149,13 @@ requested page in a subset. Its full inventory starts at one and has no
 holes. Report a precise unavailable status for a page with no usable content.
 An address marked processed requires corresponding evidence. Omitted addresses
 must remain separate from all selected coverage. A trusted extension remains
-responsible for reporting the true last page. For consecutive `ParsedChunk`
+responsible for reporting the true last page. For a subset, the SDK
+[fills known page gaps](../../src/domain_kernel/sources/domain/page_omissions.py)
+while preserving more precise locators. It infers no pages beyond the
+last known position. A whole-page interval can use the reserved omission
+key `pdf/pages/5-8`. The selection, known extent and detailed omissions
+determine identity independently of how whole pages are grouped.
+For consecutive `ParsedChunk`
 values on one PDF page, start at zero and allow one separator character
 between chunks. Each physical page has its own offsets.
 
@@ -170,7 +185,7 @@ uses the detached facts and requires no access to the original.
 | `max_pages` | 1,000 | Selected count and highest physical position, including gaps in an interval |
 | `max_table_cells` | 1,000,000 | Processed table extents, including headers |
 | `max_tables` | 128 | Tables in one input |
-| `max_concurrent_sources` | 2 | Shared client slots. Excess work queues. |
+| `max_concurrent_sources` | 2 | Files, statements and supplied captures share client slots. Excess work queues. |
 | `parse_timeout_seconds` | 300 | One monotonic deadline from parser submission through normalization |
 
 One MiB is 1,048,576 bytes. Check the [format bounds](../../src/domain_kernel/sources/domain/bounds.py)
@@ -203,6 +218,9 @@ settings before resolving a citation. The SDK checks the physical page
 and cell extent of a retained part before returning it. Reopening an
 original also applies the recorded parser's format bounds. A smaller
 allowance can refuse a read without changing the saved receipt.
+If the page cap still admits the selection, changing only the representation
+of an omitted tail preserves the citation. Reusing an acquisition key still
+requires the original policy.
 
 The [worker](../../src/domain_kernel/sources/infrastructure/parser_process.py)
 owns one terminable parser process and temporary directory. The worker

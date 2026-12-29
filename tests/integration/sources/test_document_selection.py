@@ -182,6 +182,10 @@ async def test_visible_manifest_before_first_read_and_frozen_child_retries(tmp_p
         _ = await foreign.ingest_document(
             document=two.input.source, idempotency_key=two.input.idempotency_key
         )
+    with pytest.raises(dk.IdempotencyConflictError):
+        _ = await reopened.ingest_source(
+            source=two.input.source, idempotency_key=two.input.idempotency_key
+        )
     assert reader.opened == [guard]
     _ = (reports / "b.md").write_text("Changed order")
     _ = (reports / "new.md").write_text("Added")
@@ -597,3 +601,49 @@ async def test_cancelled_file_read_closes_descriptor_before_releasing_slot(
     assert not departed
     assert outstanding == 1
     assert [s.name for s in (await project.list_sources()).items] == ["order"]
+
+
+@pytest.mark.parametrize("prohibited", [False, True])
+async def test_explicit_copy_denial_stays_with_its_item(
+    tmp_path: Path, *, prohibited: bool
+) -> None:
+    class NoCopies:
+        def allows(self, *, access: dk.DataAccess) -> bool:
+            return not (
+                access.action is dk.DataAction.RETAIN
+                and access.category is dk.DataCategory.ORIGINAL
+            )
+
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    _ = (inputs / "allowed.md").write_text("Order")
+    reader = _Reader(root=tmp_path)
+    retention = dk.DataRetentionPolicy.confidential() if prohibited else dk.DataRetentionPolicy()
+    client = dk.Client(
+        config=dk.ClientConfiguration(base_dir=tmp_path, retention=retention),
+        integrations=dk.ClientIntegrations(
+            source_readers={"inputs": reader},
+            format_parsers={"document": TextParser()},
+            data_authority=NoCopies(),
+        ),
+    )
+    project = await client.create_project(name="orders")
+    allowed = dk.Document(kind=dk.DocumentFormat.MD, path="allowed.md")
+    restricted = dk.SourceInput(
+        source=dk.Document(kind=dk.DocumentFormat.MD, path="absent.md"),
+        retain_original=dk.CopyTo(store="artifacts"),
+    )
+    result = await project.ingest_documents(documents=[allowed, restricted])
+    (success,) = result.successes
+    (failure,) = result.failures
+    assert result.items == (success, failure)
+    assert failure.code == "retention_denied"
+    assert reader.opened == [("allowed.md", None)]
+    with pytest.raises(dk.RetentionDeniedError):
+        _ = await project.ingest_documents(
+            folder=dk.SourceFolder(location=_ROOT, retain_original=dk.CopyTo(store="artifacts"))
+        )
+    assert not reader.listed
+    assert reader.opened == [("allowed.md", None)]
+    reopened = await client.get_project(name="orders")
+    assert [s.name for s in (await reopened.list_sources()).items] == ["allowed"]

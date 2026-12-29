@@ -6,8 +6,11 @@ import multiprocessing
 import os
 import pickle
 import signal
+import sys
 import tempfile
 from contextlib import suppress
+from dataclasses import dataclass
+from math import isfinite
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, final
 
@@ -38,6 +41,8 @@ _BOUNDS = frozenset(
         "processing.max_table_cells",
         "processing.max_tables",
         "processing.parse_timeout_seconds",
+        "parser.parse_timeout_seconds",
+        "format.docx.max_total_bytes",
         "format.max_section_characters",
         "format.max_columns",
         "format.max_rows",
@@ -47,6 +52,30 @@ _BOUNDS = frozenset(
         "parser.max_result_bytes",
     }
 )
+
+
+@dataclass(frozen=True, kw_only=True)
+class _LimitNotice:
+    """Only transmit known setting names and measured amounts, never parser prose."""
+
+    path: str | None
+    observed: int | float | None
+
+
+def _limit_notice(*, error: ResourceLimitError, job: DocumentJob) -> _LimitNotice:
+    observed = error.observed
+    if isinstance(error, BoundExceededError):
+        path = error.path
+        if path == "processing.max_expanded_bytes" and observed is None:
+            observed = job.limits.max_expanded_bytes + 1
+    else:
+        path = error.limit.path if error.limit is not None else None
+    if not (
+        (type(observed) is int and 0 <= observed <= sys.maxsize)
+        or (type(observed) is float and isfinite(observed) and observed >= 0)
+    ):
+        observed = None
+    return _LimitNotice(path=path if path in _BOUNDS else None, observed=observed)
 
 
 class _Transport(Protocol):
@@ -71,15 +100,11 @@ def _reply(*, job: DocumentJob, content: bytes) -> bytes:
         normalized = normalize_document(job=job, content=content)
         wire = RecordCodec.encode(value=normalized, root_type=NormalizedFile)
         return frame_result(wire=wire)
-    except BoundExceededError as error:
-        observed = error.observed
-        if error.path == "processing.max_expanded_bytes" and observed is None:
-            observed = job.limits.max_expanded_bytes + 1
-        return f"limit:{error.path}:{observed}".encode()
     except MissingCapabilityError:
         return b"missing"
-    except ResourceLimitError:
-        return b"limit"
+    except ResourceLimitError as error:
+        notice = _limit_notice(error=error, job=job)
+        return b"!" + RecordCodec.encode(value=notice, root_type=_LimitNotice)
     except Exception:  # noqa: BLE001 - Never return a parser exception or its input to the host.
         return b"invalid"
 
@@ -123,16 +148,23 @@ def _decode(*, reply: bytes) -> NormalizedFile:
         raise MissingCapabilityError(
             message="Install the selected local parser backend and its approved assets."
         )
-    if reply.startswith(b"limit:"):
-        _, path, observed = reply.decode("ascii").split(":")
-        if path in _BOUNDS:
+    if reply.startswith(b"!"):
+        try:
+            notice = RecordCodec.decode(
+                content=reply[1:], expected=_LimitNotice, root_type=_LimitNotice
+            )
+        except (TypeError, ValueError, RecursionError):
+            raise SourceReadError(message="Require a valid parser limit result.") from None
+        if notice.path is not None and notice.path in _BOUNDS:
             raise BoundExceededError(
-                path=path,
-                observed=int(observed) if observed.isdecimal() else None,
+                path=notice.path,
+                observed=notice.observed,
                 message="Reduce the input to fit the document processing limit.",
             )
-    if reply == b"limit":
-        raise ResourceLimitError(message="Reduce the input to fit the configured parser limits.")
+        raise ResourceLimitError(
+            message="Reduce the input to fit the configured parser limits.",
+            observed=notice.observed,
+        )
     raise SourceReadError(
         message="Supply a readable document in the selected format, encoding and page range."
     )

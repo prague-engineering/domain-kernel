@@ -404,7 +404,13 @@ class SourceBatch:
         ):
             raise TypeError("Supply a sequence of typed file and folder selections")
         inputs = tuple(inputs)
-        if any(item.retain_original is not None for item in inputs):
+        # A folder requires authorization before listing. Explicit document copy
+        # requests are checked by Sources.ingest before reading their own input.
+        if any(
+            item.retain_original is not None
+            and (self._document_limits is None or isinstance(item, SourceFolder))
+            for item in inputs
+        ):
             self._runtime.require_copy()
         parallel = scope_budget(
             override=max_concurrent_sources,

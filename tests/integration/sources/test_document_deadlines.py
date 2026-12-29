@@ -8,6 +8,7 @@ import multiprocessing
 import os
 import tempfile
 import time
+from datetime import UTC, datetime
 from multiprocessing.connection import wait
 from multiprocessing.process import BaseProcess
 from pathlib import Path
@@ -19,6 +20,7 @@ import pytest
 import domain_kernel as dk
 from domain_kernel.configuration import FilesystemReader, Retention
 from domain_kernel.sources.application import deadlines
+from tests.support.evidence_reader import OfflineResolver
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -344,19 +346,22 @@ async def test_real_expiry_discards_late_output_and_isolates_extension_failure(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    # Include cold worker startup under subprocess coverage, then prove a stalled parser
-    # actually entered. The exact boundary tests use a separate deterministic clock.
-    seconds = 8
+    # Exercise the documented 30-second override on a real stalled worker, including
+    # cold startup under subprocess coverage. Exact ties use the separate clock control.
+    seconds = 30
     processing = dk.InMemoryProcessing(parse_timeout_seconds=seconds, max_concurrent_sources=1)
     project = await _client(root=tmp_path, processing=processing).create_project(name="orders")
-    async with asyncio.timeout(30):
+    async with asyncio.timeout(seconds + 15):
+        started = time.monotonic()
         with pytest.raises(
             dk.ResourceLimitError, match=f"timed out after {seconds} seconds"
         ) as expired:
             _ = await project.ingest_document(document=_input(root=tmp_path, data=b"stall"))
+        assert time.monotonic() - started >= seconds
         assert expired.value.observed is not None
         assert expired.value.observed >= seconds
         assert (tmp_path / "entries").is_file()
+        assert (tmp_path / "entries").read_text().split("|")[1] == str(seconds)
         ((pid, scratch),) = await _entries(root=tmp_path, count=1)
         _reaped(pid=pid, scratch=scratch)
     assert not (await project.list_sources()).items
@@ -504,3 +509,62 @@ async def test_user_cancellation_during_expiry_is_not_swallowed(
     with pytest.raises(asyncio.CancelledError):
         await request
     assert cleaned.is_set()
+
+
+async def test_authored_inputs_wait_for_the_shared_processing_slot(tmp_path: Path) -> None:
+    (tmp_path / "inputs").mkdir()
+    project = await dk.Client(
+        config=dk.ClientConfiguration(
+            base_dir=tmp_path,
+            readers=[FilesystemReader(name="inputs", root="inputs")],
+            processing=dk.InMemoryProcessing(max_concurrent_sources=1),
+        ),
+        integrations=dk.ClientIntegrations(
+            format_parsers={"document": RecordingParser(journal=tmp_path / "entries")},
+            parsed_source_providers=[
+                dk.ParsedSourceProvider(name="ledger", resolver=OfflineResolver())
+            ],
+        ),
+    ).create_project(name="orders")
+    statement = dk.Statement(
+        text="Order total",
+        speaker=dk.Person(id=dk.PersonId("clerk"), name="Ava", role="Buyer"),
+        context="Orders",
+        form=dk.StatementForm.QUOTATION,
+        intent=dk.StatementIntent.ASSERTION,
+    )
+    normalized = dk.ParsedSource(
+        origin=dk.ParsedSourceOrigin(
+            provider="ledger",
+            document_id="orders",
+            document_revision="1",
+            captured_at=datetime(2026, 12, 1, tzinfo=UTC),
+        ),
+        parts=(dk.ParsedText(text="Order", locator=dk.ExternalLocation(key="second")),),
+    )
+    active = asyncio.create_task(
+        project.ingest_document(document=_input(root=tmp_path, data=b"wait"))
+    )
+    ((pid, _),) = await _entries(root=tmp_path, count=1)
+    cancelled = asyncio.create_task(project.ingest_document(document=statement, name="cancelled"))
+    single = asyncio.create_task(project.ingest_document(document=statement, name="statement"))
+    batch = asyncio.create_task(
+        project.ingest_documents(documents=[dk.SourceInput(source=normalized, name="normalized")])
+    )
+    try:
+        finished, _ = await asyncio.wait((single, batch, cancelled), timeout=1)
+        assert not active.done()
+        assert not finished
+        _ = cancelled.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            _ = await cancelled
+        assert not (await project.list_sources()).items
+    finally:
+        (tmp_path / f"release-{pid}").touch()
+        _ = await asyncio.gather(active, single, batch, cancelled, return_exceptions=True)
+    assert (await active).intake is not None
+    assert (await single).intake is not None
+    assert not (await batch).failures
+    names = {source.name for source in (await project.list_sources()).items}
+    assert names.issuperset({"statement", "normalized"})
+    assert "cancelled" not in names

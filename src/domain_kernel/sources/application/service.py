@@ -92,7 +92,7 @@ from domain_kernel.sources.application.file_parsing import (
     resolve_document,
     run_parser,
 )
-from domain_kernel.sources.application.manifests import DOCUMENT_KEY, SourceManifest
+from domain_kernel.sources.application.manifests import SourceManifest, is_document_child_key
 from domain_kernel.sources.application.mappers.statement_mapper import StatementMapper
 from domain_kernel.sources.application.parsed_sources import (
     capture_excerpts,
@@ -803,12 +803,12 @@ class Sources:
             return request
         content = await transaction.sources.manifest_for_item(project_id=self._project_id, key=key)
         if content is None:
-            if key.startswith(DOCUMENT_KEY):
+            if request.document_limits is not None and is_document_child_key(key=key):
                 raise IdempotencyConflictError
             return request
-        if key.startswith(DOCUMENT_KEY) != (request.document_limits is not None):
-            raise IdempotencyConflictError
         manifest = SourceManifest.model_validate_json(content)
+        if manifest.id.value.startswith("document-") != (request.document_limits is not None):
+            raise IdempotencyConflictError
         for item in manifest.items:
             expected = item.input
             if expected is None or expected.idempotency_key != key:
@@ -899,7 +899,8 @@ class Sources:
         self, *, actor: str, request: CaptureRequest, aliases: Sequence[CaptureRequest]
     ) -> IngestedSource:
         if isinstance(request.source, (ParsedSource, Statement)):
-            return await self._ingest_payload(actor=actor, request=request, aliases=aliases)
+            async with self._runtime.gate:
+                return await self._ingest_payload(actor=actor, request=request, aliases=aliases)
         reader = self._runtime.reader(name=request.file().resolved_location().reader)
         store_name = (
             self._runtime.default_original_store
@@ -1110,7 +1111,10 @@ class Sources:
                 ):
                     raise MissingCapabilityError(message="Configure statement capture persistence")
                 for invocation in invocations:
-                    if invocation.idempotency_key.startswith(DOCUMENT_KEY) or (
+                    if (
+                        request.document_limits is not None
+                        and is_document_child_key(key=invocation.idempotency_key)
+                    ) or (
                         await transaction.sources.manifest_for_item(
                             project_id=self._project_id,
                             key=invocation.idempotency_key,

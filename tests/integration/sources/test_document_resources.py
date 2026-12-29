@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 from typing import TYPE_CHECKING
 
@@ -596,3 +596,171 @@ async def test_chunks_have_page_relative_offsets_with_gap(tmp_path: Path) -> Non
     ]
     assert receipt.intake is not None
     assert receipt.intake.omitted == (dk.DocumentSpan(page=2, start=0, end=3),)
+
+
+@dataclass(frozen=True, kw_only=True)
+class _RefusingExtension:
+    limit: dk.LimitRecord
+    observed: float
+    parse_timeout_seconds: int | None = None
+    parser_id: str = "public-limit"
+    parser_version: str = "1"
+
+    def parse(
+        self,
+        *,
+        content: dk.AcquiredSource,
+        descriptor: dk.FileDescriptor,
+        limits: dk.ProcessingLimits,
+    ) -> Iterator[dk.ParsedText]:
+        assert isinstance(descriptor, dk.Document)
+        raw = content.stream.read(size=limits.max_source_bytes)
+        if raw == b"prior":
+            yield dk.ParsedText(text="prior", locator=dk.DocumentSpan(start=0, end=5))
+            return
+        assert raw == b"Order"
+        raise dk.ResourceLimitError(
+            message="Private text and failed filename",
+            limit=self.limit,
+            observed=self.observed,
+        )
+
+
+@pytest.mark.parametrize(
+    ("path", "observed", "ceiling"),
+    [
+        ("processing.max_table_cells", 4, None),
+        ("processing.parse_timeout_seconds", 30.001, None),
+        ("processing.parse_timeout_seconds", 10.001, 10),
+    ],
+)
+async def test_extension_preserves_public_limit_without_its_own_message(
+    tmp_path: Path, path: str, observed: float, ceiling: int | None
+) -> None:
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    _ = (inputs / "order.md").write_text("Order")
+    config = dk.ClientConfiguration(
+        base_dir=tmp_path,
+        readers=[FilesystemReader(name="inputs", root="inputs")],
+        processing=dk.InMemoryProcessing(max_table_cells=_CAP, parse_timeout_seconds=30),
+    )
+    reported = dk.Client(config=config).inspect_configuration().limits[path]
+    parser = _RefusingExtension(
+        limit=replace(
+            reported,
+            operation="Private method",
+            path=path if ceiling is None else "parser.parse_timeout_seconds",
+        ),
+        observed=observed,
+        parse_timeout_seconds=ceiling,
+    )
+    project = await dk.Client(
+        config=config, integrations=dk.ClientIntegrations(format_parsers={"document": parser})
+    ).create_project(name="orders")
+    file = dk.Document(kind=dk.DocumentFormat.MD, path="order.md")
+    with pytest.raises(dk.ResourceLimitError) as single:
+        _ = await project.ingest_document(document=file)
+    batch = await project.ingest_documents(documents=[file])
+    (failure,) = batch.failures
+    assert failure.code == "resource_limit"
+    assert not (await project.list_sources()).items
+    _ = (inputs / "prior.md").write_text("prior")
+    previous = await project.ingest_document(
+        document=dk.Document(kind=dk.DocumentFormat.MD, path="prior.md")
+    )
+    source = await project.get_source(source_id=previous.source_id)
+    with pytest.raises(dk.ResourceLimitError) as revision:
+        _ = await project.ingest_document_revision(source=source, document=file)
+    assert await project.get_source(source_id=previous.source_id) == source
+    applicable = project.inspect_document_limits(document=file)[path]
+    assert applicable.effective == (ceiling if ceiling is not None else reported.configured)
+    for error, operation, message in (
+        (single.value, "ingest_document", str(single.value)),
+        (revision.value, "ingest_document_revision", str(revision.value)),
+        (failure, "ingest_documents", failure.message),
+    ):
+        expected = replace(applicable, operation=operation)
+        assert error.limit == expected
+        assert error.observed == observed
+        assert expected.explanation in message
+        assert "Private" not in message
+        assert "order.md" not in message
+
+
+@pytest.mark.parametrize(
+    ("path", "observed", "expected"),
+    [
+        ("Private extension", _CAP, _CAP),
+        ("format.max_rows", _CAP, _CAP),
+        ("Private extension", float("inf"), None),
+        ("Private extension", -1, None),
+    ],
+)
+async def test_extension_cannot_supply_an_inapplicable_or_unknown_limit(
+    tmp_path: Path, path: str, observed: float, expected: int | None
+) -> None:
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    _ = (inputs / "order.md").write_text("Order")
+    config = dk.ClientConfiguration(
+        base_dir=tmp_path, readers=[FilesystemReader(name="inputs", root="inputs")]
+    )
+    reported = dk.Client(config=config).inspect_configuration().limits["processing.max_tables"]
+    parser = _RefusingExtension(
+        limit=replace(reported, path=path, operation="Private method"), observed=observed
+    )
+    project = await dk.Client(
+        config=config, integrations=dk.ClientIntegrations(format_parsers={"document": parser})
+    ).create_project(name="orders")
+    file = dk.Document(kind=dk.DocumentFormat.MD, path="order.md")
+    with pytest.raises(dk.ResourceLimitError) as caught:
+        _ = await project.ingest_document(document=file)
+    assert caught.value.limit is None
+    assert "Private" not in str(caught.value)
+    assert path not in str(caught.value)
+    assert caught.value.observed == expected
+    assert not (await project.list_sources()).items
+
+
+class _SelectedPages:
+    parser_id: str = "marked-orders"
+    parser_version: str = "1"
+
+    def parse(
+        self,
+        *,
+        content: dk.AcquiredSource,
+        descriptor: dk.FileDescriptor,
+        limits: dk.ProcessingLimits,
+    ) -> Iterator[dk.ParsedText]:
+        assert isinstance(descriptor, dk.PDF)
+        assert descriptor.selected_pages(max_pages=limits.max_pages) == (4, 8)
+        assert content.stream.read() == ledger.report_pdf()
+        for page in (4, 8):
+            yield dk.ParsedText(
+                text=ledger.DUPLICATE,
+                locator=dk.DocumentSpan(page=page, start=0, end=len(ledger.DUPLICATE)),
+            )
+
+
+async def test_selected_only_extension_accounts_for_known_pdf_gaps(tmp_path: Path) -> None:
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    _ = (inputs / "report.pdf").write_bytes(ledger.report_pdf())
+    project = await dk.Client(
+        config=dk.ClientConfiguration(
+            base_dir=tmp_path, readers=[FilesystemReader(name="inputs", root="inputs")]
+        ),
+        integrations=dk.ClientIntegrations(format_parsers={"pdf": _SelectedPages()}),
+    ).create_project(name="orders")
+    chosen = dk.PDF(path="report.pdf", pages=[4, 8])
+    receipt = await project.ingest_document(document=chosen)
+    assert receipt.intake is not None
+    assert receipt.intake.selected_pages == (4, 8)
+    assert receipt.intake.omitted == tuple(
+        dk.DocumentSpan(page=page, start=0, end=1) for page in (1, 2, 3, 5, 6, 7)
+    )
+    assert tuple(item.locator for item in receipt.evidence) == tuple(
+        dk.DocumentSpan(page=page, start=0, end=len(ledger.DUPLICATE)) for page in (4, 8)
+    )

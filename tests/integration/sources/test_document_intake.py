@@ -522,3 +522,32 @@ async def test_batch_preserves_per_item_permission_refusal(tmp_path: Path) -> No
     assert acquired.input.name == "legal"
     reopened = await client.get_project(name="orders")
     assert [s.name for s in (await reopened.list_sources()).items] == ["legal"]
+
+
+@pytest.mark.parametrize("file", [False, True])
+@pytest.mark.parametrize(
+    ("legacy", "key"),
+    [
+        (True, "dk-document-entry-order-73"),
+        (True, "dk-document-entry-sha256:" + "c" * 64),
+        (False, "dk-document-entry-order-73"),
+    ],
+)
+async def test_user_keys_are_distinct_from_manifest_guards(
+    tmp_path: Path, key: str, *, legacy: bool, file: bool
+) -> None:
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    original = inputs / "ordinary.md"
+    _ = original.write_text(_ORDER)
+    client = _client(root=tmp_path)
+    source = _markdown(path=original.name) if file else _authored(statement=True, text=_ORDER)
+
+    async def capture(*, project: dk.Project) -> dk.IngestedSource:
+        if legacy:
+            return await project.ingest_source(source=source, name="ordinary", idempotency_key=key)
+        return await project.ingest_document(document=source, name="ordinary", idempotency_key=key)
+
+    first = await capture(project=await client.create_project(name="orders"))
+    original.unlink()
+    assert await capture(project=await client.get_project(name="orders")) == first

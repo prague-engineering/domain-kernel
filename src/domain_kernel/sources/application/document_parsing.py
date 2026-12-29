@@ -20,6 +20,7 @@ from domain_kernel.sources.domain.bounds import applied_limits
 from domain_kernel.sources.domain.coverage import CoverageStatus
 from domain_kernel.sources.domain.document_formats import DocumentFormat
 from domain_kernel.sources.domain.models import ProcessingRecord
+from domain_kernel.sources.domain.page_omissions import page_omissions
 from domain_kernel.sources.domain.parsed import DocumentSpan
 
 if TYPE_CHECKING:
@@ -166,6 +167,8 @@ def normalize_document(*, job: DocumentJob, content: bytes) -> NormalizedFile:
             mode="reopen" if job.reparse else "document",
         )
     descriptor, pages = _selection(job=job, parsed=parsed)
+    inventory = page_omissions(selected=pages, reported=parsed.omitted) if pages else None
+    omitted = parsed.omitted if inventory is None else inventory.locations
     options = descriptor.model_dump_json(exclude={"path", "location", "expected_hash"})
     fingerprint = Hashing.hash_bytes(
         content=RecordCodec.encode(
@@ -173,7 +176,7 @@ def normalize_document(*, job: DocumentJob, content: bytes) -> NormalizedFile:
                 options,
                 job.implementation,
                 parsed.coverage,
-                parsed.omitted,
+                omitted if inventory is None else (inventory.last_known_page, inventory.details),
                 parsed.texts,
                 parsed.tables,
             )
@@ -199,8 +202,8 @@ def normalize_document(*, job: DocumentJob, content: bytes) -> NormalizedFile:
         or len(available) != len(evidence)
         or not processed.issubset(available)
         or not available.isdisjoint(unavailable)
-        or not available.isdisjoint(parsed.omitted)
-        or not unavailable.isdisjoint(parsed.omitted)
+        or not available.isdisjoint(omitted)
+        or not unavailable.isdisjoint(omitted)
     ):
         raise SourceReadError(
             message="Require distinct locations and consistent document coverage."
@@ -216,5 +219,5 @@ def normalize_document(*, job: DocumentJob, content: bytes) -> NormalizedFile:
         texts=parsed.texts,
         tables=parsed.tables,
         selected_pages=pages,
-        omitted=parsed.omitted,
+        omitted=omitted,
     )
