@@ -11,6 +11,7 @@ import pytest
 import domain_kernel as dk
 from development.public_api import document_ledger as ledger
 from domain_kernel.configuration import FilesystemReader
+from tests.support.document_parser import TextParser
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -764,3 +765,79 @@ async def test_selected_only_extension_accounts_for_known_pdf_gaps(tmp_path: Pat
     assert tuple(item.locator for item in receipt.evidence) == tuple(
         dk.DocumentSpan(page=page, start=0, end=len(ledger.DUPLICATE)) for page in (4, 8)
     )
+
+
+@dataclass(frozen=True, kw_only=True)
+class _IntersectingCoverage:
+    parser_id: str = "intersecting-units"
+    parser_version: str = "1"
+
+    def parse(
+        self,
+        *,
+        content: dk.AcquiredSource,
+        descriptor: dk.FileDescriptor,
+        limits: dk.ProcessingLimits,
+    ) -> Iterator[dk.ParsedText | dk.ParsedTable | dk.CoverageUnit]:
+        assert content.byte_length <= limits.max_source_bytes
+        if isinstance(descriptor, dk.PDF):
+            assert content.stream.read() == ledger.report_pdf()
+            yield dk.ParsedText(
+                text=ledger.DUPLICATE,
+                locator=dk.DocumentSpan(page=4, start=0, end=len(ledger.DUPLICATE)),
+            )
+            yield dk.CoverageUnit(
+                locator=dk.DocumentSpan(page=4, start=12, end=16),
+                status=dk.CoverageStatus.UNREADABLE,
+            )
+            return
+        assert isinstance(descriptor, dk.CSV)
+        assert content.stream.read() == ledger.CSV
+        yield dk.ParsedTable(
+            name="csv",
+            columns=ledger.ROWS[0],
+            rows=ledger.ROWS[1:],
+            locator=dk.CellRange(sheet="csv", cells="A1:B4"),
+            row_locators=tuple(
+                dk.CellRange(sheet="csv", cells=f"A{number}:B{number}") for number in (2, 3, 4)
+            ),
+        )
+        yield dk.CoverageUnit(
+            locator=dk.CellRange(sheet="csv", cells="$B$3"), status=dk.CoverageStatus.OMITTED
+        )
+
+
+async def test_extension_cannot_cite_an_unavailable_span_or_omitted_cell(tmp_path: Path) -> None:
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    _ = (inputs / "report.pdf").write_bytes(ledger.report_pdf())
+    _ = (inputs / "orders.csv").write_bytes(ledger.CSV)
+    _ = (inputs / "valid.md").write_text("Valid")
+    extension = _IntersectingCoverage()
+    client = dk.Client(
+        config=dk.ClientConfiguration(
+            base_dir=tmp_path,
+            readers=[dk.FilesystemReader(name="inputs", root="inputs")],
+            retention=dk.DataRetentionPolicy.confidential().with_changes(extracted_text=True),
+        ),
+        integrations=dk.ClientIntegrations(
+            format_parsers={"pdf": extension, "csv": extension, "document": TextParser()}
+        ),
+    )
+    project = await client.create_project(name="orders")
+    unreadable = dk.PDF(path="report.pdf", pages=4)
+    omitted = dk.CSV(path="orders.csv")
+    valid = dk.Document(kind=dk.DocumentFormat.MD, path="valid.md")
+    result = await project.ingest_documents(documents=[unreadable, valid, omitted])
+    unreadable_item, omitted_item = result.failures
+    (saved,) = result.successes
+    assert result.items == (unreadable_item, saved, omitted_item)
+    prior = await project.get_source(name="valid")
+    with pytest.raises(dk.SourceReadError):
+        _ = await project.ingest_document_revision(source=prior, document=unreadable)
+    with pytest.raises(dk.SourceReadError):
+        _ = await project.ingest_document(document=omitted)
+    reopened = await client.get_project(name="orders")
+    assert tuple((await reopened.list_sources()).items) == (prior,)
+    (citation,) = saved.ingested_source.evidence
+    assert (await reopened.get_evidence(evidence=citation)).excerpt == "Valid"

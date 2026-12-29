@@ -17,7 +17,7 @@ from domain_kernel.sources.application.file_parsing import FileParsing, parse_fi
 from domain_kernel.sources.application.parsed_sources import iter_excerpts
 from domain_kernel.sources.application.ports import AcquiredSource, SourceBuffer
 from domain_kernel.sources.domain.bounds import applied_limits
-from domain_kernel.sources.domain.coverage import CoverageStatus
+from domain_kernel.sources.domain.coverage_regions import require_consistent_coverage
 from domain_kernel.sources.domain.document_formats import DocumentFormat
 from domain_kernel.sources.domain.models import ProcessingRecord
 from domain_kernel.sources.domain.page_omissions import page_omissions
@@ -190,24 +190,9 @@ def normalize_document(*, job: DocumentJob, content: bytes) -> NormalizedFile:
         fingerprint=DOCUMENT_FINGERPRINT + fingerprint.value,
     )
     profile, evidence = parsed.capture(processing=processing, descriptor=descriptor)
-    available = {item.locator for item in evidence}
-    processed = {
-        unit.locator for unit in parsed.coverage if unit.status is CoverageStatus.PROCESSED
-    }
-    unavailable = {
-        unit.locator for unit in parsed.coverage if unit.status is not CoverageStatus.PROCESSED
-    }
-    if (
-        not parsed.coverage
-        or len(available) != len(evidence)
-        or not processed.issubset(available)
-        or not available.isdisjoint(unavailable)
-        or not available.isdisjoint(omitted)
-        or not unavailable.isdisjoint(omitted)
-    ):
-        raise SourceReadError(
-            message="Require distinct locations and consistent document coverage."
-        )
+    require_consistent_coverage(
+        coverage=parsed.coverage, omitted=omitted, evidence=tuple(item.locator for item in evidence)
+    )
     digest = evidence_digest(
         profile=profile,
         excerpts=iter_excerpts(evidence=evidence, parts=(*parsed.texts, *parsed.tables)),

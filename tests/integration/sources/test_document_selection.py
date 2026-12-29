@@ -26,6 +26,7 @@ from tests.support.persistence.slow_operation_clock import SlowOperationClock
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
     from pathlib import Path
+    from typing import BinaryIO
 
     from tests.support.persistence.database_backend import DatabaseBackend
 
@@ -573,19 +574,19 @@ async def test_cancelled_file_read_closes_descriptor_before_releasing_slot(
     release = Event()
     exited = Event()
 
-    def hold(*, descriptor: int, max_bytes: int) -> tuple[bytes, os.stat_result]:
-        before = os.fstat(descriptor)
+    def hold(*, source: BinaryIO, max_bytes: int) -> tuple[bytes, os.stat_result]:
+        before = os.fstat(source.fileno())
         entered.set()
         try:
             assert release.wait(timeout=15)
-            return os.read(descriptor, min(before.st_size, max_bytes)), before
+            return source.read(min(before.st_size, max_bytes)), before
         finally:
             exited.set()
 
     document = dk.Document(kind=dk.DocumentFormat.MD, path="order.md")
     with monkeypatch.context() as patch:
         patch.setattr(
-            "domain_kernel.sources.infrastructure.filesystem_reader._read_descriptor", hold
+            "domain_kernel.sources.infrastructure.filesystem_reader.read_original_file", hold
         )
         original = asyncio.create_task(project.ingest_document(document=document))
         try:

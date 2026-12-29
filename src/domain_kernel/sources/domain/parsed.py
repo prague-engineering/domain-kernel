@@ -120,13 +120,17 @@ def _cell_address(*, value: str) -> tuple[int, str]:
     return position, match[2]
 
 
+def cell_corners(*, locator: CellRange) -> tuple[tuple[int, str], tuple[int, str]]:
+    """Resolve A1 endpoints independently of absolute or relative spelling."""
+    first, _, last = locator.cells.partition(":")
+    return _cell_address(value=first), _cell_address(value=last or first)
+
+
 def cell_offset(*, record: CellRange, width: int, locator: CellRange) -> int:
     """Verify a single cell against the cited record, including non-A start columns."""
     if record.sheet != locator.sheet:
         raise ValueError("Select a cell on the cited sheet")
-    first, _, last = record.cells.partition(":")
-    left, first_row = _cell_address(value=first)
-    right, last_row = _cell_address(value=last or first)
+    (left, first_row), (right, last_row) = cell_corners(locator=record)
     position, row = _cell_address(value=locator.cells)
     if (
         first_row != row

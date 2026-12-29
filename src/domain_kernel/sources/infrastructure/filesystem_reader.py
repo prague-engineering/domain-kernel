@@ -27,6 +27,7 @@ from domain_kernel.sources.domain.errors.source_revision_mismatch_error import (
     SourceRevisionMismatchError,
 )
 from domain_kernel.sources.domain.models import FileOrigin
+from domain_kernel.sources.infrastructure.filesystem_content import read_original_file
 from domain_kernel.sources.infrastructure.mappers.filesystem_entry_mapper import (
     FilesystemEntryMapper,
 )
@@ -37,39 +38,6 @@ if TYPE_CHECKING:
 
     from domain_kernel.configuration import SourceSelectionLimits
     from domain_kernel.sources.domain.models import ProcessingLimits, SourceRevision
-
-
-def _read_descriptor(*, descriptor: int, max_bytes: int) -> tuple[bytes, os.stat_result]:
-    before = os.fstat(descriptor)
-    if not stat.S_ISREG(before.st_mode):
-        raise SourceReadError(message="Supply a regular file in this reader.")
-    if before.st_size > max_bytes:
-        raise BoundExceededError(
-            path="processing.max_source_bytes",
-            observed=before.st_size,
-            message="Select a smaller original file.",
-        )
-    with os.fdopen(descriptor, "rb", closefd=False) as source:
-        # Size the allocation to this opened file. One extra byte detects growth.
-        content = source.read(before.st_size + 1)
-    after = os.fstat(descriptor)
-    if len(content) > max_bytes:
-        raise BoundExceededError(
-            path="processing.max_source_bytes",
-            observed=len(content),
-            message="Select a smaller original file.",
-        )
-    if len(content) != before.st_size or (
-        before.st_size,
-        before.st_mtime_ns,
-        before.st_ctime_ns,
-    ) != (
-        after.st_size,
-        after.st_mtime_ns,
-        after.st_ctime_ns,
-    ):
-        raise StaleStateError(message="Inspect the selected file after the writer has finished.")
-    return content, before
 
 
 @contextmanager
@@ -103,7 +71,8 @@ def _read_relative(
             dir_fd=directory,
         )
         _ = close_fds.callback(os.close, descriptor)
-        return _read_descriptor(descriptor=descriptor, max_bytes=max_bytes)
+        with os.fdopen(descriptor, "rb", closefd=False) as source:
+            return read_original_file(source=source, max_bytes=max_bytes)
 
 
 def _portable_path(*, root: Path, parts: tuple[str, ...]) -> Path:
@@ -136,7 +105,7 @@ def _read_portable(
             raise StaleStateError(
                 message="Inspect the selected file after the writer has finished."
             )
-        return _read_descriptor(descriptor=source.fileno(), max_bytes=max_bytes)
+        return read_original_file(source=source, max_bytes=max_bytes)
 
 
 def _cursor_after(*, cursor: PageCursor | None, binding: str) -> str:

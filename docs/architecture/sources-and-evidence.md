@@ -147,9 +147,13 @@ the inspected capture for a reader that accepts a capture pin.
 An extension must account for every physical page in a full PDF and every
 requested page in a subset. Its full inventory starts at one and has no
 holes. Report a precise unavailable status for a page with no usable content.
-An address marked processed requires corresponding evidence. Omitted addresses
-must remain separate from all selected coverage. A trusted extension remains
-responsible for reporting the true last page. For a subset, the SDK
+An address marked processed requires corresponding evidence. The SDK
+[rejects conflicting statuses](../../src/domain_kernel/sources/domain/coverage_regions.py)
+where ranges intersect. Text offsets include the start and exclude the end
+within a page and section. Cell ranges include both corners on the same
+sheet. For example, an extension that cites `A3:B3` cannot mark `$B$3` as
+omitted. A trusted extension remains responsible for reporting the true
+last page. For a subset, the SDK
 [fills known page gaps](../../src/domain_kernel/sources/domain/page_omissions.py)
 while preserving more precise locators. It infers no pages beyond the
 last known position. A whole-page interval can use the reserved omission
@@ -236,10 +240,12 @@ still apply. Extensions must support process spawning. Their declared
 `parse_timeout_seconds` ceiling, if any, remains binding when the SDK
 clock is disabled. See the [clock and cancellation checks](../../tests/integration/sources/test_document_deadlines.py).
 
-The SDK stops a cancelled local traversal between entries and joins outstanding
-blocking reader calls before releasing their slot. A blocked operating system
-call or host credential callback can delay cleanup beyond the listing deadline.
-Use bounded provider, credential and filesystem operations.
+The SDK stops a cancelled local traversal between entries. Each slot stays
+occupied until blocking reads, archive verification and original writes
+finish. A blocked operating system call or host credential callback can
+delay cleanup. Use bounded provider, credential and filesystem operations.
+An authorized copy can finish during cancellation. Retry with the same
+key to reconcile that copy with its durable intent.
 
 A keyed retry compares the active parser identity, options, source guard
 and processing policy before another acquisition. Restore the exact
@@ -754,7 +760,11 @@ When retrieving evidence, the SDK may use:
 - A verified archive in a configured readable original store.
 - An exact host-parsed capture recovered through its configured resolver.
 
-Whatever recovery path is used, the content must match the recorded source revision and applicable processing contract.
+Every recovery path must match the recorded source revision and processing
+contract. Reopening original bytes from either a live file or a managed
+archive applies the [current byte limit](../../src/domain_kernel/sources/infrastructure/filesystem_content.py).
+A refusal reports the active `get_evidence` setting, the observed length
+and the matching explanation. See the [recovery checks](../../tests/integration/sources/test_document_recovery.py).
 
 If a supplier replaces a catalog after a model has been published, the updated document cannot substitute for the original evidence.
 

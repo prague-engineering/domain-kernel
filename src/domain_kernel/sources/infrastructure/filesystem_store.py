@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import os
 import stat
 from contextlib import ExitStack, contextmanager, suppress
@@ -20,10 +19,12 @@ from domain_kernel.shared.domain.value_objects.projection_metadata import unasse
 from domain_kernel.shared.errors.resource_limit_error import ResourceLimitError
 from domain_kernel.shared.errors.source_read_error import SourceReadError
 from domain_kernel.shared.hashing import Hashing
+from domain_kernel.sources.application.deadlines import run_blocking
 from domain_kernel.sources.application.ports import OriginalStore, ReadableOriginalStore
 from domain_kernel.sources.domain.errors.source_revision_mismatch_error import (
     SourceRevisionMismatchError,
 )
+from domain_kernel.sources.infrastructure.filesystem_content import read_original_file
 
 if TYPE_CHECKING:
     from collections.abc import Generator, Iterable
@@ -227,12 +228,8 @@ class FilesystemOriginalStore(OriginalStore, ReadableOriginalStore):
         digest: ContentHash,
         byte_length: int,
     ) -> Artifact | None:
-        if not await asyncio.to_thread(
-            self._ensure,
-            key=key,
-            digest=digest,
-            byte_length=byte_length,
-            content=None,
+        if not await run_blocking(
+            call=lambda: self._ensure(key=key, digest=digest, byte_length=byte_length, content=None)
         ):
             return None
         return Artifact(project_id=project_id, store=self._name, key=key, content_hash=digest)
@@ -248,12 +245,10 @@ class FilesystemOriginalStore(OriginalStore, ReadableOriginalStore):
     ) -> Artifact:
         if Hashing.hash_bytes(content=content) != digest:
             raise SourceRevisionMismatchError
-        _ = await asyncio.to_thread(
-            self._ensure,
-            key=key,
-            digest=digest,
-            byte_length=len(content),
-            content=content,
+        _ = await run_blocking(
+            call=lambda: self._ensure(
+                key=key, digest=digest, byte_length=len(content), content=content
+            )
         )
         return Artifact(project_id=project_id, store=self._name, key=key, content_hash=digest)
 
@@ -286,13 +281,11 @@ class FilesystemOriginalStore(OriginalStore, ReadableOriginalStore):
             with _read_file(
                 root=self._root, parts=PathValidation.relative_parts(path=key)
             ) as source:
-                content = source.read(max_bytes + 1)
+                content, _ = read_original_file(source=source, max_bytes=max_bytes)
         except FileNotFoundError:
             return None
         except OSError:
             raise SourceReadError(message="Check access to the retained original store.") from None
-        if len(content) > max_bytes:
-            raise ResourceLimitError
         return content
 
     @override
@@ -304,7 +297,7 @@ class FilesystemOriginalStore(OriginalStore, ReadableOriginalStore):
         max_bytes: int,
     ) -> bytes | None:
         """Read the recorded immutable original and check its exact byte identity."""
-        content = await asyncio.to_thread(self._read_original, key=key, max_bytes=max_bytes)
+        content = await run_blocking(call=lambda: self._read_original(key=key, max_bytes=max_bytes))
         if content is not None and (
             len(content) != revision.byte_length
             or Hashing.hash_bytes(content=content).value != revision.revision_id.value

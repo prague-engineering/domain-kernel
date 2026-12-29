@@ -5,18 +5,25 @@ from __future__ import annotations
 import asyncio
 import os
 import sqlite3
-from contextlib import closing, suppress
+from contextlib import closing, contextmanager, suppress
 from hashlib import sha256
 from pathlib import Path
+from threading import Event, current_thread, main_thread
+from typing import TYPE_CHECKING
 
 import pytest
 
 import domain_kernel as dk
 from development.public_api import document_ledger as ledger
 from domain_kernel.shared.domain.codecs.record_codec import RecordCodec
+from domain_kernel.shared.domain.validators.path_validation import PathValidation
 from domain_kernel.sources.application import deadlines
 from domain_kernel.sources.infrastructure.sqlite_sources import SQLiteSources
 from tests.support.document_parser import ObservedOfficeParser, TextParser, office_input
+
+if TYPE_CHECKING:
+    from collections.abc import Generator
+    from typing import BinaryIO
 
 pytestmark = [
     pytest.mark.integration,
@@ -397,3 +404,160 @@ async def test_office_prior_evidence_survives_timeout_interruption_and_rollback(
     await _verify_office_amount(project=final, receipt=first, excel=excel, amount="€420")
     await _verify_office_amount(project=final, receipt=recovered, excel=excel, amount="€480")
     assert (tmp_path / "parses").read_text().splitlines() == ["1"] * 5
+
+
+def _original_host(*, root: Path, maximum: int) -> dk.Client:
+    return dk.Client(
+        config=dk.ClientConfiguration(
+            base_dir=root,
+            readers=[dk.FilesystemReader(name="inputs", root="inputs")],
+            processing=dk.InMemoryProcessing(max_source_bytes=maximum, max_concurrent_sources=1),
+            retention=dk.DataRetentionPolicy(extracted_text=False, evidence_excerpts=False),
+        ),
+        integrations=dk.ClientIntegrations(format_parsers={"document": TextParser()}),
+    )
+
+
+async def test_retained_original_reports_live_read_budget_after_restart(tmp_path: Path) -> None:
+    file = tmp_path / "inputs" / "orders.md"
+    file.parent.mkdir()
+    size = file.write_bytes(_FIRST)
+    initial = await _original_host(root=tmp_path, maximum=len(_FIRST)).create_project(name="orders")
+    receipt = await initial.ingest_document(
+        document=dk.Document(kind=dk.DocumentFormat.MD, path=file.name),
+        retain_original=dk.CopyTo(store="artifacts"),
+    )
+    assert receipt.retained_original is not None
+    archived = tmp_path / ".domain-kernel/artifacts" / receipt.retained_original.artifact.key
+    (citation,) = receipt.evidence
+    assert _inventory(root=tmp_path) == (1, 1, 0, 0, 1)
+    for retained in (False, True):
+        if retained:
+            file.unlink()
+        for maximum in (size - 1, size // 2, size, size + 1):
+            project = await _original_host(root=tmp_path, maximum=maximum).get_project(
+                name="orders"
+            )
+            if maximum < size:
+                expected = dk.inspect_limits(operation=project.get_evidence)[
+                    "processing.max_source_bytes"
+                ]
+                with pytest.raises(dk.ResourceLimitError) as refusal:
+                    _ = await project.get_evidence(evidence=citation)
+                assert refusal.value.limit == expected
+                assert refusal.value.observed == size
+                summary = str(refusal.value)
+                assert expected.explanation in summary
+                assert file.name not in summary
+                assert str(tmp_path) not in summary
+            else:
+                assert (await project.get_evidence(evidence=citation)).excerpt.encode() == _FIRST
+            assert archived.read_bytes() == _FIRST
+    assert _inventory(root=tmp_path) == (1, 1, 0, 0, 1)
+
+
+async def test_cancelled_archive_read_holds_slot_until_close(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    file = tmp_path / "inputs" / "orders.md"
+    file.parent.mkdir()
+    _ = file.write_bytes(_FIRST)
+    initial = await _original_host(root=tmp_path, maximum=len(_FIRST)).create_project(name="orders")
+    receipt = await initial.ingest_document(
+        document=dk.Document(kind=dk.DocumentFormat.MD, path=file.name),
+        retain_original=dk.CopyTo(store="artifacts"),
+    )
+    file.unlink()
+    project = await _original_host(root=tmp_path, maximum=len(_FIRST)).get_project(name="orders")
+    (citation,) = receipt.evidence
+    entered, release, closed, overlap = Event(), Event(), Event(), Event()
+
+    @contextmanager
+    def held(*, root: Path, parts: tuple[str, ...]) -> Generator[BinaryIO]:
+        first = not entered.is_set()
+        with (root.joinpath(*parts)).open("rb") as source:
+            if first:
+                entered.set()
+                assert release.wait(timeout=20)
+            elif not closed.is_set():
+                overlap.set()
+            yield source
+        if first:
+            closed.set()
+
+    with monkeypatch.context() as patch:
+        patch.setattr("domain_kernel.sources.infrastructure.filesystem_store._read_file", held)
+        task = asyncio.create_task(project.get_evidence(evidence=citation))
+        try:
+            assert await asyncio.to_thread(entered.wait, 10)
+            _ = task.cancel()
+            await asyncio.sleep(0)
+            _ = task.cancel()
+            retry = asyncio.create_task(project.get_evidence(evidence=citation))
+            await asyncio.sleep(0.25)
+            departed = task.done()
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            _ = await task
+        assert (await retry).excerpt.encode() == _FIRST
+    assert closed.is_set()
+    assert not departed
+    assert not overlap.is_set()
+    assert (await project.get_evidence(evidence=citation)).excerpt.encode() == _FIRST
+    assert _inventory(root=tmp_path) == (1, 1, 0, 0, 1)
+
+
+@pytest.mark.parametrize("stage", ["verify", "write"])
+async def test_cancelled_archive_operation_drains_before_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    file = tmp_path / "inputs" / "orders.md"
+    file.parent.mkdir()
+    _ = file.write_bytes(_FIRST)
+    initial = await _original_host(root=tmp_path, maximum=len(_FIRST)).create_project(name="orders")
+    entered, release, exited = Event(), Event(), Event()
+    resolve = PathValidation.relative_parts
+    calls: list[str] = []
+
+    def hold(*, path: str, allow_root: bool = False) -> tuple[str, ...]:
+        parts = resolve(path=path, allow_root=allow_root)
+        if current_thread() is not main_thread() and parts[:1] == ("sources",):
+            calls.append(path)
+            if len(calls) == (1 if stage == "verify" else 2):
+                entered.set()
+                assert release.wait(timeout=20)
+                exited.set()
+        return parts
+
+    async def intake(*, project: dk.Project) -> dk.IngestedSource:
+        return await project.ingest_document(
+            document=dk.Document(kind=dk.DocumentFormat.MD, path=file.name),
+            retain_original=dk.CopyTo(store="artifacts"),
+            idempotency_key="archive",
+        )
+
+    with monkeypatch.context() as patch:
+        patch.setattr(PathValidation, "relative_parts", staticmethod(hold))
+        operation = asyncio.create_task(intake(project=initial))
+        try:
+            assert await asyncio.to_thread(entered.wait, 10)
+            _ = operation.cancel()
+            await asyncio.sleep(0)
+            _ = operation.cancel()
+            await asyncio.sleep(0.25)
+            departed = operation.done()
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            _ = await operation
+        assert await asyncio.to_thread(exited.wait, 10)
+    assert not departed
+    assert _inventory(root=tmp_path) == (0, 0, 0, 0, 1)
+    reopened = await _original_host(root=tmp_path, maximum=len(_FIRST)).get_project(name="orders")
+    recovered = await intake(project=reopened)
+    assert recovered.retained_original is not None
+    archived = tmp_path / ".domain-kernel/artifacts" / recovered.retained_original.artifact.key
+    assert archived.read_bytes() == _FIRST
+    assert _inventory(root=tmp_path) == (1, 1, 0, 0, 1)
+    assert await intake(project=reopened) == recovered
