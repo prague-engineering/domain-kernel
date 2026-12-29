@@ -13,7 +13,8 @@ from benchmarks.diagnostics.grading import (
     active_seconds,
     paired_interval,
 )
-from tests.support.diagnostic import PIN, rule
+from benchmarks.diagnostics.study import Criteria, Finding
+from tests.support.diagnostic import PIN, plan, rule
 
 INTERVALS: tuple[Interval, ...] = (
     ("search", 0, 180),
@@ -54,7 +55,7 @@ def test_clocks() -> None:
 
 def test_qualified_blind_grading_and_adjudication() -> None:
     panel = Panel(
-        blind_id="X",
+        blind_id="0" * 24,
         output_digest=PIN,
         authors=("author",),
         qualified=("A", "B", "C", "author", " a "),
@@ -63,7 +64,7 @@ def test_qualified_blind_grading_and_adjudication() -> None:
     )
     first = Vote(
         reviewer="A",
-        blind_id="X",
+        blind_id="0" * 24,
         output_digest=PIN,
         sealed_at=2,
         arm_access_at=None,
@@ -75,7 +76,7 @@ def test_qualified_blind_grading_and_adjudication() -> None:
     assert panel.resolve(initial=(first,)) == ORDINARY
     for change in (
         {"reviewer": "author"},
-        {"blind_id": "Y"},
+        {"blind_id": "1" * 24},
         {"reviewer": "unqualified"},
         {"arm_access_at": 1},
         {"peer_access_at": 2},
@@ -144,3 +145,53 @@ def test_both_arms_veto_even_after_fast_successful_correction() -> None:
     precise = paired_interval(differences=(0,) * 4000, rule=rule())
     assert precise is not None
     assert -rule().half_width < precise[0] < precise[1] < rule().half_width
+
+
+def test_a_missing_required_observation_cannot_be_outvoted_by_successes() -> None:
+    rows = tuple(
+        Delivery(
+            blind_id=str(i),
+            family=str(i),
+            grade=ORDINARY,
+            clock=CONFIRMED,
+            complete=i > 0,
+            cost_micro_usd=0,
+        )
+        for i in range(6)
+    )
+    result = Summary.measure(
+        rule=rule(), assigned={row.blind_id: row.family for row in rows}, results=rows
+    )
+    assert result.missing == ("0",)
+    assert result.minimum_met is None
+    assert ORDINARY.model_copy(update={"reviewed_gaps": ("Holiday Exception ",)}).veto(rule())
+
+
+def test_measure_resource_increases_and_require_the_full_band() -> None:
+
+    rows = tuple(
+        (
+            task,
+            Finding(
+                delivery=Delivery(
+                    blind_id=task.blind_id,
+                    family="test",
+                    grade=ORDINARY,
+                    clock=CONFIRMED,
+                    complete=True,
+                    cost_micro_usd=50001 if task.arm == "direct" else 0,
+                ),
+                limitations=(),
+            ),
+        )
+        for task in plan().tasks[:2]
+    )
+    signed = rule()
+    result = Criteria.compare(rows=rows, rule=signed, interval=(-0.05, 0.06))
+    assert result.extra_cost_micro_usd == signed.cost_delta_micro_usd + 1
+    assert not result.resources_within_rule
+    assert result.noninferior
+    assert not result.equivalent
+    assert not result.meaningful
+    assert Criteria.compare(rows=rows, rule=signed, interval=(-0.05, 0.05)).equivalent
+    assert Criteria.compare(rows=rows, rule=signed, interval=(0.10, 0.20)).meaningful

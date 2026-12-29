@@ -1,14 +1,41 @@
 """Reconcile a sealed assignment ledger offline. Never launch or select a method."""
 
+import json
 from dataclasses import dataclass
 from typing import Self
 
 from pydantic import PositiveInt
 
-from benchmarks.diagnostics.grading import Clock, Delivery, Panel, Summary, Vote, paired_interval
-from benchmarks.diagnostics.protocol import Approval, Authority, Protocol, Register, Task
+from benchmarks.diagnostics.grading import (
+    Assessment,
+    Clock,
+    Delivery,
+    Panel,
+    Summary,
+    Vote,
+    active_seconds,
+    paired_interval,
+)
+from benchmarks.diagnostics.protocol import (
+    Approval,
+    Authority,
+    Fixture,
+    Protocol,
+    Register,
+    Rule,
+    Task,
+)
 from benchmarks.diagnostics.recording import Conditions, Specification, Work
-from benchmarks.diagnostics.trace import Arm, Artifact, Digest, Text, Trace
+from benchmarks.diagnostics.trace import (
+    Arm,
+    Artifact,
+    BlindId,
+    Digest,
+    Stage,
+    Text,
+    Trace,
+    fingerprint,
+)
 
 
 class Method(Artifact):
@@ -19,6 +46,20 @@ class Method(Artifact):
     stages: tuple[Specification, ...]
     required: tuple[Text, ...]
     probes: tuple[tuple[Text, Text, Digest], ...]
+    negative_probes: Digest
+
+    def expectation_pin(self) -> str:
+        """Both arms must agree with the independently frozen observable key."""
+        return fingerprint(json.dumps(self.probes, separators=(",", ":")).encode())
+
+    def has_required(self, work: Work) -> bool:
+        """Require a response for each protected stage, in the assigned order."""
+        observed = tuple(
+            dict.fromkeys(
+                send.spec.stage for send in work.attempts if send.status == "returned" and send.raw
+            )
+        )
+        return tuple(stage for stage in observed if stage in self.required) == self.required
 
 
 class Methods(Artifact):
@@ -27,10 +68,42 @@ class Methods(Artifact):
     items: tuple[Method, ...]
 
 
+class Answer(Artifact):
+    """Common semantic checkpoints only. No path, model, stage or clock metadata."""
+
+    question: Text
+    observable: Text
+    handoff: tuple[Text, ...] | None
+    reviewed: tuple[Text, ...] | None
+    reopened: tuple[Text, ...] | None
+
+    @classmethod
+    def from_trace(cls, trace: Trace) -> Self:
+        """Show the same three readings in both arms without exposing the method."""
+        values = {
+            r.stage: r.reading.value for r in trace.rows if r.reading and r.state == "observed"
+        }
+        checkpoint = Stage.RECONCILED if trace.key.arm == "open" else Stage.NORMALIZED
+        return cls(
+            question=trace.key.question,
+            observable=trace.key.observable,
+            handoff=values.get(checkpoint),
+            reviewed=values.get(Stage.REVIEWED),
+            reopened=values.get(Stage.REOPENED),
+        )
+
+
+class BlindPacket(Artifact):
+    """A custodian must also inspect free text for method disclosures before release."""
+
+    blind_id: BlindId
+    answers: tuple[Answer, ...]
+
+
 class Submission(Artifact):
     """Private join of a blind output, immutable initial judgments and independent receipts."""
 
-    blind_id: Text
+    blind_id: BlindId
     observed_at: PositiveInt
     output_digest: Digest
     work: Work
@@ -39,12 +112,138 @@ class Submission(Artifact):
     initial: tuple[Vote, ...]
     resolution: Vote | None
 
+    def packet(self) -> BlindPacket:
+        """Project the original, corrected and reopened answers for blind review."""
+        return BlindPacket(
+            blind_id=self.blind_id, answers=tuple(Answer.from_trace(t) for t in self.traces)
+        )
+
+    def verify_assessment(self, grade: Assessment, rule: Rule) -> None:
+        """Missing required answers must agree with the confirmed, signed labels."""
+        answers = self.packet().answers
+        omitted = {
+            a.observable
+            for a, t in zip(answers, self.traces, strict=True)
+            if t.expected and a.handoff == ()
+        }
+        gaps = {
+            a.observable
+            for a, t in zip(answers, self.traces, strict=True)
+            if t.expected and (a.reviewed == () or a.reopened == ())
+        }
+        names = {a.observable for a in answers}
+        if (
+            set(grade.omitted) != omitted
+            or not set(grade.critical) <= set(rule.critical_errors)
+            or not gaps <= set(grade.reviewed_gaps) <= names
+        ):
+            raise ValueError("Unrecognized or contradictory judgment")
+
+    def check_seals(self, expires_at: int) -> None:
+        """Reject a judgment made after the session closed."""
+        votes = (*self.initial, self.resolution) if self.resolution else self.initial
+        if any(v.sealed_at >= expires_at for v in votes):
+            raise ValueError("Judgment outside authorized window")
+
+    def evidence_digest(self) -> str:
+        """Private commitment to the exact artifact issued for grading, before votes."""
+        return fingerprint(self.model_dump_json(exclude={"initial", "resolution"}).encode())
+
+
+class Witness(Artifact):
+    """Independent host copy of start, qualification, observations and sealed judgments."""
+
+    blind_id: BlindId
+    plan: Digest
+    subject: Digest
+    build: Digest
+    inputs: Digest
+    negative_probes: Digest
+    started_at: PositiveInt
+    stopped_at: PositiveInt
+    task_and_tools: Digest
+    packet: Digest
+    submission: Digest
+
+    def matches(
+        self, *, plan: Protocol, item: Fixture, submission: Submission, authority: Authority
+    ) -> bool:
+        """Compare a submitted record to the independent host copy."""
+        clock = submission.clock
+        stop = self.started_at + (clock.stop_s if clock else 0)
+        return (
+            self.plan == plan.digest()
+            and self.subject == plan.subject
+            and self.build == plan.build
+            and self.inputs == item.inputs
+            and self.task_and_tools == plan.task_and_tools
+            and self.packet == submission.output_digest == submission.packet().digest()
+            and self.stopped_at == stop
+            and self.negative_probes == item.negative_probes
+            and self.submission == submission.digest()
+            and authority.assignment_time
+            <= self.started_at
+            <= stop
+            <= submission.observed_at
+            < authority.expires_at
+            and submission.work.elapsed_ns
+            <= (submission.observed_at - self.started_at) * 1_000_000_000
+        )
+
 
 class Finding(Artifact):
     """Retain the reason for every withheld comparison and the delivery denominator."""
 
     delivery: Delivery
     limitations: tuple[Text, ...]
+
+
+class Criteria(Artifact):
+    """Report each signed criterion for direct minus compact. Never select a method."""
+
+    extra_cost_micro_usd: float
+    extra_active_s: float
+    extra_elapsed_s: float
+    resources_within_rule: bool
+    meaningful: bool | None
+    noninferior: bool | None
+    equivalent: bool | None
+
+    @classmethod
+    def compare(
+        cls,
+        *,
+        rows: tuple[tuple[Task, Finding], ...],
+        rule: Rule,
+        interval: tuple[float, float] | None,
+    ) -> Self:
+        """Compare assignment means and both endpoints to the precommitted rule."""
+        cost = active = elapsed = 0
+        for task, finding in rows:
+            row = finding.delivery
+            if row.cost_micro_usd is None or row.clock is None:
+                raise ValueError("Incomplete paired measurement")
+            sign = 1 if task.arm == "direct" else -1
+            cost += sign * row.cost_micro_usd
+            active += sign * active_seconds(row.clock.intervals)
+            elapsed += sign * row.clock.stop_s
+        pairs = len(rows) // 2
+        within = (
+            cost <= pairs * rule.cost_delta_micro_usd
+            and active <= pairs * rule.active_increase_s
+            and elapsed <= pairs * rule.elapsed_increase_s
+        )
+        return cls(
+            extra_cost_micro_usd=cost / pairs,
+            extra_active_s=active / pairs,
+            extra_elapsed_s=elapsed / pairs,
+            resources_within_rule=within,
+            meaningful=None if interval is None else interval[0] >= rule.improvement,
+            noninferior=None if interval is None else interval[0] >= -rule.noninferiority,
+            equivalent=None
+            if interval is None
+            else -rule.noninferiority <= interval[0] <= interval[1] <= rule.noninferiority,
+        )
 
 
 class ProfileReport(Artifact):
@@ -55,6 +254,8 @@ class ProfileReport(Artifact):
     direct: Summary
     findings: tuple[Finding, ...]
     interval: tuple[float, float] | None
+    criteria: Criteria | None
+    limitations: tuple[Text, ...]
 
     @classmethod
     def from_rows(
@@ -74,15 +275,33 @@ class ProfileReport(Artifact):
         direct = summarize("direct")
         families = sorted({finding.delivery.family for _, finding in rows})
         interval = None
-        if not any(finding.limitations for _, finding in rows):
+        criteria = None
+        if (
+            not compact.missing
+            and not direct.missing
+            and not any(finding.limitations for _, finding in rows)
+        ):
             interval = paired_interval(
                 differences=tuple(
-                    int(family in compact.usable) - int(family in direct.usable)
+                    int(family in direct.usable) - int(family in compact.usable)
                     for family in families
                 ),
                 rule=plan.rule,
             )
+            criteria = Criteria.compare(rows=rows, rule=plan.rule, interval=interval)
+        limitations: list[str] = []
+        if compact.vetoed or direct.vetoed:
+            limitations.append("critical veto")
+        if criteria is None:
+            limitations.append("incomplete pairs")
+        else:
+            if not criteria.resources_within_rule:
+                limitations.append("resource or cost increase outside signed allowance")
+            if interval is None:
+                limitations.append("insufficient precision")
         return cls(
+            limitations=tuple(limitations),
+            criteria=criteria,
             profile=profile,
             compact=compact,
             direct=direct,
@@ -110,6 +329,10 @@ class Study:
             approvals=self.approvals,
             reproducing=reproducing,
         )
+        pins = {
+            entry.variant: (entry.expectations, entry.negative_probes)
+            for entry in self.register.entries
+        }
         required = {(task.variant, task.arm) for task in self.plan.tasks}
         actual = {(item.variant, item.arm) for item in self.methods.items}
         if (
@@ -118,7 +341,10 @@ class Study:
             or len(actual) != len(self.methods.items)
             or any(
                 not item.probes
-                or len(set(item.probes)) != len(item.probes)
+                or len({(q, o) for q, o, _ in item.probes}) != len(item.probes)
+                or (item.expectation_pin(), item.negative_probes) != pins.get(item.variant)
+                or len(set(item.stages)) != len(item.stages)
+                or len(set(item.required)) != len(item.required)
                 or not item.required
                 or not set(item.required) <= {stage.stage for stage in item.stages}
                 for item in self.methods.items
@@ -127,11 +353,20 @@ class Study:
             raise ValueError("Missing or altered methods")
 
     def reconcile(
-        self, submissions: tuple[Submission, ...], *, reproducing: bool = False
+        self,
+        submissions: tuple[Submission, ...],
+        *,
+        witnesses: tuple[Witness, ...] = (),
+        reproducing: bool = False,
     ) -> tuple[ProfileReport, ...]:
         """Join from the signed roster so an unreturned assignment cannot disappear."""
         self.preflight(at=self.authority.assignment_time, reproducing=reproducing)
         by_id = {row.blind_id: row for row in submissions}
+        verified = {receipt.blind_id: receipt for receipt in witnesses}
+        if len(verified) != len(witnesses) or not verified.keys() <= {
+            task.blind_id for task in self.plan.tasks
+        }:
+            raise ValueError("Unexpected or duplicate receipt")
         if len(by_id) != len(submissions) or not set(by_id) <= {
             task.blind_id for task in self.plan.tasks
         }:
@@ -141,7 +376,12 @@ class Study:
                 profile=profile.name,
                 plan=self.plan,
                 rows=tuple(
-                    (task, self._finding(task, index, by_id.get(task.blind_id)))
+                    (
+                        task,
+                        self._finding(
+                            task, index, by_id.get(task.blind_id), verified.get(task.blind_id)
+                        ),
+                    )
                     for index, task in enumerate(self.plan.tasks, 1)
                     if task.profile == profile.name
                 ),
@@ -149,7 +389,9 @@ class Study:
             for profile in self.plan.profiles
         )
 
-    def _finding(self, task: Task, index: int, submission: Submission | None) -> Finding:
+    def _finding(
+        self, task: Task, index: int, submission: Submission | None, receipt: Witness | None
+    ) -> Finding:
         item = next(row for row in self.register.entries if row.variant == task.variant)
         if submission is None:
             return Finding(
@@ -184,18 +426,26 @@ class Study:
                 extraction_only=self.plan.scope == "extraction-only",
             )
         )
-        if work.arm != task.arm or not set(method.required) <= {
-            send.spec.stage for send in work.attempts if send.status == "returned" and send.raw
-        }:
+        if (
+            work.arm != task.arm
+            or not method.has_required(work)
+            or (task.arm == "direct" and len(work.attempts) != 1)
+        ):
             reasons.append("wrong arm or missing required response")
-        if not self.authority.assignment_time <= submission.observed_at < self.authority.expires_at:
-            reasons.append("outside authorized session")
+        verified = receipt is not None and receipt.matches(
+            plan=self.plan, item=item, submission=submission, authority=self.authority
+        )
+        if not verified:
+            reasons.append("unverified subject, timing or submission")
+        if self.plan.mode == "live" and not self._live_path(submission):
+            reasons.append("missing installed path or unmatched repair")
         witnessed = tuple(
             (t.key.question, t.key.observable, t.expected_digest()) for t in submission.traces
         )
         if witnessed != method.probes or any(
             (
                 t.key.origin,
+                t.key.run,
                 t.key.arm,
                 t.key.profile,
                 t.key.family,
@@ -206,6 +456,7 @@ class Study:
             )
             != (
                 self.plan.mode,
+                task.blind_id,
                 task.arm,
                 task.profile,
                 item.family,
@@ -220,18 +471,22 @@ class Study:
             reasons.append("incomplete or unrelated observations")
         panel = Panel(
             blind_id=task.blind_id,
-            output_digest=submission.output_digest,
-            authors=(task.reviewer, item.author, item.custodian, *item.access),
+            output_digest=submission.evidence_digest(),
+            authors=(task.reviewer, *self.register.exposed(item.family)),
             qualified=self.plan.graders,
             consequential=True,
             ambiguous=False,
         )
         try:
+            submission.check_seals(self.authority.expires_at)
             grade = panel.resolve(
                 initial=submission.initial,
                 resolution=submission.resolution,
                 after=submission.observed_at,
             )
+            submission.verify_assessment(grade, self.plan.rule)
+            if not verified:
+                grade = None
         except ValueError:
             reasons.append("unresolved judgment")
             grade = None
@@ -244,7 +499,27 @@ class Study:
                 grade=grade,
                 clock=submission.clock,
                 complete=not reasons,
+                failed=work.terminal in {"failed", "incomplete", "ineligible"}
+                or (
+                    submission.clock is not None
+                    and submission.clock.end in {"abandoned", "timeout", "failed"}
+                ),
                 cost_micro_usd=work.cost_micro_usd,
             ),
             limitations=tuple(reasons),
         )
+
+    @staticmethod
+    def _live_path(submission: Submission) -> bool:
+        """Verify the actual SDK path, including conditional discovery work."""
+        attempts = submission.work.attempts
+        if submission.work.arm == "direct":
+            return len(attempts) == 1 and attempts[0].stage == "procurement_direct"
+        stages = tuple(dict.fromkeys(a.stage for a in attempts))
+        if stages[:1] == ("schema-compact-orientation",):
+            stages = stages[1:]
+        targeted = stages[-1:] == ("targeted",)
+        required = ("schema-compact-draft", "whole-graph")
+        if stages not in (required, (*required, "targeted")):
+            return False
+        return all(t.grounded_gap is targeted for t in submission.traces)

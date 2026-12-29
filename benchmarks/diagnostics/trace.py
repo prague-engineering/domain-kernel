@@ -14,6 +14,7 @@ from benchmarks.procurement_data import Record
 
 type Text = Annotated[str, Field(min_length=1, pattern=r"\S")]
 type Digest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
+type BlindId = Annotated[str, Field(pattern=r"^[a-f0-9]{24}$")]
 type Arm = Literal["open", "direct"]
 type Origin = Literal["synthetic", "live", "historical", "replayed", "recovered"]
 
@@ -182,7 +183,7 @@ class Trace(Artifact):
     def defects(self) -> tuple[Defect, ...]:
         """Report changed values once, even when they persist into later stages."""
         active = tuple(row for row in self.rows if row.state != "not applicable")
-        values = tuple((row.stage.value, _signature(row)) for row in active)
+        values = tuple((row.stage.value, _damage(row, self.expected)) for row in active)
         positions = {row.stage.value: i for i, row in enumerate(active)}
         return tuple(
             Defect(
@@ -202,23 +203,36 @@ class Defect(Artifact):
     exact: bool
 
 
-def _signature(row: Row) -> str | None:
-    if row.reading is None or row.outcome == "ok":
-        return row.outcome
-    return repr((row.reading.value, row.reading.failure))
+def _damage(row: Row, expected: tuple[str, ...]) -> tuple[str, ...] | None:
+    """Track individual missing and added facts, even during partial recovery."""
+    if row.reading is None:
+        return None
+    if row.reading.failure:
+        return ("failure " + row.reading.failure,)
+    wanted = Counter(expected)
+    actual = Counter(row.reading.value)
+    lost = tuple("missing " + item for item in (wanted - actual).elements())
+    extra = tuple("unexpected " + item for item in (actual - wanted).elements())
+    if not lost and not extra and row.reading.value != expected:
+        return ("changed order " + repr(row.reading.value),)
+    return lost + extra
 
 
-def losses(*, stages: tuple[tuple[str, str | None], ...]) -> tuple[tuple[str | None, str], ...]:
-    """Bound each change away from the expected value."""
+def losses(
+    *, stages: tuple[tuple[str, tuple[str, ...] | str | None], ...]
+) -> tuple[tuple[str | None, str], ...]:
+    """Report only new damage relative to the last witnessed checkpoint."""
     prior = None
-    previous = None
+    previous: Counter[str] = Counter()
     changes: list[tuple[str | None, str]] = []
     for name, value in stages:
         if value is None:
             continue
-        if value not in ("ok", previous):
+        damage = (() if value == "ok" else (value,)) if isinstance(value, str) else value
+        current = Counter(damage)
+        if current - previous:
             changes.append((prior, name))
-        prior, previous = name, value
+        prior, previous = name, current
     return tuple(changes)
 
 
@@ -234,6 +248,8 @@ def _rows(
         arm == "direct" or Stage.AUTOMATED not in readings or readings[Stage.AUTOMATED].failure
     ):
         raise ValueError("Require observed automatic review for the branch decision")
+    if Stage.REPAIR in readings and gap is not True:
+        raise ValueError("Require observed grounded gap before targeted repair")
     rows: list[Row] = []
     halted = False
     for stage in INVENTORY.required:

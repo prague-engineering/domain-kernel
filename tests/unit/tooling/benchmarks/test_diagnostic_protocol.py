@@ -105,3 +105,33 @@ def test_assignment_order_and_independent_allocation() -> None:
             ).verify_tasks(register())
     with pytest.raises(ValueError, match="Unmatched"):
         study.model_copy(update={"tasks": tuple(others)}).verify_tasks(register())
+
+
+def test_exposure_to_a_sibling_disqualifies_reviewer_across_family() -> None:
+    study = plan()
+    original = register().entries[0]
+    sibling = original.model_copy(update={"variant": "related", "access": ("A",)})
+    record = Register(revision="revision", entries=(original, sibling))
+    reviewers = ("E", "F", "G", "H")
+    second = tuple(
+        task.model_copy(
+            update={"variant": "related", "reviewer": name, "blind_id": f"{ord(name):024x}"}
+        )
+        for task, name in zip(study.tasks, reviewers, strict=True)
+    )
+    expanded = study.model_copy(
+        update={"tasks": (*study.tasks, *second), "qualified": (*study.qualified, *reviewers)}
+    )
+    with pytest.raises(ValueError, match="allocation"):
+        expanded.verify_tasks(record)
+
+
+def test_arm_identity_must_not_appear_on_ballots() -> None:
+    study = plan()
+    first, *others = study.tasks
+    with pytest.raises(ValidationError):
+        _ = type(first).model_validate({**first.model_dump(), "blind_id": "open-mock-hosted"})
+    with pytest.raises(ValueError, match="allocation"):
+        study.model_copy(
+            update={"tasks": (first.model_copy(update={"blind_id": "direct-mock-hosted"}), *others)}
+        ).verify_tasks(register())

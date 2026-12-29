@@ -48,11 +48,12 @@ The wheel built for this control had SHA-256
 `25e095a803081fb1a500533c9a67d3cd94924d46c5abe6d8f890892869033786`.
 Requalify changed builds, captures, schemas and prompts before a comparison.
 
-Read `frozen.json` before `series.json`. The latter preserves every attempt
+Read `frozen.json` before `series.json` in each `synthetic.freight.v2` capture. The latter preserves every attempt
 including raw text, the actual serialized SDK request, elapsed nanoseconds,
 nullable usage and final blind proposal. Generated IDs and clocks vary.
 Keep this directory private. A missing seal means capture did not finish.
-Keep the partial directory and its original assignments. The ledger records
+Keep the partial directory and its original assignments. Each private workspace records `attempts.json`
+and any available `terminal.json` before interpretation. The ledger records
 an absent submission as missing. Rerunning creates a new series.
 
 | Installed control | First observation and independent check |
@@ -60,6 +61,11 @@ an absent submission as missing. Rerunning creates a new series.
 | Positive | The compact draft and whole-graph check complete. A fresh SQLite client sees both concepts. The direct structured proposal also preserves both. |
 | Reversed | The input still contains both original roles. The scripted raw answer assigns 95 to the estimate and 80 to the final amount. Both reversed meanings survive reopening. |
 | Worsened | The first answer is correct. The whole-graph edit reverses both meanings. Reopening confirms the damage. |
+| Targeted repair | A grounded missing link triggers a third send. The whole-graph pass preserves both roles. The targeted edit reverses them and SQLite retains the change. |
+| Partial and dropped | An upsert of the final concept leaves the estimate intact. An explicit drop removes the estimate at review. |
+| Conflated | The scripted draft reduces the two concepts to one. The first loss appears at raw output. |
+| Malformed review | Invalid JSON after a good draft is a failed check. The saved proposal remains inspectable. |
+| Recovered draft | The first raw response fails. A retry supplies both roles and review confirms them. |
 | Rejected check | An absent example with an unissued witness leaves review incomplete. The original correct proposals remain visible. A missing example with issued witnesses can use the SDK fallback. |
 | Malformed | The same incomplete JSON produces four compact attempts and one direct attempt. The first response remains visible. Downstream work that stopped is marked not reached. |
 
@@ -69,6 +75,22 @@ They count scripted transport arrivals separately from SDK requests.
 No observation establishes an HTTP request, provider-side retry count or
 live cost. Zero scripted charges and zero reported input tokens are
 distinct from unknown output tokens and unknown provider context usage.
+The direct SDK request allows 65,536 tokens. The compact path leaves the
+per-request maximum to the provider. The synthetic profile accommodates
+the direct ceiling. It measures no provider limit. Missing effective
+per-send limits preclude a matched claim.
+
+The [long-table control](../../tests/integration/tooling/benchmarks/test_diagnostic_selection.py)
+issues 19 parsed records to orientation. Only the first two reach the
+draft. Verify the estimate and charge in the first, the unrelated
+storage text in the second and the absence of the other 17. To reproduce
+the O2 mechanism, this test adds contradictory quoting requirements to a
+detached copy of that draft request. Its outer instructions and groups
+stay fixed. The context digest changes. No such change is sent to the SDK.
+The O4 role control, missing example, long table and instruction challenge
+are exposed development relatives. The stipulated cases below supply
+the exception, negative and ambiguous controls. The register unit tests
+use placeholders for gate testing. Those placeholders confer no coverage.
 
 ## Read the rows and reproduce the controls
 
@@ -96,7 +118,8 @@ Neither path exposes every intermediate checkpoint.
   follows a stop. **Not applicable** requires a frozen absence or a known
   false branch condition. An unknown condition leaves a gap.
 - Follow the first transition away from the expected value. Keep later
-  changes even after a recovery. With a gap, report the last observed
+  changes even after a recovery. Track newly missing and unexpected facts
+  separately. Restoring a subset alone adds no defect. With a gap, report the last observed
   boundary and first known change. Rank exact changes by distinct affected
   families, breaking ties by stage name. A gap cannot confirm a cause.
 
@@ -130,9 +153,34 @@ trusted approval receipts and the complete named task roster. The host
 must separately enforce M06 access and M11 dispatch, time and spend limits.
 This auditor cannot grant authority or stop a third-party transport.
 Preserve live, synthetic, historical, replayed and recovered records separately.
-Match evidence, schema meaning, model, decoding, order and limits, including
+The host freezes each variant's ordered triples of question, observable
+and expected-answer digest in both methods. `Method.expectation_pin()`
+must match the register. Use a distinct random 24-character lowercase
+hexadecimal grading ID per task and the same value as its private
+trace run ID. Preflight excludes prior access to any relative. Match
+evidence, schema meaning, model, decoding, order and limits, including
 selection. Extraction-only comparisons also require identical retrieval.
 Refuse over-window work without truncation. Preserve every failed assignment.
+
+Verify the actual SDK envelope at each send. The stage template covers
+the fixed fields, ordered text, source roles, citation locators and limits.
+It excludes run-specific IDs and acquisition times, attempt numbers and
+the changing draft and gap records in the corresponding review requests.
+Preserve those fields in the complete envelope and independent arrival
+record. Record the provider's effective output allowance separately for
+each attempt. Withhold an unmatched or missing receipt. A small response
+does not establish the size of the allowed window.
+
+Release only the neutral `Submission.packet()` and authorized reference
+material to each judge. Inspect free text for method disclosures first.
+Use one observable per independent fact. Preserve an empty value for an
+omission and the exact signed observable ID for its grade. Record the
+packet digest as the submission output digest. The allocator binds votes
+to the private pre-vote `evidence_digest()` without showing work metadata.
+Supply independent host `Witness` records to reconciliation, including
+the sealed submission, packet, build, task, tools, inputs, negative probes
+and actual start and stop times. Retain the host originals. A locally
+computed digest alone cannot authenticate a voter, clock or dispatch.
 
 The [grading checks](../../benchmarks/diagnostics/grading.py) require
 independent sealed judgments on consequential cases and an uninvolved
@@ -140,6 +188,9 @@ adjudicator on disagreement. Do not give graders method IDs, other votes
 or costs. Keep clocks through confirmation, including waits. Record setup
 and training separately. A critical omission at automated handoff still
 vetoes that method in the profile after a successful human correction.
+Record direct minus compact for paired family utility and mean resource
+differences per assignment. Keep the veto, minimum usefulness, resource
+checks, practical margins and whole-interval equivalence checks separate.
 Incomplete observations or insufficient precision withhold the comparison.
 
 ## Check the historical reader

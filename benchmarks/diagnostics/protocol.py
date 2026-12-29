@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import re
 from itertools import product
 from typing import Annotated, Literal, Self
 
 from pydantic import Field, NonNegativeInt, PositiveInt, model_validator
 
-from benchmarks.diagnostics.trace import INVENTORY, Arm, Artifact, Digest, Text
+from benchmarks.diagnostics.trace import INVENTORY, Arm, Artifact, BlindId, Digest, Text
 
 _INITIAL_GRADERS = 2
+_OPAQUE = re.compile("[a-f0-9]{24}")
 
 type Category = Literal[
     "instructions", "roles", "review-example", "exception", "negative", "long-table", "ambiguity"
@@ -71,6 +73,15 @@ class Register(Artifact):
             raise ValueError("Repeated fixture")
         return self
 
+    def exposed(self, family: str) -> tuple[str, ...]:
+        """Exposure follows each relative, including the custodian and key authors."""
+        return tuple(
+            person
+            for item in self.entries
+            if item.family == family
+            for person in (item.author, item.custodian, *item.access)
+        )
+
     def redacted(self) -> tuple[tuple[str, str], ...]:
         """Only ordinal equivalence classes and development allocation leave custody."""
         families = sorted({item.family for item in self.entries})
@@ -83,6 +94,8 @@ class Limits(Artifact):
     """Inclusive per-task ceilings, counting selection, retries and every repair."""
 
     context_tokens: PositiveInt
+    per_send_input: PositiveInt
+    per_send_output: PositiveInt
     calls: PositiveInt
     input_tokens: PositiveInt
     output_tokens: PositiveInt
@@ -90,6 +103,17 @@ class Limits(Artifact):
     output_bytes: PositiveInt
     deadline_s: PositiveInt
     spend_micro_usd: NonNegativeInt
+
+    @model_validator(mode="after")
+    def fit(self) -> Self:
+        """Individual opportunities must fit the common context and assignment."""
+        if (
+            self.per_send_input + self.per_send_output > self.context_tokens
+            or self.per_send_input > self.input_tokens
+            or self.per_send_output > self.output_tokens
+        ):
+            raise ValueError("Inconsistent per-send allowance")
+        return self
 
 
 class Profile(Artifact):
@@ -108,6 +132,7 @@ class Rule(Artifact):
     """Study decisions have no connection to ordinary discovery options."""
 
     critical_omissions: Labels
+    critical_errors: Labels
     checkpoint: Literal["automated handoff"]
     minimum_usable: Rate
     improvement: Rate
@@ -117,6 +142,8 @@ class Rule(Artifact):
     active_s: PositiveInt
     elapsed_s: PositiveInt
     cost_delta_micro_usd: NonNegativeInt
+    active_increase_s: NonNegativeInt
+    elapsed_increase_s: NonNegativeInt
     interval: Literal["paired Hoeffding"]
     confidence: Annotated[float, Field(gt=0, lt=1)]
     half_width: Rate
@@ -144,7 +171,7 @@ class Task(Artifact):
     profile: Text
     arm: Arm
     reviewer: Text
-    blind_id: Text
+    blind_id: BlindId
 
 
 class Protocol(Artifact):
@@ -191,12 +218,15 @@ class Protocol(Artifact):
             item = items[task.variant]
             identity = task.reviewer.strip().casefold()
             pair = (item.family, identity)
+            excluded = {name.strip().casefold() for name in record.exposed(item.family)}
             if (
                 task.blind_id in blind
+                or not _OPAQUE.fullmatch(task.blind_id)
                 or pair in seen
                 or identity in grading
                 or task.reviewer not in self.qualified
-                or identity in {name.strip().casefold() for name in (item.author, *item.access)}
+                or identity in excluded
+                or len(grading - excluded) < _INITIAL_GRADERS
             ):
                 raise ValueError("Invalid independent allocation")
             seen.add(pair)

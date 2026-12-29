@@ -1,5 +1,7 @@
 """Fictitious records only. No human signatures or permission to run inference."""
 
+import json
+
 from benchmarks.diagnostics.protocol import (
     Approval,
     Authority,
@@ -56,6 +58,7 @@ def register() -> Register:
 
 def rule() -> Rule:
     return Rule(
+        critical_errors=("reversal", "false payer"),
         critical_omissions=("holiday exception", "charge distinction"),
         checkpoint="automated handoff",
         minimum_usable=0.8,
@@ -66,6 +69,8 @@ def rule() -> Rule:
         active_s=600,
         elapsed_s=1200,
         cost_delta_micro_usd=50000,
+        active_increase_s=0,
+        elapsed_increase_s=0,
         interval="paired Hoeffding",
         confidence=0.95,
         half_width=0.05,
@@ -80,8 +85,10 @@ def rule() -> Rule:
 def plan() -> Protocol:
     limits = Limits(
         context_tokens=32768,
+        per_send_input=24576,
+        per_send_output=8192,
         calls=4,
-        input_tokens=98304,
+        input_tokens=32768,
         output_tokens=32768,
         input_bytes=524288,
         output_bytes=524288,
@@ -113,7 +120,7 @@ def plan() -> Protocol:
             profile=profile.name,
             arm=arm,
             reviewer=reviewer,
-            blind_id=f"submission-{reviewer}",
+            blind_id=f"{ord(reviewer):024x}",
         )
         for profile, arm, reviewer in order
     )
@@ -166,4 +173,18 @@ def authority() -> Authority:
         assignment_time=4,
         expires_at=100,
         reproduction=False,
+    )
+
+
+def request_payload(stage: str) -> str:
+    """Small original SDK-like packet for independent mismatch tests only."""
+    return json.dumps(
+        {
+            "request_id": stage,
+            "provider_stage": stage,
+            "context_json": json.dumps({"attempt": 1, "purpose": "check charges"}),
+            "response_schema_json": "{}",
+            "instructions": "keep charges distinct",
+            "inputs": [{"text": "estimated charge", "is_table": False}],
+        }
     )

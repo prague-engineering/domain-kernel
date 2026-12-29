@@ -5,11 +5,11 @@ from __future__ import annotations
 import pytest
 
 from benchmarks.diagnostics.recording import Attempt, Conditions, Specification, Work
-from tests.support.diagnostic import PIN, plan
+from tests.support.diagnostic import PIN, plan, request_payload
 
 OTHER = "2" * 64
-SELECTION = Specification(stage="selection", instructions=PIN, response_schema=PIN, groups=(PIN,))
-DRAFT = SELECTION.model_copy(update={"stage": "draft"})
+SELECTION = Specification.from_payload(request_payload("selection"))
+DRAFT = Specification.from_payload(request_payload("draft"))
 EXPECTED = Conditions(
     profile=plan().profiles[0],
     evidence=PIN,
@@ -24,9 +24,9 @@ EXPECTED = Conditions(
 def _work() -> Work:
     selection = Attempt(
         sequence=1,
-        request_id="plan",
+        request_id="selection",
         sdk_attempt=1,
-        request_bytes="request1",
+        request_bytes=request_payload("selection"),
         spec=SELECTION,
         stage="selection",
         elapsed_ns=1,
@@ -34,7 +34,7 @@ def _work() -> Work:
         raw="raw",
         model="model/a",
         provider_receipt="one",
-        input_tokens=80000,
+        input_tokens=16384,
         output_tokens=0,
     )
     draft = selection.model_copy(
@@ -44,8 +44,8 @@ def _work() -> Work:
             "stage": "draft",
             "request_id": "draft",
             "provider_receipt": "two",
-            "request_bytes": "request2",
-            "input_tokens": 18304,
+            "request_bytes": request_payload("draft"),
+            "input_tokens": 16384,
         }
     )
     return Work(
@@ -53,6 +53,7 @@ def _work() -> Work:
         conditions=EXPECTED,
         attempts=(selection, draft),
         transport_identities=(selection.identity, draft.identity),
+        effective_output_limits=(8192, 8192),
         cost_micro_usd=0,
         context_tokens=32768,
         elapsed_ns=600_000_000_000,
@@ -92,6 +93,8 @@ def test_profile_mismatch(field: str) -> None:
     "field",
     [
         "context_tokens",
+        "per_send_input",
+        "per_send_output",
         "input_bytes",
         "output_bytes",
         "input_tokens",
@@ -117,7 +120,7 @@ def test_independent_attempts_cost_window_and_selection_charge() -> None:
     )
     assert _audit(work.model_copy(update={"context_tokens": 32769})) == ("ineligible window",)
     selection, draft = work.attempts
-    extra = selection.model_copy(update={"input_tokens": 80001})
+    extra = selection.model_copy(update={"input_tokens": 16385})
     assert _audit(work.model_copy(update={"attempts": (extra, draft)})) == (
         "exceeded input tokens",
     )
@@ -128,4 +131,58 @@ def test_independent_attempts_cost_window_and_selection_charge() -> None:
         altered = draft.model_copy(update={"spec": DRAFT.model_copy(update=edit)})
         assert "changed request or model" in _audit(
             work.model_copy(update={"attempts": (selection, altered)})
+        )
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("request_id", "different"),
+        ("model", None),
+        ("sequence", 14),
+        ("sdk_attempt", 2),
+        ("raw", None),
+        ("stage", "targeted"),
+        ("elapsed_ns", 700_000_000_000),
+    ],
+)
+def test_changed_attempt_with_a_matching_transport_copy(
+    field: str, value: str | int | None
+) -> None:
+    work = _work()
+    first, second = work.attempts
+    changed = second.model_copy(update={field: value})
+    assert _audit(
+        work.model_copy(
+            update={
+                "attempts": (first, changed),
+                "transport_identities": (first.identity, changed.identity),
+            }
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    "old", ["keep charges distinct", "check charges", "estimated charge", "draft", "{}"]
+)
+def test_verify_effective_bytes_without_trusting_recorded_spec(old: str) -> None:
+    work = _work()
+    first, second = work.attempts
+    changed = second.model_copy(
+        update={"request_bytes": second.request_bytes.replace(old, "altered")}
+    )
+    mismatch = work.model_copy(
+        update={
+            "attempts": (first, changed),
+            "transport_identities": (first.identity, changed.identity),
+        }
+    )
+    assert "changed request or model" in _audit(mismatch)
+
+
+def test_a_small_return_does_not_prove_matching_provider_limits() -> None:
+    work = _work()
+    for effective in (None, (8192,), (8192, 65536), (8192, 4096)):
+        assert "unverified or conflicting per-send allowance" in _audit(
+            work.model_copy(update={"effective_output_limits": effective})
         )

@@ -21,6 +21,7 @@ from benchmarks.diagnostics.freight import (
     PROFILE,
     QUESTION,
     REVIEW,
+    TARGETED,
     Mode,
     Result,
     exercise,
@@ -41,6 +42,12 @@ ASSIGNED: tuple[tuple[Arm, Mode], ...] = (
     ("open", "reversed"),
     ("open", "worsened"),
     ("open", "rejected"),
+    ("open", "targeted"),
+    ("open", "bad-review"),
+    ("open", "dropped"),
+    ("open", "partial"),
+    ("open", "conflated"),
+    ("open", "recovered"),
     ("open", "malformed"),
     ("direct", "malformed"),
 )
@@ -62,7 +69,7 @@ def _subject() -> str:
 class Freeze(Artifact):
     """This manifest contains synthetic assignments only and grants no live authority."""
 
-    version: Literal["synthetic.freight.v1"] = "synthetic.freight.v1"
+    version: Literal["synthetic.freight.v2"] = "synthetic.freight.v2"
     subject: Digest
     source: Digest
     parser: Digest
@@ -90,9 +97,9 @@ class Capture(Artifact):
             != self.manifest.assignments
         ):
             raise ValueError("Missing or reordered synthetic results")
-        for result in self.results:
+        for order, result in enumerate(self.results, 1):
             work = result.work
-            expected = (DRAFT, REVIEW) if work.arm == "open" else (DIRECT,)
+            expected = (DRAFT, REVIEW, TARGETED) if work.arm == "open" else (DIRECT,)
             if (
                 work.transport_identities != tuple(a.identity for a in work.attempts)
                 or work.conditions.profile.digest() != self.manifest.profile
@@ -105,7 +112,12 @@ class Capture(Artifact):
                 or result.trace.inventory != self.manifest.inventory
                 or result.trace.expected != self.manifest.expected
                 or result.contract != expected
-                or any(a.spec not in expected for a in work.attempts)
+                or work.conditions.order != order
+                or not work.ordered(expected)
+                or any(
+                    not a.consistent(position=i, expected_model=PROFILE.model)
+                    for i, a in enumerate(work.attempts, 1)
+                )
             ):
                 raise ValueError("Unreconciled scripted transport or effective request")
         return self
@@ -134,7 +146,7 @@ def capture(directory: Path) -> str:
         capture=PARSED,
         profile=PROFILE.digest(),
         questions=fingerprint(QUESTION.model_dump_json().encode()),
-        stages=tuple(spec.digest() for spec in (DRAFT, REVIEW, DIRECT)),
+        stages=tuple(spec.digest() for spec in (DRAFT, REVIEW, TARGETED, DIRECT)),
         inventory=INVENTORY.digest(),
         expected=EXPECTED,
         assignments=ASSIGNED,
@@ -147,9 +159,9 @@ def capture(directory: Path) -> str:
         path=directory / "stipulated.json", payload=fixed.model_dump_json().encode()
     )
     results: list[Result] = []
-    for arm, mode in ASSIGNED:
+    for order, (arm, mode) in enumerate(ASSIGNED, 1):
         workspace = directory / f"{arm}-{mode}"
-        result = asyncio.run(exercise(workspace=workspace, arm=arm, mode=mode))
+        result = asyncio.run(exercise(workspace=workspace, arm=arm, mode=mode, order=order))
         Checkpoints.write_private(
             path=workspace / "record.json", payload=result.model_dump_json().encode()
         )

@@ -5,36 +5,114 @@ from dataclasses import asdict, dataclass, field
 from time import monotonic_ns
 from typing import TYPE_CHECKING, Literal, Self, override
 
-from pydantic import NonNegativeInt, PositiveInt, TypeAdapter
+from pydantic import BaseModel, JsonValue, NonNegativeInt, PositiveInt, TypeAdapter
 
-from benchmarks.diagnostics.protocol import Profile
+from benchmarks.diagnostics.protocol import Limits, Profile
 from benchmarks.diagnostics.trace import Arm, Artifact, Digest, Text, fingerprint
 from domain_kernel import ModelGateway, ModelRequest, ModelResponse
 from domain_kernel.discovery.application.errors.truncated_response_error import (
     TruncatedResponseError,
+)
+from domain_kernel.discovery.application.protocols.schema_discovery_gateway import (
+    SchemaDiscoveryGateway,
 )
 
 if TYPE_CHECKING:
     from domain_kernel.discovery.application.results.truncated_response import TruncatedResponse
 
 
+_OBJECT = TypeAdapter(dict[str, JsonValue])
+
+
+def _stable_source(source: JsonValue) -> None:
+    """Remove only per-workspace identifiers and volatile file acquisition metadata."""
+    if isinstance(source, dict):
+        for key in ("project_id", "source_id"):
+            _ = source.pop(key, None)
+        origin = source.get("origin")
+        if isinstance(origin, dict):
+            fields = origin.get("fields", origin)
+            if isinstance(fields, dict):
+                for key in ("acquired_at", "provider_scope", "provider_version"):
+                    _ = fields.pop(key, None)
+
+
+def _normalize_inputs(inputs: JsonValue) -> None:
+    if isinstance(inputs, list):
+        for part in inputs:
+            citations = part.get("evidence") if isinstance(part, dict) else None
+            if isinstance(citations, list):
+                for citation in citations:
+                    if isinstance(citation, dict):
+                        _ = citation.pop("id", None)
+                        _stable_source(citation.get("source"))
+                        processing = citation.get("processing")
+                        if isinstance(processing, dict):
+                            _stable_source(processing.get("source"))
+
+
+def _template(payload: str) -> str:
+    """Pin fixed SDK context, source roles, citation locations and limits alongside text."""
+    data = _OBJECT.validate_json(payload)
+    for key in ("scope", "request_id"):
+        _ = data.pop(key, None)
+    context = data.pop("context_json", None)
+    frame = _OBJECT.validate_json(context) if isinstance(context, str) else {}
+    _ = frame.pop("attempt", None)
+    if frame.get("review_pass") in ("whole-graph", "targeted"):
+        _ = frame.pop("draft", None)
+        if frame.get("review_pass") == "targeted":
+            _ = frame.pop("grounded_gaps", None)
+    sources = frame.get("source_context")
+    if isinstance(sources, list):
+        for source in sources:
+            fields = source.get("fields") if isinstance(source, dict) else None
+            revision = fields.get("revision") if isinstance(fields, dict) else None
+            if isinstance(revision, dict):
+                _stable_source(revision.get("fields"))
+    _normalize_inputs(data.get("inputs"))
+    return fingerprint(json.dumps([data, frame], sort_keys=True, allow_nan=False).encode())
+
+
+class _Group(BaseModel):
+    text: str
+
+
+class _Envelope(BaseModel):
+    request_id: str
+    provider_stage: str | None
+    instructions: str
+    response_schema_json: str
+    inputs: tuple[_Group, ...]
+    max_output_tokens: PositiveInt | None = None
+    context_json: str | None
+
+
 class Specification(Artifact):
-    """Expected effective instructions, schema and ordered groups for a stage."""
+    """Expected effective instructions, schema, ordered groups and stable frame."""
 
     stage: Text
     instructions: Digest
     response_schema: Digest
     groups: tuple[Digest, ...]
+    template: Digest
 
     @classmethod
-    def capture(cls, request: ModelRequest) -> Self:
-        """Observe individual bytes before any deserialization or normalization."""
+    def from_payload(cls, payload: str) -> Self:
+        """Recompute the declared pins from the captured SDK bytes."""
+        request = _Envelope.model_validate_json(payload, strict=True)
         return cls(
             stage=request.provider_stage or "unspecified",
             instructions=fingerprint(request.instructions.encode()),
             response_schema=fingerprint(request.response_schema_json.encode()),
             groups=tuple(fingerprint(i.text.encode()) for i in request.inputs),
+            template=_template(payload),
         )
+
+    @classmethod
+    def capture(cls, request: ModelRequest) -> Self:
+        """Observe individual bytes before any deserialization or normalization."""
+        return cls.from_payload(envelope(request))
 
 
 class Attempt(Artifact):
@@ -53,6 +131,25 @@ class Attempt(Artifact):
     provider_receipt: Text | None
     input_tokens: NonNegativeInt | None
     output_tokens: NonNegativeInt | None
+
+    def consistent(self, *, position: int, expected_model: str) -> bool:
+        """Check duplicated receipt fields against the envelope, never just a sidecar."""
+        try:
+            request = _Envelope.model_validate_json(self.request_bytes, strict=True)
+            frame = _OBJECT.validate_json(request.context_json or "{}")
+            recorded = Specification.from_payload(self.request_bytes)
+        except ValueError:
+            return False
+        return (
+            self.sequence == position
+            and self.request_id == request.request_id
+            and self.spec == recorded
+            and self.stage == frame.get("review_pass", recorded.stage)
+            and self.sdk_attempt == frame.get("attempt")
+            and (not recorded.stage.startswith("schema-compact-") or self.sdk_attempt is not None)
+            and (self.status != "returned" or (bool(self.raw) and self.model == expected_model))
+            and (self.model is None or self.model == expected_model)
+        )
 
     @property
     def identity(self) -> str:
@@ -78,7 +175,14 @@ class Recorder(ModelGateway):
 
     transport: ModelGateway
     attempts: list[Attempt] = field(default_factory=list[Attempt], init=False)
-    supports_schema_discovery: bool = True
+
+    @property
+    def supports_schema_discovery(self) -> bool:
+        """Observe the transport without adding a capability it does not offer."""
+        return (
+            isinstance(self.transport, SchemaDiscoveryGateway)
+            and self.transport.supports_schema_discovery
+        )
 
     @override
     async def generate(self, *, request: ModelRequest) -> ModelResponse:
@@ -141,6 +245,7 @@ class Work(Artifact):
     conditions: Conditions
     attempts: tuple[Attempt, ...]
     transport_identities: tuple[Text, ...] | None
+    effective_output_limits: tuple[PositiveInt, ...] | None
     cost_micro_usd: NonNegativeInt | None
     context_tokens: NonNegativeInt | None
     elapsed_ns: NonNegativeInt
@@ -177,12 +282,54 @@ class Work(Artifact):
             issues.append("unreconciled transport")
         if any(
             send.spec not in stages
-            or (send.model is not None and send.model != expected.profile.model)
-            for send in self.attempts
+            or not send.consistent(position=i, expected_model=expected.profile.model)
+            for i, send in enumerate(self.attempts, 1)
         ):
             issues.append("changed request or model")
+        if not self.ordered(stages):
+            issues.append("missing or reordered attempt")
+        if sum(send.elapsed_ns for send in self.attempts) > self.elapsed_ns:
+            issues.append("inconsistent elapsed time")
+        if not self._opportunity(limits):
+            issues.append("unverified or conflicting per-send allowance")
         issues.extend(self._resources(expected))
         return tuple(issues)
+
+    def _opportunity(self, limits: Limits) -> bool:
+        """Reconcile actual transport caps, SDK requests and usage independently."""
+        if self.effective_output_limits is None or len(self.effective_output_limits) != len(
+            self.attempts
+        ):
+            return False
+        for send, bound in zip(self.attempts, self.effective_output_limits, strict=True):
+            try:
+                request = _Envelope.model_validate_json(send.request_bytes, strict=True)
+            except ValueError:
+                return False
+            if (
+                bound != limits.per_send_output
+                or (request.max_output_tokens is not None and request.max_output_tokens < bound)
+                or (send.input_tokens is not None and send.input_tokens > limits.per_send_input)
+                or (send.output_tokens is not None and send.output_tokens > bound)
+            ):
+                return False
+        return True
+
+    def ordered(self, stages: tuple[Specification, ...]) -> bool:
+        """Each serial stage starts at one. Retries must be contiguous and in order."""
+        previous = -1
+        count = 0
+        for send in self.attempts:
+            if send.spec not in stages:
+                return False
+            position = stages.index(send.spec)
+            if position < previous:
+                return False
+            count = count + 1 if previous == position else 1
+            if (send.sdk_attempt or 1) != count:
+                return False
+            previous = position
+        return True
 
     def _resources(self, expected: Conditions) -> tuple[str, ...]:
         limits = expected.profile.limits

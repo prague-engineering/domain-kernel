@@ -57,6 +57,10 @@ async def test_two_installed_paths_and_reopened_result(tmp_path: Path) -> None:
         ("reversed", "raw", "changed"),
         ("worsened", "automated", "changed"),
         ("rejected", "automated", "ok"),
+        ("bad-review", "automated", "ok"),
+        ("targeted", "repair", "changed"),
+        ("dropped", "automated", "changed"),
+        ("conflated", "raw", "changed"),
     ],
 )
 async def test_observe_first_and_terminal_independently(
@@ -67,10 +71,20 @@ async def test_observe_first_and_terminal_independently(
     assert loss.by == onset
     assert loss.exact
     rows = {row.stage: row for row in result.trace.rows}
-    assert rows[Stage.RAW].outcome == ("changed" if mode == "reversed" else "ok")
+    assert rows[Stage.RAW].outcome == ("changed" if mode in {"reversed", "conflated"} else "ok")
     assert rows[Stage.REOPENED].outcome == reopened
-    assert (rows[Stage.AUTOMATED].state == "failed") == (mode == "rejected")
-    assert (result.work.terminal == "incomplete") == (mode == "rejected")
+    assert (rows[Stage.AUTOMATED].state == "failed") == (mode in {"rejected", "bad-review"})
+    assert (result.work.terminal == "incomplete") == (mode in {"rejected", "bad-review"})
+
+    if mode == "targeted":
+        assert [send.stage for send in result.work.attempts] == [
+            "schema-compact-draft",
+            "whole-graph",
+            "targeted",
+        ]
+        assert rows[Stage.AUTOMATED].outcome == "ok"
+        assert rows[Stage.REPAIR].outcome == "changed"
+        assert result.trace.grounded_gap is True
 
 
 @pytest.mark.parametrize("arm", ["open", "direct"])
@@ -84,3 +98,24 @@ async def test_failed_first_answer_is_not_lost(tmp_path: Path, arm: Arm) -> None
     rows = {row.stage: row for row in result.trace.rows}
     assert rows[Stage.RAW].state == "failed"
     assert rows[Stage.NORMALIZED].state == "not reached"
+
+
+async def test_partial_upsert_preserves_untouched_estimate(tmp_path: Path) -> None:
+    result = await exercise(workspace=tmp_path / "partial", arm="open", mode="partial")
+    assert result.work.terminal == "complete"
+    assert result.trace.defects() == ()
+
+
+async def test_recovered_draft_keeps_first_failure_and_later_review(tmp_path: Path) -> None:
+    workspace = tmp_path / "recovered"
+    result = await exercise(workspace=workspace, arm="open", mode="recovered")
+    assert result.work.terminal == "complete"
+    assert [a.sdk_attempt for a in result.work.attempts] == [1, 2, 1]
+    stages = {row.stage: row for row in result.trace.rows}
+    assert stages[Stage.RAW].state == "failed"
+    assert stages[Stage.NORMALIZED].outcome == "ok"
+    assert stages[Stage.AUTOMATED].outcome == "ok"
+    assert stages[Stage.REOPENED].outcome == "ok"
+    assert (workspace / "attempts.json").read_bytes() == result.work.model_dump_json().encode()
+    assert result.terminal is not None
+    assert (workspace / "terminal.json").read_bytes() == result.terminal.model_dump_json().encode()

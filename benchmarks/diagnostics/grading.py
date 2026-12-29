@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Literal, Self
 
 from pydantic import NonNegativeInt, PositiveInt, model_validator
 
-from benchmarks.diagnostics.trace import Artifact, Digest, Text
+from benchmarks.diagnostics.trace import Artifact, BlindId, Digest, Text
 
 if TYPE_CHECKING:
     from benchmarks.diagnostics.protocol import Rule
@@ -93,7 +93,9 @@ class Assessment(Artifact):
             self.critical
             or self.integrity_regression
             or self.unsupported_consequential
-            or set(self.omitted).intersection(rule.critical_omissions)
+            or {
+                name.strip().casefold() for name in (*self.omitted, *self.reviewed_gaps)
+            }.intersection(name.strip().casefold() for name in rule.critical_omissions)
         )
 
 
@@ -101,7 +103,7 @@ class Vote(Artifact):
     """Private initial record or reasoned adjudication, tied to the blind submission."""
 
     reviewer: Text
-    blind_id: Text
+    blind_id: BlindId
     output_digest: Digest
     sealed_at: PositiveInt
     arm_access_at: PositiveInt | None
@@ -113,7 +115,7 @@ class Vote(Artifact):
 class Panel(Artifact):
     """Allocation and access records held outside the anonymous scoring packet."""
 
-    blind_id: Text
+    blind_id: BlindId
     output_digest: Digest
     authors: tuple[Text, ...]
     qualified: tuple[Text, ...]
@@ -132,7 +134,9 @@ class Panel(Artifact):
             if vote.sealed_at <= after:
                 raise ValueError("Preexisting judgment")
             self._verify(vote, involved)
-            if vote.peer_access_at is not None and vote.peer_access_at <= vote.sealed_at:
+            if vote.peer_access_at is not None and vote.peer_access_at <= max(
+                v.sealed_at for v in initial
+            ):
                 raise ValueError("Prior access to a peer grade")
         first = initial[0].assessment
         if all(v.assessment == first for v in initial):
@@ -173,11 +177,13 @@ class Delivery(Artifact):
     clock: Clock | None
     complete: bool
     cost_micro_usd: NonNegativeInt | None
+    failed: bool = False
 
     def usable(self, rule: Rule) -> bool:
         """Require complete reviewed support, consumer answers and a measured clock."""
         return bool(
             self.complete
+            and self.cost_micro_usd is not None
             and self.clock
             and self.clock.within(rule)
             and self.grade
@@ -194,6 +200,7 @@ class Summary(Artifact):
     assigned: int
     usable: tuple[str, ...]
     vetoed: tuple[str, ...]
+    failures: tuple[str, ...]
     missing: tuple[str, ...]
     minimum_met: bool | None
 
@@ -213,8 +220,10 @@ class Summary(Artifact):
             key
             for key in assigned
             if key not in by_id
+            or not by_id[key].complete
             or by_id[key].grade is None
-            or by_id[key].clock is None
+            or (clock := by_id[key].clock) is None
+            or clock.completion_s is None
             or by_id[key].cost_micro_usd is None
         )
         vetoed = tuple(row.blind_id for row in results if row.grade and row.grade.veto(rule))
@@ -238,7 +247,12 @@ class Summary(Artifact):
             else len(usable) / len(families) >= rule.minimum_usable
         )
         return cls(
-            assigned=len(families), usable=usable, vetoed=vetoed, missing=missing, minimum_met=met
+            assigned=len(families),
+            usable=usable,
+            vetoed=vetoed,
+            failures=tuple(row.blind_id for row in results if row.failed),
+            missing=missing,
+            minimum_met=met,
         )
 
 

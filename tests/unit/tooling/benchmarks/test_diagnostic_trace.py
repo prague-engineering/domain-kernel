@@ -72,3 +72,15 @@ def test_missing_first_pass_cannot_be_exempted() -> None:
         _ = Trace.model_validate_json(
             trace.model_copy(update={"rows": trace.rows[1:]}).model_dump_json()
         )
+
+
+def test_partial_recovery_is_not_new_damage_but_a_relapse_is() -> None:
+    recovered = control(
+        variant="partial",
+        changes={Stage.RAW: (), Stage.NORMALIZED: EXPECTED[1:], Stage.CITED: EXPECTED[2:]},
+    )
+    assert [defect.by for defect in recovered.defects()] == ["raw", "cited"]
+    with pytest.raises(ValueError, match="grounded gap"):
+        _ = Trace.model_validate_json(
+            recovered.model_copy(update={"grounded_gap": None}).model_dump_json()
+        )
