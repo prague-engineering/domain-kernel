@@ -260,17 +260,28 @@ requires the original policy.
 
 Parser identity checks can read local assets. They share the processing
 limit and run outside the event loop, including on an exact retry. The SDK
-checks the version before opening a file and again after acquisition.
-The parsing clock starts at submission to the worker. Cancellation waits
-for an active asset check to release its slot.
+checks the parser ID and version before opening a file, after acquisition
+and in the worker. Both fields must be nonblank text. The parsing clock
+starts at submission to the worker. Cancellation waits for an active
+asset check to release its slot.
+
+A local I/O failure during parser inspection, transfer or worker setup
+produces `MissingCapabilityError`. If the SDK cannot read the provider
+scope, list a page or open a selected file, it reports `SourceReadError`
+for the access failure.
+A batch records the affected item and continues with independent work.
+A failed listing admits no children from that folder. See the
+[reader recovery checks](../../tests/integration/sources/test_document_selection.py).
 
 The [worker](../../src/domain_kernel/sources/infrastructure/parser_process.py)
-owns one terminable parser process and temporary directory. The worker
-keeps its pipe open after sending a reply. This lets the parent terminate
-its process group on POSIX while the leader still exists. The parent joins
-the worker before returning its slot. Host cancellation propagates separately
-from `ResourceLimitError`. The process inherits host privileges. The
-[host isolation and retention rules](data-handling.md#provision-local-assets)
+owns one terminable parser process and temporary directory. It preserves
+the host's vocabulary cache selection separately from scratch space and
+[verifies the vocabulary again](../../tests/integration/sources/test_document_assets.py)
+before using it. The worker keeps its pipe open after sending a reply.
+This lets the parent terminate its process group on POSIX while the leader
+still exists. The parent joins the worker before returning its slot.
+Host cancellation propagates separately from `ResourceLimitError`. The
+process inherits host privileges. The [host isolation and retention rules](data-handling.md#provision-local-assets)
 still apply. Extensions must support process spawning. Their declared
 `parse_timeout_seconds` ceiling, if any, remains binding when the SDK
 clock is disabled. See the [clock and cancellation checks](../../tests/integration/sources/test_document_deadlines.py).

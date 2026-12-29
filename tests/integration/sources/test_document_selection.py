@@ -27,7 +27,7 @@ from tests.support.persistence.slow_operation_clock import SlowOperationClock
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
     from pathlib import Path
-    from typing import BinaryIO
+    from typing import BinaryIO, Never
 
     from tests.support.persistence.database_backend import DatabaseBackend
 
@@ -66,6 +66,12 @@ class _Reader:
         self.stall: bool = False
         self.closed: bool = False
         self.unavailable: set[str] = set()
+        self.io_failure: bool = False
+
+    def _refuse(self, *, message: str) -> Never:
+        if self.io_failure:
+            raise PermissionError("fixture path detail")
+        raise dk.SourceReadError(message=message)
 
     @property
     def provider_scope(self) -> str:
@@ -83,7 +89,7 @@ class _Reader:
         self.durable.append(_durable(root=self.root))
         self.opened.append((location.path, expected_entry))
         if location.path in self.unavailable:
-            raise dk.SourceReadError(message="Restore the selected input.")
+            self._refuse(message="Restore the selected input.")
         async with self.local.open(
             location=location, limits=limits, expected=expected, expected_entry=expected_entry
         ) as acquired:
@@ -105,7 +111,7 @@ class _Reader:
             finally:
                 self.closed = True
         if self.interrupt and cursor is not None:
-            raise dk.SourceReadError(message="Listing interrupted.")
+            self._refuse(message="Listing interrupted.")
         return await self.local.list_children(
             location=location, limits=limits, limit=min(limit, 1), cursor=cursor
         )
@@ -835,3 +841,96 @@ async def test_expired_listing_drains_after_takeover_and_replays_the_winner(
     file.unlink()
     assert await project.ingest_documents(folder=folder) == result
     assert len((await project.list_sources()).items) == 1
+
+
+@pytest.mark.parametrize("route", ["single", "explicit", "folder", "listing"])
+async def test_local_reader_error_preserves_admitted_items_and_retry(
+    tmp_path: Path, route: str
+) -> None:
+    reports = tmp_path / "inputs" / "Reports"
+    reports.mkdir(parents=True)
+    for name in ("a.md", "b.md"):
+        _ = (reports / name).write_text("Order")
+    folder = dk.SourceFolder(location=_ROOT, idempotency_key="reports")
+    reader = _Reader(root=tmp_path)
+    reader.io_failure = True
+    reader.interrupt = route == "listing"
+    if not reader.interrupt:
+        reader.unavailable.add("Reports/a.md")
+    client = _client(reader=reader)
+    project = await client.create_project(name="orders")
+    first = dk.Document(kind=dk.DocumentFormat.MD, path="Reports/a.md")
+    if route == "single":
+        with pytest.raises(dk.SourceReadError) as failure:
+            _ = await project.ingest_document(document=first, idempotency_key="one")
+        assert "fixture path detail" not in str(failure.value)
+        assert not (await project.list_sources()).items
+        reader.unavailable.clear()
+        assert (await project.ingest_document(document=first, idempotency_key="one")).evidence
+        return
+    if route == "explicit":
+        other = dk.Document(kind=dk.DocumentFormat.MD, path="Reports/b.md")
+        batch = await project.ingest_documents(documents=[first, other], max_concurrent_sources=1)
+    else:
+        batch = await project.ingest_documents(folder=folder, max_concurrent_sources=1)
+    (refusal,) = batch.failures
+    assert refusal.code == "source_read"
+    assert "fixture path detail" not in refusal.message
+    resumed = await client.get_project(name="orders")
+    if route == "listing":
+        assert refusal.stage is dk.IngestionStage.LISTING
+        assert not reader.opened
+        assert _durable(root=tmp_path) == (0, 0, 0, 0)
+        reader.interrupt = False
+        recovered = await resumed.ingest_documents(folder=folder)
+        assert [item.input.name for item in recovered.successes] == ["reports-a", "reports-b"]
+    else:
+        (success,) = batch.successes
+        assert batch.items == (refusal, success)
+        assert success.input.name == "reports-b"
+        assert isinstance(refusal.input, dk.SourceInput)
+        reader.unavailable.clear()
+        reader.listed.clear()
+        retry = await resumed.ingest_documents(documents=[refusal.input])
+        assert [item.input.name for item in retry.successes] == ["reports-a"]
+        assert not reader.listed
+
+
+@pytest.mark.parametrize("route", ["explicit", "folder"])
+@pytest.mark.parametrize("failure", ["unavailable", "blank"])
+async def test_reader_scope_failure_allows_a_guarded_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str, failure: str
+) -> None:
+    reports = tmp_path / "inputs" / "Reports"
+    reports.mkdir(parents=True)
+    _ = (reports / "a.md").write_text("Order")
+    folder = dk.SourceFolder(location=_ROOT, idempotency_key="folder")
+    reader = _Reader(root=tmp_path)
+    project = await _client(reader=reader).create_project(name="orders")
+    file = dk.SourceInput(
+        source=dk.Document(kind=dk.DocumentFormat.MD, path="Reports/a.md"), idempotency_key="item"
+    )
+
+    def scope(_reader: _Reader) -> str:
+        if failure == "unavailable":
+            raise PermissionError("fixture binding detail")
+        return " "
+
+    async def intake() -> dk.BatchIngestionResult:
+        if route == "folder":
+            return await project.ingest_documents(folder=folder)
+        return await project.ingest_documents(documents=[file])
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_Reader, "provider_scope", property(scope))
+        (refused,) = (await intake()).failures
+    assert refused.code == "source_read"
+    assert "reader" in refused.message
+    assert "fixture binding detail" not in refused.message
+    assert not reader.opened
+    assert not reader.listed
+    assert _durable(root=tmp_path) == (0, 0, 0, 0)
+    restored = await intake()
+    assert len(restored.successes) == 1
+    assert await intake() == restored
+    assert len(reader.opened) == 1

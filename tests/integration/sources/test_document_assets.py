@@ -9,6 +9,7 @@ import sys
 import tempfile
 from dataclasses import dataclass
 from hashlib import sha256
+from multiprocessing.process import BaseProcess
 from pathlib import Path
 from threading import get_ident
 from typing import TYPE_CHECKING
@@ -99,22 +100,39 @@ async def _observe_identity_checks(
     return log
 
 
-async def test_hybrid_restores_pinned_local_asset_without_fetch_or_substitution(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def _hybrid_parser(
+    *, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lookup: str
+) -> tuple[dk.DoclingParser, Path, bytes]:
     cache = Path(
         os.environ.get("TIKTOKEN_CACHE_DIR", Path(tempfile.gettempdir()) / "data-gym-cache")
     )
     original = (cache / _CACHE_KEY).read_bytes()
     assert sha256(original).hexdigest() == _ASSET
-    approved = tmp_path / "approved"
+    approved = tmp_path / ("data-gym-cache" if lookup == "default" else "approved")
     approved.mkdir()
-    asset = approved / "o200k_base.tiktoken"
+    if lookup == "pinned":
+        asset = approved / "o200k_base.tiktoken"
+        selected = dk.DoclingParser.for_discovery(tokenizer_path=asset, asset_root=approved)
+    else:
+        asset = approved / _CACHE_KEY
+        if lookup == "configured":
+            monkeypatch.setenv("TIKTOKEN_CACHE_DIR", str(approved))
+        else:
+            monkeypatch.delenv("TIKTOKEN_CACHE_DIR", raising=False)
+            monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+        selected = dk.DoclingParser.for_discovery()
+    return selected, asset, original
+
+
+@pytest.mark.parametrize("lookup", ["pinned", "configured", "default"])
+async def test_hybrid_restores_pinned_local_asset_without_fetch_or_substitution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lookup: str
+) -> None:
+    selected, asset, original = _hybrid_parser(
+        tmp_path=tmp_path, monkeypatch=monkeypatch, lookup=lookup
+    )
     _ = asset.write_bytes(original)
     _ = (tmp_path / "orders.md").write_bytes(ledger.MARKDOWN)
-    selected = dk.DoclingParser.for_discovery(
-        chunking="hybrid", tokenizer_path=asset, asset_root=approved
-    )
     journal = tmp_path / "entries"
     probed = _Instrumented(
         selected=selected, journal=journal, asset=asset, owner=os.getpid(), loop_thread=get_ident()
@@ -138,6 +156,12 @@ async def test_hybrid_restores_pinned_local_asset_without_fetch_or_substitution(
     )
     project = await client.create_project(name="orders")
     source = dk.Document(kind=dk.DocumentFormat.MD, path="orders.md")
+    if lookup == "default":
+        with monkeypatch.context() as disabled:
+            disabled.setenv("TIKTOKEN_CACHE_DIR", "")
+            with pytest.raises(dk.MissingCapabilityError, match="o200k_base"):
+                _ = await project.ingest_document(document=source, idempotency_key="initial")
+        assert not (await project.list_sources()).items
     first = await project.ingest_document(document=source, idempotency_key="initial")
     assert first.intake is not None
     assert "/hybrid-v1/o200k_base/" in first.intake.processing.parser_version
@@ -169,3 +193,41 @@ async def test_hybrid_restores_pinned_local_asset_without_fetch_or_substitution(
     assert "blocked-loop" not in current
     assert "network" not in current
     assert not host_calls
+
+
+async def test_worker_rechecks_vocabulary_after_host_inspection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    selected, asset, original = _hybrid_parser(
+        tmp_path=tmp_path, monkeypatch=monkeypatch, lookup="pinned"
+    )
+    _ = asset.write_bytes(original)
+    _ = (tmp_path / "orders.md").write_bytes(ledger.MARKDOWN)
+    journal = tmp_path / "entries"
+    probed = _Instrumented(
+        selected=selected, journal=journal, asset=asset, owner=os.getpid(), loop_thread=get_ident()
+    )
+    project = await dk.Client(
+        config=dk.ClientConfiguration(base_dir=tmp_path),
+        integrations=dk.ClientIntegrations(format_parsers={"document": probed}),
+    ).create_project(name="orders")
+    source = dk.Document(kind=dk.DocumentFormat.MD, path="orders.md")
+    start = BaseProcess.start
+
+    def change_asset(process: BaseProcess) -> None:
+        _ = asset.write_bytes(b"changed after preflight")
+        start(process)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(BaseProcess, "start", change_asset)
+        with pytest.raises(dk.MissingCapabilityError, match="o200k_base") as failure:
+            _ = await project.ingest_document(document=source, idempotency_key="missing")
+    assert str(tmp_path) not in str(failure.value)
+    events = journal.read_text().splitlines()
+    assert {"host-resolver", "worker-resolver", "worker-asset"} <= set(events)
+    assert "parser" not in events
+    assert "network" not in events
+    assert not (await project.list_sources()).items
+
+    _ = asset.write_bytes(original)
+    assert (await project.ingest_document(document=source, idempotency_key="missing")).evidence

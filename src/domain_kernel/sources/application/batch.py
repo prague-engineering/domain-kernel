@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import PurePosixPath
@@ -67,6 +67,7 @@ from domain_kernel.sources.application.manifests import (
 from domain_kernel.sources.application.ports import WindowedSourceReader
 from domain_kernel.sources.application.service import (
     CaptureRequest,
+    reader_scope,
     source_transaction,
     with_source_lease,
 )
@@ -87,7 +88,7 @@ from domain_kernel.sources.domain.parsed_codec import canonical_capture
 from domain_kernel.sources.domain.paths import excluded_folder, matches_globs
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Generator, Sequence
 
     from domain_kernel.limits import LimitReport
     from domain_kernel.shared.application.protocols.transaction import Transaction
@@ -146,6 +147,25 @@ class _ListingBudget:
                 observed=count,
                 message="Select fewer files in this batch.",
             )
+
+
+@contextmanager
+def _listing_errors(*, previous: int) -> Generator[None]:
+    """Report one reader page in the context of the whole folder selection."""
+    try:
+        yield
+    except TimeoutError:
+        raise
+    except OSError:
+        raise SourceReadError(
+            message="Check read access to the folder through its configured reader."
+        ) from None
+    except BoundExceededError as error:
+        if error.path != "source_selection.max_listing_entries" or error.observed is None:
+            raise
+        raise BoundExceededError(
+            path=error.path, observed=previous + int(error.observed), message=str(error)
+        ) from None
 
 
 _FILE_FORMATS: dict[DocumentFormat, type[PDF | CSV | Word | Excel]] = {
@@ -222,7 +242,7 @@ class SourceBatch:
             operation="capture_source_manifest",
             key=folder.idempotency_key,
             intent=(
-                reader.provider_scope,
+                reader_scope(reader=reader),
                 folder.model_dump_json(exclude={"idempotency_key"}),
                 *(("documents",) if self._document_limits is not None else ()),
             ),
@@ -329,7 +349,7 @@ class SourceBatch:
         content = ManifestPayload(
             id=identity,
             project_id=self._project_id,
-            provider_scope=reader.provider_scope,
+            provider_scope=reader_scope(reader=reader),
             selection=folder,
             actor=request.actor,
             request_hash=request.request_hash,
@@ -598,7 +618,7 @@ class SourceBatch:
         limits = runtime.selection.model_copy(update={"max_listing_entries": directory})
         while True:
             remaining = max(1, budget.maximum - budget.used)
-            try:
+            with _listing_errors(previous=previous):
                 if isinstance(reader, WindowedSourceReader):
                     page = await reader.list_window(
                         location=folder,
@@ -613,16 +633,10 @@ class SourceBatch:
                     )
                 else:
                     page = await reader.list_children(location=folder, limits=limits, cursor=cursor)
-            except BoundExceededError as error:
-                if error.path != "source_selection.max_listing_entries" or error.observed is None:
-                    raise
-                raise BoundExceededError(
-                    path=error.path, observed=previous + int(error.observed), message=str(error)
-                ) from None
             budget.account(size=len(page.items))
             for item in page.items:
                 if (
-                    item.provider_scope != reader.provider_scope
+                    item.provider_scope != reader_scope(reader=reader)
                     or item.location.reader != folder.reader
                     or PurePosixPath(item.location.path).parent != PurePosixPath(folder.path)
                     or item.location.path in found

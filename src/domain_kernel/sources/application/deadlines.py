@@ -14,6 +14,8 @@ if TYPE_CHECKING:
     from domain_kernel.limits import LimitRecord
 
 _NANOSECONDS = 1_000_000_000
+# Limit a single event-loop wait without reducing an arbitrarily large integer budget.
+_MAX_WAIT_NS = 86_400 * _NANOSECONDS
 
 
 async def _drain[T](*, task: asyncio.Task[T]) -> None:
@@ -72,15 +74,17 @@ async def supervise[T](*, limit: LimitRecord, work: Coroutine[object, object, T]
     started = monotonic_ns()
     task = asyncio.create_task(timed())
     try:
-        remaining = seconds
+        duration = seconds * _NANOSECONDS
+        remaining = duration
         while True:
-            _ = await asyncio.wait((task,), timeout=remaining)
+            timeout = min(remaining, _MAX_WAIT_NS) / _NANOSECONDS
+            _ = await asyncio.wait((task,), timeout=timeout)
             elapsed = (finished if finished is not None else monotonic_ns()) - started
-            if elapsed > seconds * _NANOSECONDS:
+            if elapsed > duration:
                 raise _expired(limit=limit, elapsed=elapsed)
             if task.done():
                 return task.result()
-            remaining = seconds - elapsed / _NANOSECONDS
+            remaining = duration - elapsed
     finally:
         if not task.done():
             _ = task.cancel()

@@ -83,6 +83,7 @@ from domain_kernel.sources.application.document_inputs import check_inventory, r
 from domain_kernel.sources.application.document_parsing import (
     DOCUMENT_FINGERPRINT,
     DocumentJob,
+    parser_identity,
     profile_limits,
 )
 from domain_kernel.sources.application.evidence_integrity import evidence_digest
@@ -305,7 +306,7 @@ class SourceRuntime:
             report = profile_limits(
                 parser=parser if document else None, descriptor=descriptor, limits=limits
             )
-            return report, _parser_identity(parser=parser)
+            return report, parser_identity(parser=parser)
 
         # A version lookup can read and hash an entire local asset directory.
         # Release this slot before the reader independently acquires its own.
@@ -445,6 +446,42 @@ async def source_transaction(
         yield transaction
 
 
+def reader_scope(*, reader: SourceReader) -> str:
+    """Require the configured provider identity before listing, acquisition and replay."""
+    try:
+        scope = reader.provider_scope
+    except OSError:
+        raise SourceReadError(message="Restore access to the configured reader binding.") from None
+    try:
+        TextValidation.require_text(value=scope, field="Provider scope")
+    except (TypeError, ValueError):
+        raise SourceReadError(
+            message="Configure a stable, nonblank provider scope on the reader."
+        ) from None
+    return scope
+
+
+@asynccontextmanager
+async def _open_selected(
+    *,
+    reader: SourceReader,
+    location: ReaderLocation,
+    limits: ProcessingLimits,
+    expected: SourceRevision | None,
+    expected_entry: SourceEntry | None,
+) -> AsyncGenerator[AcquiredSource]:
+    """Keep local reader failures within this acquisition, before any durable write."""
+    try:
+        async with reader.open(
+            location=location, limits=limits, expected=expected, expected_entry=expected_entry
+        ) as acquired:
+            yield acquired
+    except OSError:
+        raise SourceReadError(
+            message="Check read access to the selected source through its configured reader."
+        ) from None
+
+
 def _matches_listing(*, entry: SourceEntry | None, origin: FileOrigin) -> bool:
     """Compare like guards for readers that acquire a more precise version than they list."""
     if entry is None or entry.provider_version is None:
@@ -571,10 +608,6 @@ def _verify_tar(*, content: bytes, limits: ProcessingLimits) -> None:
 
 _FILE_DESCRIPTOR = TypeAdapter[FileDescriptor](FileDescriptor)
 _PARSER_OPTIONS = TypeAdapter[dict[str, JsonValue]](dict[str, JsonValue])
-
-
-def _parser_identity(*, parser: FormatParser) -> tuple[str, str]:
-    return parser.parser_id, parser.parser_version
 
 
 def _format_fingerprint(*, descriptor: FileDescriptor, implementation: tuple[str, str]) -> str:
@@ -769,7 +802,7 @@ class Sources:
                 location.reader,
                 location.path,
                 request.source.model_dump_json(exclude={"path", "location"}),
-                reader.provider_scope,
+                reader_scope(reader=reader),
                 store_name,
                 store_binding,
                 None if entry is None else (entry.provider_item_id, entry.provider_version),
@@ -886,7 +919,7 @@ class Sources:
                 manifest.actor != actor
                 or manifest.project_id != self._project_id
                 or manifest.provider_scope
-                != self._runtime.reader(name=item.file.location.reader).provider_scope
+                != reader_scope(reader=self._runtime.reader(name=item.file.location.reader))
                 or request.source_id is not None
                 or expected.retain_original != request.retain_original
                 or LookupNamingPolicy.resolve_names(
@@ -1601,7 +1634,7 @@ class Sources:
         entry = request.expected_entry
         if (
             not isinstance(origin, FileOrigin)
-            or (location.reader, location.path, reader.provider_scope)
+            or (location.reader, location.path, reader_scope(reader=reader))
             != (origin.reader, origin.location, origin.provider_scope)
             or not _matches_listing(entry=entry, origin=origin)
         ):
@@ -1751,7 +1784,8 @@ class Sources:
         descriptor = request.file()
         location = descriptor.resolved_location()
         parser = self._runtime.parsers.get(descriptor.format)
-        async with reader.open(
+        async with _open_selected(
+            reader=reader,
             location=location,
             limits=limits,
             expected=expected,
@@ -1760,7 +1794,7 @@ class Sources:
             if (
                 acquired.origin.reader != location.reader
                 or acquired.origin.location != location.path
-                or acquired.origin.provider_scope != reader.provider_scope
+                or acquired.origin.provider_scope != reader_scope(reader=reader)
                 or not _matches_listing(entry=request.expected_entry, origin=acquired.origin)
                 or (
                     descriptor.expected_hash is not None
@@ -1795,7 +1829,7 @@ class Sources:
             implementation = (
                 ("original-only", "1")
                 if parser is None
-                else await run_blocking(call=lambda: _parser_identity(parser=parser))
+                else await run_blocking(call=lambda: parser_identity(parser=parser))
             )
             if request.implementation is not None and request.implementation != implementation:
                 raise IdempotencyConflictError
@@ -2136,7 +2170,7 @@ class Sources:
         if not isinstance(origin, FileOrigin):
             raise TypeError("Select a file-based source revision to copy original bytes")
         reader = self._runtime.reader(name=origin.reader)
-        if origin.provider_scope != reader.provider_scope:
+        if origin.provider_scope != reader_scope(reader=reader):
             raise SourceRevisionMismatchError
         location = ReaderLocation(reader=origin.reader, path=origin.location)
         limits = self._runtime.limits

@@ -10,6 +10,7 @@ from domain_kernel.shared.domain.codecs.record_codec import RecordCodec
 from domain_kernel.shared.errors.missing_capability_error import MissingCapabilityError
 from domain_kernel.shared.errors.source_read_error import SourceReadError
 from domain_kernel.shared.hashing import Hashing
+from domain_kernel.shared.validators.text_validation import TextValidation
 from domain_kernel.sources.application.contracts import PDF, document_kind
 from domain_kernel.sources.application.document_inputs import check_payload
 from domain_kernel.sources.application.evidence_integrity import evidence_digest
@@ -41,6 +42,8 @@ if TYPE_CHECKING:
 
 
 DOCUMENT_FINGERPRINT = "document-v1/"
+_INSPECTION_ERRORS = (OSError, EOFError, ImportError, ValueError)
+_RESTORE_PARSER = "Check the configured parser and restore its approved local assets."
 
 
 @runtime_checkable
@@ -49,11 +52,30 @@ class _ParserClock(Protocol):
     def parse_timeout_seconds(self) -> int | None: ...
 
 
+def parser_identity(*, parser: FormatParser) -> tuple[str, str]:
+    """Identify a registered implementation before acquisition and at use."""
+    try:
+        name, version = parser.parser_id, parser.parser_version
+    except _INSPECTION_ERRORS:
+        raise MissingCapabilityError(message=_RESTORE_PARSER) from None
+    try:
+        TextValidation.require_text(value=name, field="Parser ID")
+        TextValidation.require_text(value=version, field="Parser version")
+    except (TypeError, ValueError):
+        raise MissingCapabilityError(
+            message="Configure a nonblank text ID and version for the selected parser."
+        ) from None
+    return name, version
+
+
 def profile_limits(
     *, parser: FormatParser | None, descriptor: FileDescriptor, limits: LimitReport
 ) -> LimitReport:
     """Preserve both independent clocks, including ties and explicit SDK disablement."""
-    ceiling = parser.parse_timeout_seconds if isinstance(parser, _ParserClock) else None
+    try:
+        ceiling = parser.parse_timeout_seconds if isinstance(parser, _ParserClock) else None
+    except _INSPECTION_ERRORS:
+        raise MissingCapabilityError(message=_RESTORE_PARSER) from None
     if ceiling is not None and (type(ceiling) is not int or ceiling <= 0):
         raise MissingCapabilityError(
             message="Declare a positive parser.parse_timeout_seconds ceiling or None."
@@ -152,7 +174,7 @@ def _selection(*, job: DocumentJob, parsed: FileParsing) -> tuple[FileDescriptor
 
 def normalize_document(*, job: DocumentJob, content: bytes) -> NormalizedFile:
     """Capture normalized content, selection and evidence digest in the owned process."""
-    if (job.parser.parser_id, job.parser.parser_version) != job.implementation:
+    if parser_identity(parser=job.parser) != job.implementation:
         raise MissingCapabilityError(message="Restore the inspected parser version and assets.")
     selection = check_payload(descriptor=job.descriptor, content=content, limits=job.limits)
     with BytesIO(content) as stream:

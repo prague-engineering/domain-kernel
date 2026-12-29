@@ -162,3 +162,26 @@ async def test_completed_work_excludes_time_until_supervisor_resumes(
     else:
         assert await deadlines.supervise(limit=limit, work=finish()) == "ready"
     assert delivered == [completion]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "setting", ["processing.parse_timeout_seconds", "source_selection.listing_timeout_seconds"]
+)
+async def test_large_admitted_clock_preserves_integer_seconds(setting: str) -> None:
+    # Larger than a floating-point event loop delay. Only the scheduled wait needs a bound.
+    seconds = 10**310
+    client = dk.Client(
+        config=dk.ClientConfiguration(
+            processing=dk.InMemoryProcessing(parse_timeout_seconds=seconds),
+            source_selection=dk.SourceSelectionLimits(listing_timeout_seconds=seconds),
+        )
+    )
+    limit = client.inspect_configuration().limits[setting]
+    assert limit.configured == limit.effective == seconds
+
+    async def finish() -> str:
+        await asyncio.sleep(0)
+        return "ready"
+
+    assert await deadlines.supervise(limit=limit, work=finish()) == "ready"

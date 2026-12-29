@@ -8,7 +8,7 @@ import pickle
 import signal
 import sys
 import tempfile
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from math import isfinite
 from pathlib import Path
@@ -21,8 +21,14 @@ from domain_kernel.shared.errors.source_read_error import SourceReadError
 from domain_kernel.sources.application.deadlines import run_blocking
 from domain_kernel.sources.application.document_parsing import NormalizedFile, normalize_document
 from domain_kernel.sources.domain.bounds import MAX_REPLY_BYTES, BoundExceededError, check_bound
+from domain_kernel.sources.infrastructure.local_tokenizer import (
+    MissingVocabularyError,
+    vocabulary_cache,
+)
 
 if TYPE_CHECKING:
+    from collections.abc import Generator
+    from multiprocessing.context import BaseContext
     from multiprocessing.process import BaseProcess
 
     from domain_kernel.sources.application.document_parsing import DocumentJob
@@ -100,6 +106,8 @@ def _reply(*, job: DocumentJob, content: bytes) -> bytes:
         normalized = normalize_document(job=job, content=content)
         wire = RecordCodec.encode(value=normalized, root_type=NormalizedFile)
         return frame_result(wire=wire)
+    except MissingVocabularyError:
+        return b"vocabulary"
     except MissingCapabilityError:
         return b"missing"
     except ResourceLimitError as error:
@@ -109,7 +117,7 @@ def _reply(*, job: DocumentJob, content: bytes) -> bytes:
         return b"invalid"
 
 
-def _worker(*, job: DocumentJob, channel: _Transport, directory: str) -> None:
+def _worker(*, job: DocumentJob, channel: _Transport, directory: str, cache: str) -> None:
     """Isolate scratch and diagnostics. Only bounded typed bytes travel back."""
     try:
         if os.name == "posix":
@@ -117,6 +125,7 @@ def _worker(*, job: DocumentJob, channel: _Transport, directory: str) -> None:
         with Path(os.devnull).open("wb") as silent:
             _ = os.dup2(silent.fileno(), 1)
             _ = os.dup2(silent.fileno(), 2)
+        os.environ["TIKTOKEN_CACHE_DIR"] = cache
         tempfile.tempdir = directory
         for key in ("TMPDIR", "TMP", "TEMP"):
             os.environ[key] = directory
@@ -144,6 +153,8 @@ def _decode(*, reply: bytes) -> NormalizedFile:
             )
         except (TypeError, ValueError, RecursionError):
             raise SourceReadError(message="Require a valid normalized document result.") from None
+    if reply == b"vocabulary":
+        raise MissingVocabularyError
     if reply == b"missing":
         raise MissingCapabilityError(
             message="Install the selected local parser backend and its approved assets."
@@ -204,6 +215,37 @@ def _reap(*, process: BaseProcess, dispatched: bool) -> None:
     process.close()
 
 
+@contextmanager
+def _transfer_errors() -> Generator[None]:
+    """Preflight and spawn each serialize the host configuration independently."""
+    try:
+        yield
+    except (
+        pickle.PickleError,
+        TypeError,
+        ValueError,
+        AttributeError,
+        RuntimeError,
+        OSError,
+        EOFError,
+        ImportError,
+    ):
+        raise MissingCapabilityError(message=_INCAPABLE) from None
+
+
+@contextmanager
+def _worker_resources(*, context: BaseContext) -> Generator[tuple[_Transport, _Transport, str]]:
+    """Bind the channel and private scratch space to this parser submission."""
+    try:
+        parent, child = context.Pipe()
+        with parent, child, tempfile.TemporaryDirectory(prefix="dk-parser-") as directory:
+            yield parent, child, directory
+    except OSError:
+        raise MissingCapabilityError(
+            message="Check local parser process and temporary directory access."
+        ) from None
+
+
 @final
 class ParserProcess:
     """A fresh isolated lifetime for every submitted document, independent of the client."""
@@ -212,25 +254,28 @@ class ParserProcess:
         """Check only the trusted host configuration, before any source read or parser call."""
         if multiprocessing.current_process().daemon or "<locals>" in type(parser).__qualname__:
             raise MissingCapabilityError(message=_INCAPABLE)
-        try:
+        with _transfer_errors():
             # Spawn transfers registered host configuration by value. Source content is sent
             # separately as raw bytes. The parent never unpickles anything from the worker.
             _ = pickle.dumps(parser)
-        except (pickle.PickleError, TypeError, ValueError, AttributeError, RuntimeError):
-            raise MissingCapabilityError(message=_INCAPABLE) from None
 
     async def normalize(self, *, job: DocumentJob, content: bytes) -> NormalizedFile:
         """Reap the process before releasing the slot, including on repeated cancellation."""
         context = multiprocessing.get_context("spawn")
-        parent, child = context.Pipe()
-        with parent, child, tempfile.TemporaryDirectory(prefix="dk-parser-") as directory:
+        with _worker_resources(context=context) as (parent, child, directory):
             process = context.Process(
                 target=_worker,
-                kwargs={"job": job, "channel": child, "directory": directory},
+                kwargs={
+                    "job": job,
+                    "channel": child,
+                    "directory": directory,
+                    "cache": vocabulary_cache(),
+                },
             )
             dispatched = False
             try:
-                await run_blocking(call=process.start)
+                with _transfer_errors():
+                    await run_blocking(call=process.start)
                 child.close()
                 dispatched = True
                 reply = await run_blocking(

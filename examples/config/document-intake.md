@@ -246,6 +246,7 @@ that item. Check each outcome before retrying.
 | Stale source, changed digest or changed provider pin | Restore the exact input or review the new bytes. Use `source=await project.get_source(name=...)` with `ingest_document_revision` and a fresh key for a new revision. |
 | Idempotency conflict | Restore the original descriptor, actor, parser version and policy for a replay. Reacquire intentionally with a fresh key for changed pins. |
 | Unsupported link, path, archive, format or encoding | Place a reviewed regular file under the approved root. Export a supported digital structure without external or embedded content. |
+| Reader access failed | Restore read access through the configured reader. Check the listing or file stage. Retry the original selection or its failed item with the same guard. |
 | Failed listing or folder ceiling | Inspect `source_selection`, narrow the selection or reduce the tree. A retry can list again only until the first complete manifest commits. |
 | SharePoint metadata over 2 MiB | Check `reader.sharepoint.max_metadata_bytes`. Narrow the folder or select the file directly. Increasing the document byte limit leaves this fixed reader ceiling in place. |
 | Byte, page, cell, table or transport ceiling | Inspect `limit` and `observed` on the error or item. Reduce that dimension. The tightest known format or parser ceiling still controls. |
@@ -281,10 +282,18 @@ Restore the reviewed bytes at that exact location and repeat the check.
 Keep the asset tree read-only during processing. There is no runtime
 download or automatic switch to another parser.
 
+Without an explicit file, the hybrid profile checks `TIKTOKEN_CACHE_DIR`.
+An empty value disables cache lookup. If the variable is unset, the SDK
+uses `data-gym-cache` under the host's default temporary directory. The
+worker verifies the selected file again, whether you selected it directly
+or through a cache. If access fails after the host check, restore the
+pinned vocabulary there before retrying the affected file.
+
 Use trusted, importable, spawn-compatible `FormatParser` implementations.
-The host supplies a stable `parser_id`, `parser_version`, configuration
-and any independent `parse_timeout_seconds` ceiling. Extensions receive
-the configured SDK value in `limits.parse_timeout_seconds`. They must
+Supply stable, nonblank text for `parser_id` and `parser_version`. Check
+that the host can read the parser configuration and transfer it to a
+fresh process, including any independent `parse_timeout_seconds` ceiling.
+Extensions receive the SDK value in `limits.parse_timeout_seconds` and must
 respect limits inside their own libraries and report physical positions
 and unavailable portions accurately. Report all physical pages for a full
 PDF, even empty pages. Keep processed and omitted positions disjoint. Avoid

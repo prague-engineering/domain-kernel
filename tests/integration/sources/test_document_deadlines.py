@@ -13,7 +13,7 @@ from multiprocessing.connection import wait
 from multiprocessing.process import BaseProcess
 from pathlib import Path
 from threading import Event, get_ident
-from typing import TYPE_CHECKING, final
+from typing import TYPE_CHECKING, Never, final
 
 import pytest
 
@@ -627,3 +627,151 @@ async def test_authored_inputs_wait_for_the_shared_processing_slot(tmp_path: Pat
     names = {source.name for source in (await project.list_sources()).items}
     assert names.issuperset({"statement", "normalized"})
     assert "cancelled" not in names
+
+
+@pytest.mark.parametrize(
+    ("field", "checkpoint"),
+    [
+        ("__getstate__", 1),
+        ("__getstate__", 2),
+        ("parse_timeout_seconds", 1),
+        ("parser_id", 1),
+        ("parser_version", 1),
+        ("parser_id", 2),
+        ("parser_version", 2),
+    ],
+)
+async def test_batch_isolates_failed_parser_preparation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str, checkpoint: int
+) -> None:
+    project = await _client(
+        root=tmp_path, processing=dk.InMemoryProcessing(max_concurrent_sources=1)
+    ).create_project(name="orders")
+    file = _input(root=tmp_path)
+    other = dk.Statement(
+        text="Order received",
+        speaker=dk.Person(id=dk.PersonId("clerk"), name="Ava", role="Buyer"),
+        context="Orders",
+        form=dk.StatementForm.QUOTATION,
+        intent=dk.StatementIntent.ASSERTION,
+    )
+    visits = 0
+
+    def transfer(parser: RecordingParser) -> object:
+        nonlocal visits
+        visits += 1
+        if visits == checkpoint:
+            if checkpoint == 1:
+                raise OSError(_PRIVATE)
+            raise ValueError(_PRIVATE)
+        return object.__getstate__(parser)
+
+    def inspect(_parser: RecordingParser) -> str:
+        nonlocal visits
+        visits += 1
+        if visits == checkpoint:
+            raise OSError(_PRIVATE)
+        return "clock-control" if field == "parser_id" else "1"
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            RecordingParser,
+            field,
+            transfer if field == "__getstate__" else property(inspect),
+            raising=field != "parse_timeout_seconds",
+        )
+        result = await project.ingest_documents(
+            documents=[file, dk.SourceInput(source=other, name="following")]
+        )
+    (failed,) = result.failures
+    (accepted,) = result.successes
+    assert result.items == (failed, accepted)
+    assert failed.code == "missing_capability"
+    assert "parser" in failed.message
+    assert _PRIVATE not in failed.message
+    assert [source.name for source in (await project.list_sources()).items] == ["following"]
+    assert not (tmp_path / "entries").exists()
+    assert (await project.ingest_document(document=file)).evidence
+
+
+@pytest.mark.parametrize("field", ["parser_id", "parser_version"])
+async def test_invalid_parser_identity_is_refused_before_file_access(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str
+) -> None:
+    project = await _client(root=tmp_path, processing=dk.InMemoryProcessing()).create_project(
+        name="orders"
+    )
+    descriptor = dk.Document(kind=dk.DocumentFormat.MD, path="missing.md")
+    monkeypatch.setattr(RecordingParser, field, " ")
+    with pytest.raises(dk.MissingCapabilityError, match="parser"):
+        _ = await project.ingest_document(document=descriptor)
+    assert not (await project.list_sources()).items
+    assert not (tmp_path / "entries").exists()
+
+
+@pytest.mark.parametrize("checkpoint", [1, 2])
+@pytest.mark.parametrize("revise", [False, True])
+async def test_local_parser_failure_preserves_citations_and_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, checkpoint: int, *, revise: bool
+) -> None:
+    processing = dk.InMemoryProcessing(max_concurrent_sources=1)
+    project = await _client(root=tmp_path, processing=processing).create_project(name="orders")
+    first = await project.ingest_document(document=_input(root=tmp_path, name="prior.md"))
+    current = await project.get_source(source_id=first.source_id)
+    other = _input(root=tmp_path, name="second.md", data=b"other")
+    key = "checked-attempt"
+
+    async def intake(*, session: dk.Project) -> dk.IngestedSource:
+        if revise:
+            return await session.ingest_document_revision(
+                source=current, document=other, idempotency_key=key
+            )
+        return await session.ingest_document(document=other, idempotency_key=key)
+
+    visits = 0
+
+    def version(_parser: RecordingParser) -> str:
+        nonlocal visits
+        visits += 1
+        if visits == checkpoint:
+            raise FileNotFoundError(_PRIVATE)
+        return "1"
+
+    with monkeypatch.context() as patch:
+        patch.setattr(RecordingParser, "parser_version", property(version))
+        with pytest.raises(dk.MissingCapabilityError, match="parser") as failure:
+            _ = await intake(session=project)
+    assert _PRIVATE not in str(failure.value)
+    assert visits == checkpoint
+    assert len((tmp_path / "entries").read_text().splitlines()) == 1
+    reopened = await _client(root=tmp_path, processing=processing).get_project(name="orders")
+    assert await reopened.get_source(name="prior") == current
+    assert (await reopened.get_evidence(evidence=first.evidence[0])).excerpt == "Order"
+    journal = tmp_path / "entries"
+    before = len(journal.read_text().splitlines())
+    corrected = await intake(session=reopened)
+    assert (corrected.source_id == first.source_id) is revise
+    assert corrected.revision_id != first.revision_id
+    assert await intake(session=reopened) == corrected
+    assert len(journal.read_text().splitlines()) == before + 1
+
+
+async def test_unavailable_parser_scratch_precedes_dispatch_and_allows_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = await _client(root=tmp_path, processing=dk.InMemoryProcessing()).create_project(
+        name="orders"
+    )
+    document = _input(root=tmp_path)
+
+    def unavailable(*_args: object, **_kwargs: object) -> Never:
+        raise PermissionError(_PRIVATE)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(tempfile, "mkdtemp", unavailable)
+        with pytest.raises(dk.MissingCapabilityError, match="parser") as failure:
+            _ = await project.ingest_document(document=document, idempotency_key="work")
+    assert _PRIVATE not in str(failure.value)
+    assert not (tmp_path / "entries").exists()
+    assert not (await project.list_sources()).items
+    assert (await project.ingest_document(document=document, idempotency_key="work")).evidence
