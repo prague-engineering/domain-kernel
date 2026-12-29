@@ -15,6 +15,7 @@ from domain_kernel.shared.infrastructure.persistence.authorization import initia
 from domain_kernel.shared.infrastructure.persistence.catalog_fields import (
     incompatible,
 )
+from domain_kernel.shared.infrastructure.persistence.restoration import check_registration
 from domain_kernel.shared.infrastructure.persistence.schema_metadata import SchemaMetadata
 from domain_kernel.shared.infrastructure.persistence.schema_row import SchemaRow
 from domain_kernel.shared.infrastructure.persistence.schema_version import SQLITE_UPGRADE_TARGET
@@ -24,6 +25,8 @@ from domain_kernel.shared.infrastructure.persistence.workspace_format import (
     FORMAT_TABLE,
     GENERATION,
     RECORD_VERSIONS,
+    RESTORATION,
+    RESTORE_TABLE,
     SQLITE_SCHEMA,
 )
 from domain_kernel.shared.infrastructure.persistence.workspace_links import WorkspaceLinks
@@ -127,7 +130,7 @@ class SQLiteCompatibility:
         _ = await connection.exec_driver_sql(f"PRAGMA application_id = {APPLICATION_ID}")
 
     @staticmethod
-    async def _check_families(*, connection: AsyncConnection) -> None:
+    async def _check_families(*, connection: AsyncConnection, restored: bool) -> None:
         name_column = column("family", String)
         generation_column = column("generation", String)
         version_column = column("version", Integer)
@@ -136,9 +139,11 @@ class SQLiteCompatibility:
             select(name_column, generation_column, version_column)
             .select_from(formats)
             .order_by(name_column)
-            .limit(len(RECORD_VERSIONS) + 1)
+            .limit(len(RECORD_VERSIONS) + 2)
         )
         expected = dict(RECORD_VERSIONS)
+        if restored:
+            expected[RESTORATION[0]] = RESTORATION[1]
         for name, generation, version in rows:
             if name not in expected:
                 raise DatabaseCompatibilityError(
@@ -249,7 +254,11 @@ class SQLiteCompatibility:
             ).all()
             if len(rows) == 1 and rows[0][0] == 1:
                 schema = _safe_version(value=rows[0][1])
-        if not legacy and catalog != {**expected, "dk_record_format": FORMAT_TABLE}:
+        restored = "dk_restore" in catalog
+        required = {**expected, "dk_record_format": FORMAT_TABLE}
+        if restored:
+            required["dk_restore"] = RESTORE_TABLE
+        if not legacy and catalog != required:
             raise DatabaseCompatibilityError(
                 inspection=incompatible(
                     reason="The selected file lacks a compatible Domain Kernel schema.",
@@ -267,7 +276,8 @@ class SQLiteCompatibility:
                 )
             )
         await SQLiteCompatibility._check_size(connection=connection, empty=False)
-        await SQLiteCompatibility._check_families(connection=connection)
+        await SQLiteCompatibility._check_families(connection=connection, restored=restored)
+        await check_registration(connection=connection, restored=restored)
 
     @staticmethod
     async def check_integrity(*, connection: AsyncConnection, exhaustive: bool) -> None:
@@ -289,11 +299,18 @@ class SQLiteCompatibility:
         await SQLiteCompatibility.check_integrity(connection=connection, exhaustive=True)
         await StoredRecords.verify(connection=connection, schema=SQLITE_SCHEMA)
         await WorkspaceLinks.verify(connection=connection)
+        versions = RECORD_VERSIONS
+        if (
+            await connection.exec_driver_sql(
+                "SELECT 1 FROM dk_record_format WHERE family='restoration'"
+            )
+        ).first():
+            versions = tuple(sorted((*versions, RESTORATION)))
         return DatabaseInspection(
             status="ready",
             code="database_ready",
             recovery_guidance="",
             generation=GENERATION,
             schema_version=SQLITE_SCHEMA,
-            record_versions=RECORD_VERSIONS,
+            record_versions=versions,
         )

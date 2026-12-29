@@ -1,4 +1,4 @@
-"""Exercise the PR #163 locked audit and the independent installation decision."""
+"""Exercise the PR #165 locked audit and the independent installation decision."""
 
 from __future__ import annotations
 
@@ -20,9 +20,9 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 _ADVISORY = "GHSA-rr9w-vmjp-9cg9"
-_BASE = "bf884a7bbd9ea766366a7411f71c45321ccd0f35"
+_BASE = "d31793e4174d25b5003ad9f31f87545df1c38eaf"
 _REPO = "prague-engineering/domain-kernel"
-_BRANCH = "ci/cache-notebook-inputs"
+_BRANCH = "dependabot/npm_and_yarn/npm-versions-1473a79151"
 _SHA = "c" * 40
 
 
@@ -68,13 +68,20 @@ def test_pillow_disposition(monkeypatch: pytest.MonkeyPatch, case: str) -> None:
     monkeypatch.setattr(pillow, "fetch_metadata", fetch)
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
     monkeypatch.setenv("GITHUB_SHA", _SHA)
-    monkeypatch.setenv("DK_PR163_PILLOW", _ADVISORY)
+    monkeypatch.setenv("DK_PR165_PILLOW", _ADVISORY)
     revision = "a" * 40 if case == "other-base" else _SHA
     if case == "local":
         monkeypatch.delenv("GITHUB_ACTIONS")
     if case == "no-permission":
-        monkeypatch.delenv("DK_PR163_PILLOW")
+        monkeypatch.delenv("DK_PR165_PILLOW")
+        monkeypatch.setenv("DK_PR164_PILLOW", _ADVISORY)
+        monkeypatch.setenv("DK78_PR162_PILLOW", _ADVISORY)
+        monkeypatch.setenv("DK_PR163_PILLOW", _ADVISORY)
         monkeypatch.setenv("DK_PR157_PILLOW", _ADVISORY)
+        monkeypatch.setenv("DK76_PR161_PILLOW", _ADVISORY)
+        monkeypatch.setenv("DK107_PILLOW", _ADVISORY)
+        monkeypatch.setenv("DK76_PILLOW", _ADVISORY)
+        monkeypatch.setenv("DK89_PILLOW", _ADVISORY)
 
     version = "12.0.0" if case == "other-version" else "13.0.0"
     item = Selection(
@@ -141,17 +148,17 @@ uv() {
     ("change", "accepted"),
     [
         pytest.param({}, True, id="pr"),
-        pytest.param({"GITHUB_REF": "refs/pull/157/merge"}, False, id="other-pr"),
+        pytest.param({"GITHUB_REF": "refs/pull/164/merge"}, False, id="other-pr"),
         pytest.param({"HEAD_REPOSITORY": "other/repo"}, False, id="fork"),
         pytest.param({"GITHUB_HEAD_REF": "other"}, False, id="other-branch"),
         pytest.param(
-            {"BASE_SHA": "7b84477e8e9359973e415401ce1006931e77af4b"}, False, id="other-base"
+            {"BASE_SHA": "927b1e5b763672c423e451940f772d9338962856"}, False, id="other-base"
         ),
         pytest.param({"GITHUB_EVENT_NAME": "schedule"}, False, id="schedule"),
         pytest.param({"GITHUB_EVENT_NAME": "workflow_dispatch"}, False, id="manual"),
         pytest.param({**_MERGE, "GITHUB_REF": "refs/tags/v0.1.0a1"}, False, id="tag"),
         pytest.param(_MERGE, True, id="merge"),
-        pytest.param({**_MERGE, "MERGED_PR": "157"}, False, id="other-merge"),
+        pytest.param({**_MERGE, "MERGED_PR": "164"}, False, id="other-merge"),
         pytest.param({**_MERGE, "MERGED_SHA": "d" * 40}, False, id="unconfirmed"),
         pytest.param({**_MERGE, "GITHUB_RUN_ATTEMPT": "2"}, False, id="rerun"),
         pytest.param({"TODAY": "2027-01-07"}, False, id="expired"),
@@ -171,7 +178,7 @@ def test_locked_pillow_scope(tmp_path: Path, change: dict[str, str], *, accepted
         "GITHUB_ACTIONS": "true",
         "GITHUB_REPOSITORY": _REPO,
         "GITHUB_EVENT_NAME": "pull_request",
-        "GITHUB_REF": "refs/pull/163/merge",
+        "GITHUB_REF": "refs/pull/165/merge",
         "GITHUB_BASE_REF": "main",
         "GITHUB_HEAD_REF": _BRANCH,
         "GITHUB_RUN_ATTEMPT": "1",
@@ -179,7 +186,7 @@ def test_locked_pillow_scope(tmp_path: Path, change: dict[str, str], *, accepted
         "GITHUB_OUTPUT": str(output),
         "HEAD_REPOSITORY": _REPO,
         "BASE_SHA": _BASE,
-        "MERGED_PR": "163",
+        "MERGED_PR": "165",
         "MERGED_SHA": _SHA,
         "TODAY": "2027-01-06",
         "LATEST": "13.0.0",
