@@ -45,18 +45,21 @@ def test_recheck_exposure_and_redact_before_release() -> None:
 def test_late_missing_backdated_changed_or_wrong_scope() -> None:
     host = authority()
     study = plan()
-    first, second = host.released
-    late = second.model_copy(update={"witnessed_at": host.assignment_time})
-    backdated = second.model_copy(update={"signed_at": 1})
-    for approvals in ((), (first,), (first, backdated)):
+    (first,) = host.released
+    late = first.model_copy(update={"witnessed_at": host.assignment_time})
+    backdated = first.model_copy(update={"signed_at": 1})
+    for approvals in ((), (first, first), (backdated,)):
         with pytest.raises(PermissionError, match="approval"):
             host.verify(at=4, plan=study, current=register(), approvals=approvals)
-    received = host.model_copy(update={"released": (first, late)})
-    with pytest.raises(PermissionError, match="late"):
-        received.verify(at=4, plan=study, current=register(), approvals=received.released)
+    for wrong in (late, backdated, first.model_copy(update={"signer": "peer"})):
+        received = host.model_copy(update={"released": (wrong,)})
+        with pytest.raises(PermissionError, match="late"):
+            received.verify(at=4, plan=study, current=register(), approvals=received.released)
     for altered in (
         study.model_copy(update={"mode": "live"}),
-        study.model_copy(update={"rule": study.rule.model_copy(update={"active_s": 100})}),
+        study.model_copy(
+            update={"rule": study.rule.model_copy(update={"critical_omissions": ("other",)})}
+        ),
         study.model_copy(
             update={
                 "profiles": (
@@ -75,12 +78,12 @@ def test_late_missing_backdated_changed_or_wrong_scope() -> None:
 @pytest.mark.parametrize(
     "omit",
     [
-        "critical_reviewed_gaps",
-        "improvement",
-        "noninferiority",
-        "correction_s",
-        "cost_delta_micro_usd",
-        "half_width",
+        "critical_errors",
+        "critical_omissions",
+        "checkpoint",
+        "max_repairs",
+        "uncertainty",
+        "rationale",
         "stopping",
     ],
 )
@@ -93,7 +96,7 @@ def test_incomplete_rule_has_no_defaults(omit: str) -> None:
 def test_assignment_order_and_independent_allocation() -> None:
     host = authority()
     study = plan()
-    first, *others = study.tasks
+    _, *others = study.tasks
     with pytest.raises(PermissionError):
         host.verify(
             at=4,
@@ -101,11 +104,9 @@ def test_assignment_order_and_independent_allocation() -> None:
             current=register(),
             approvals=host.released,
         )
-    for reviewer in ("B", "author", "unqualified"):
+    for actor in ("judge1", "author", "verifier", " CREATOR "):
         with pytest.raises(ValueError, match="allocation"):
-            study.model_copy(
-                update={"tasks": (first.model_copy(update={"reviewer": reviewer}), *others)}
-            ).verify_tasks(register())
+            study.model_copy(update={"executor": actor}).verify_tasks(register())
     with pytest.raises(ValueError, match="Unmatched"):
         study.model_copy(update={"tasks": tuple(others)}).verify_tasks(register())
 
@@ -115,16 +116,7 @@ def test_exposure_to_a_sibling_disqualifies_reviewer_across_family() -> None:
     original = register().entries[0]
     sibling = original.model_copy(update={"variant": "related", "access": ("A",)})
     record = Register(revision="revision", entries=(original, sibling))
-    reviewers = ("E", "F", "G", "H")
-    second = tuple(
-        task.model_copy(
-            update={"variant": "related", "reviewer": name, "blind_id": f"{ord(name):024x}"}
-        )
-        for task, name in zip(study.tasks, reviewers, strict=True)
-    )
-    expanded = study.model_copy(
-        update={"tasks": (*study.tasks, *second), "qualified": (*study.qualified, *reviewers)}
-    )
+    expanded = study.model_copy(update={"executor": "A"})
     with pytest.raises(ValueError, match="allocation"):
         expanded.verify_tasks(record)
 
@@ -136,7 +128,7 @@ def test_arm_identity_must_not_appear_on_ballots() -> None:
         _ = type(first).model_validate({**first.model_dump(), "blind_id": "open-mock-hosted"})
     with pytest.raises(ValueError, match="allocation"):
         study.model_copy(
-            update={"tasks": (first.model_copy(update={"blind_id": "direct-mock-hosted"}), *others)}
+            update={"tasks": (first.model_copy(update={"blind_id": others[0].blind_id}), *others)}
         ).verify_tasks(register())
 
 
@@ -146,7 +138,12 @@ def test_require_explicit_boolean_affirmations_in_register(flag: str) -> None:
     assert Fixture.model_validate_json(original.model_dump_json()) == original
     with pytest.raises(ValidationError):
         _ = Fixture.model_validate_json(original.model_dump_json(exclude={flag}))
-    for value in (1, 0, "true", False, None):
+    for value in (1, 0, "true", None):
         payload = json.dumps({**original.model_dump(mode="json"), flag: value})
         with pytest.raises(ValidationError):
             _ = Fixture.model_validate_json(payload)
+    pending = original.model_copy(update={flag: False})
+    snapshot = register().model_copy(update={"entries": (pending,)})
+    host = authority().model_copy(update={"m06_register": snapshot.digest()})
+    with pytest.raises(PermissionError, match="rights"):
+        host.verify(plan=plan(), current=snapshot, approvals=host.released, at=4)

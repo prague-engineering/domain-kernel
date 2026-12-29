@@ -1,8 +1,8 @@
-"""Judge anonymous work, record task clocks and apply precommitted vetoes."""
+"""Reconcile blinded recommendations with independent, source-backed observations."""
 
 from __future__ import annotations
 
-from math import log, sqrt
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, Self
 
 from pydantic import NonNegativeInt, PositiveInt, model_validator
@@ -12,88 +12,28 @@ from benchmarks.diagnostics.trace import Artifact, BlindId, Digest, Text
 if TYPE_CHECKING:
     from benchmarks.diagnostics.protocol import Rule
 
-type Activity = Literal[
-    "search", "inspection", "omission", "correction", "clarification", "confirmation", "waiting"
-]
-type Interval = tuple[Activity, NonNegativeInt, PositiveInt]
-
-
-def active_seconds(intervals: tuple[Interval, ...]) -> int:
-    """Count active time in a contiguous partition from task start."""
-    stop = 0
-    active = 0
-    for activity, start, end in intervals:
-        if start != stop or end <= start:
-            raise ValueError("Intervals overlap or omit task time")
-        if activity != "waiting":
-            active += end - start
-        stop = end
-    return active
+type Item = tuple[Text, Text]
 
 
 class Clock(Artifact):
-    """Integer seconds relative to the independent start signal."""
+    """Elapsed seconds include observed waits. Unfinished runs have no completion time."""
 
     setup_s: NonNegativeInt
-    training_s: NonNegativeInt
-    intervals: tuple[Interval, ...]
-    end: Literal["confirmed", "timeout", "failed", "abandoned", "censored"]
+    waiting_s: NonNegativeInt
     stop_s: NonNegativeInt
+    end: Literal["complete", "timeout", "failed", "cancelled", "abandoned", "ineligible"]
 
     @model_validator(mode="after")
     def check(self) -> Self:
-        """Count each second once, including final confirmation."""
-        _ = active_seconds(self.intervals)
-        if self.stop_s != (self.intervals[-1][2] if self.intervals else 0):
-            raise ValueError("Clock disagrees with observed stop")
-        if self.end == "confirmed" and (
-            not self.intervals or self.intervals[-1][0] != "confirmation"
-        ):
-            raise ValueError("Missing confirmation")
+        """Reject a wait that could not fit in the measured interval."""
+        if self.waiting_s > self.stop_s:
+            raise ValueError("Waiting exceeds task time")
         return self
 
     @property
     def completion_s(self) -> int | None:
-        """Leave censored times unavailable."""
-        return self.stop_s if self.end == "confirmed" else None
-
-    @property
-    def waiting_s(self) -> int:
-        """Elapsed time includes waits."""
-        return self.stop_s - active_seconds(self.intervals)
-
-    @property
-    def correction_seconds(self) -> int:
-        """Count actual edit time separately from all other active work."""
-        return sum(
-            end - start for activity, start, end in self.intervals if activity == "correction"
-        )
-
-    @property
-    def correction_count(self) -> int:
-        """Adjacent recorded intervals form one continuous editing episode."""
-        return sum(
-            activity == "correction" and (i == 0 or self.intervals[i - 1][0] != "correction")
-            for i, (activity, _, _) in enumerate(self.intervals)
-        )
-
-    def after_handoff(self, handoff_ns: int) -> bool:
-        """Source work can overlap SDK work. An answer must exist before acting on it."""
-        return all(
-            start * 1_000_000_000 >= handoff_ns
-            for activity, start, _ in self.intervals
-            if activity in ("omission", "correction", "confirmation")
-        )
-
-    def within(self, rule: Rule) -> bool:
-        """Apply inclusive limits for each task, including manual work."""
-        return (
-            self.end == "confirmed"
-            and self.stop_s <= rule.elapsed_s
-            and active_seconds(self.intervals) <= rule.active_s
-            and self.correction_seconds <= rule.correction_s
-            and self.correction_count <= rule.max_corrections
-        )
+        """Keep partial elapsed time separate from successful completion."""
+        return self.stop_s if self.end == "complete" else None
 
 
 class Assessment(Artifact):
@@ -107,33 +47,48 @@ class Assessment(Artifact):
     failed_probes: tuple[Text, ...]
     unsupported: tuple[Text, ...]
 
-    def common(self, other: Self) -> Self:
-        """Keep agreed findings independently of any remaining disagreement."""
+    def labels(self) -> frozenset[Item]:
+        """Signed decisions address one attribute and observable, never a whole case."""
+        return frozenset(
+            (field, value)
+            for field, values in (
+                ("omitted", self.omitted),
+                ("critical", self.critical),
+                ("reviewed_gaps", self.reviewed_gaps),
+                ("failed_probes", self.failed_probes),
+                ("unsupported", self.unsupported),
+                ("integrity_regression", ("*",) if self.integrity_regression else ()),
+                ("unsupported_consequential", ("*",) if self.unsupported_consequential else ()),
+            )
+            for value in values
+        )
+
+    def without(self, disputed: frozenset[Item]) -> Self:
+        """Withhold only the disputed findings from the checked record."""
         return type(self)(
-            omitted=tuple(x for x in self.omitted if x in other.omitted),
-            critical=tuple(x for x in self.critical if x in other.critical),
-            reviewed_gaps=tuple(x for x in self.reviewed_gaps if x in other.reviewed_gaps),
-            failed_probes=tuple(x for x in self.failed_probes if x in other.failed_probes),
-            unsupported=tuple(x for x in self.unsupported if x in other.unsupported),
-            integrity_regression=self.integrity_regression and other.integrity_regression,
+            omitted=tuple(x for x in self.omitted if ("omitted", x) not in disputed),
+            critical=tuple(x for x in self.critical if ("critical", x) not in disputed),
+            reviewed_gaps=tuple(
+                x for x in self.reviewed_gaps if ("reviewed_gaps", x) not in disputed
+            ),
+            failed_probes=tuple(
+                x for x in self.failed_probes if ("failed_probes", x) not in disputed
+            ),
+            unsupported=tuple(x for x in self.unsupported if ("unsupported", x) not in disputed),
+            integrity_regression=self.integrity_regression
+            and ("integrity_regression", "*") not in disputed,
             unsupported_consequential=self.unsupported_consequential
-            and other.unsupported_consequential,
+            and ("unsupported_consequential", "*") not in disputed,
         )
 
     def veto(self, rule: Rule) -> bool:
-        """Evaluate confirmed handoff omissions and later gaps at their own signed checkpoints."""
+        """A confirmed critical error is disqualifying even after a later correction."""
         return bool(
             self.critical
             or self.integrity_regression
             or self.unsupported_consequential
-            or _critical(self.omitted, rule.critical_omissions)
-            or _critical(self.reviewed_gaps, rule.critical_reviewed_gaps)
+            or set(self.omitted).intersection(rule.critical_omissions)
         )
-
-
-def _critical(observed: tuple[str, ...], signed: tuple[str, ...]) -> bool:
-    names = {name.strip().casefold() for name in signed}
-    return any(name.strip().casefold() in names for name in observed)
 
 
 class Vote(Artifact):
@@ -147,79 +102,91 @@ class Vote(Artifact):
     peer_access_at: PositiveInt | None
     assessment: Assessment
     rationale: Text
-
-    def check_seal(self, expires_at: int) -> None:
-        """Check each judgment against the authorized blind window."""
-        if self.arm_access_at is not None and self.arm_access_at < expires_at:
-            raise ValueError("Arm identity exposed during study")
-        if self.sealed_at >= expires_at:
-            raise ValueError("Judgment outside authorized window")
+    dispute: Item | None = None
+    reference: Digest | None = None
 
 
-class Panel(Artifact):
-    """Allocation and access records held outside the anonymous scoring packet."""
+@dataclass(frozen=True, slots=True)
+class Review:
+    """Only the independently checked facts can be confirmed. Recommendations can challenge."""
 
-    blind_id: BlindId
-    output_digest: Digest
-    authors: tuple[Text, ...]
-    qualified: tuple[Text, ...]
-    consequential: bool
-    ambiguous: bool
+    confirmed: Assessment
+    pending: frozenset[Item]
+    invalid_resolution: bool
 
-    def consensus(self, *, initial: tuple[Vote, ...], after: int = 0) -> Assessment:
-        """Authenticate the initial panel before retaining any shared findings."""
-        required = 2 if self.consequential or self.ambiguous else 1
-        if not self.authors or len(initial) != required:
-            raise ValueError("Incomplete independent grades")
-        last_seal = max(v.sealed_at for v in initial)
-        involved = {author.strip().casefold() for author in self.authors}
-        for vote in initial:
-            if vote.sealed_at <= after:
-                raise ValueError("Preexisting judgment")
-            self._verify(vote, involved)
-            if vote.peer_access_at is not None and vote.peer_access_at <= last_seal:
-                raise ValueError("Prior access to a peer grade")
-        return initial[0].assessment.common(initial[-1].assessment)
+    def settled(self, observable: str) -> bool:
+        """Global uncertainty withholds attribution across all observables."""
+        return all(name not in (observable, "*") for _, name in self.pending)
 
-    def resolve(
-        self, *, initial: tuple[Vote, ...], resolution: Vote | None = None, after: int = 0
-    ) -> Assessment:
-        """Resolve disputed findings only. Keep both initial records."""
-        agreed = self.consensus(initial=initial, after=after)
-        last_seal = max(v.sealed_at for v in initial)
-        final_seal = max(last_seal, resolution.sealed_at) if resolution else last_seal
-        if any(v.arm_access_at is not None and v.arm_access_at <= final_seal for v in initial):
-            raise ValueError("Require independent blind review through the last seal")
-        first = initial[0].assessment
-        if all(v.assessment == first for v in initial):
-            if resolution:
-                raise ValueError("Cannot override agreement")
-            return first
-        if resolution is None:
-            raise ValueError("Withhold pending adjudication")
-        involved = {name.strip().casefold() for name in self.authors}
-        involved.update(v.reviewer.strip().casefold() for v in initial)
-        self._verify(resolution, involved)
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class CheckContext:
+    """Independent host observations and the approved checks for this blind packet."""
+
+    graders: tuple[str, str]
+    maintainer: str
+    authors: tuple[str, ...]
+    blind_id: str
+    output: str
+    reference: str
+    decision: str | None
+    screened: int
+    expires: int
+
+
+def reconcile_checks(
+    *,
+    initial: tuple[Vote, ...],
+    resolution: Vote | None,
+    checked: Assessment,
+    context: CheckContext,
+) -> Review:
+    """A trusted host binds the source check and any separate maintainer decision."""
+    last = max((v.sealed_at for v in initial), default=0)
+    excluded = {s.strip().casefold() for s in context.authors}
+
+    def valid(v: Vote) -> bool:
+        return (
+            v.blind_id == context.blind_id
+            and v.output_digest == context.output
+            and context.screened < v.sealed_at < context.expires
+            and (v.arm_access_at is None or v.arm_access_at >= context.expires)
+            and v.reviewer.strip().casefold() not in excluded
+        )
+
+    if (
+        len(initial) != len(context.graders)
+        or {v.reviewer for v in initial} != set(context.graders)
+        or any(
+            not valid(v)
+            or v.dispute is not None
+            or (v.peer_access_at is not None and v.peer_access_at <= last)
+            for v in initial
+        )
+    ):
+        raise ValueError("Invalid or missing independent blind checks")
+    first, second = (v.assessment.labels() for v in initial)
+    facts = checked.labels()
+    pending = (first ^ facts) | (second ^ facts)
+    invalid = resolution is not None or context.decision is not None
+    if resolution is not None:
+        item = resolution.dispute
+        # Both adding and removing findings outside the named dispute are forbidden.
         if (
-            resolution.peer_access_at is None
-            or not last_seal < resolution.peer_access_at <= resolution.sealed_at
+            item in pending
+            and valid(resolution)
+            and resolution.reviewer == context.maintainer
+            and context.maintainer.strip().casefold()
+            not in {g.strip().casefold() for g in context.graders}
+            and resolution.peer_access_at is not None
+            and last < resolution.peer_access_at <= resolution.sealed_at
+            and resolution.reference == context.reference
+            and resolution.digest() == context.decision
+            and resolution.assessment.labels() == ((first - {item}) | (facts & {item}))
         ):
-            raise ValueError("Adjudicate after independent sealing")
-        if agreed.common(resolution.assessment) != agreed:
-            raise ValueError("Cannot retract agreed findings during adjudication")
-        return resolution.assessment
-
-    def _verify(self, vote: Vote, involved: set[str]) -> None:
-        identity = vote.reviewer.strip().casefold()
-        if (
-            identity in involved
-            or vote.reviewer not in self.qualified
-            or vote.blind_id != self.blind_id
-            or vote.output_digest != self.output_digest
-            or (vote.arm_access_at is not None and vote.arm_access_at <= vote.sealed_at)
-        ):
-            raise ValueError("Require independent qualified blind judgment")
-        involved.add(identity)
+            pending = pending - {item}
+            invalid = False
+    return Review(checked.without(pending), pending, invalid)
 
 
 class Delivery(Artifact):
@@ -234,19 +201,14 @@ class Delivery(Artifact):
     failed: bool = False
     confirmed_harm: bool = False
 
-    def usable(self, rule: Rule) -> bool:
-        """Require complete reviewed support, consumer answers and a measured clock."""
+    def successful(self, rule: Rule) -> bool:
+        """Corrections can never upgrade the original automated handoff."""
         return bool(
             self.complete
-            and self.cost_micro_usd is not None
-            and self.clock
-            and self.clock.within(rule)
             and self.grade
             and not self.confirmed_harm
             and not self.grade.veto(rule)
-            and not self.grade.reviewed_gaps
-            and not self.grade.failed_probes
-            and not self.grade.unsupported
+            and not self.grade.labels()
         )
 
 
@@ -258,7 +220,7 @@ class Summary(Artifact):
     vetoed: tuple[str, ...]
     failures: tuple[str, ...]
     missing: tuple[str, ...]
-    minimum_met: bool | None
+    all_successful: bool | None
 
     @classmethod
     def measure(
@@ -293,35 +255,18 @@ class Summary(Artifact):
                 family
                 for family in families
                 if all(
-                    key in by_id and by_id[key].usable(rule)
+                    key in by_id and by_id[key].successful(rule)
                     for key, value in assigned.items()
                     if value == family
                 )
             )
         )
-        met = (
-            False
-            if vetoed
-            else None
-            if missing
-            else len(usable) / len(families) >= rule.minimum_usable
-        )
+        met = False if vetoed else None if missing else len(usable) == len(families)
         return cls(
-            assigned=len(families),
+            assigned=len(assigned),
             usable=usable,
             vetoed=vetoed,
             failures=tuple(row.blind_id for row in results if row.failed),
             missing=missing,
-            minimum_met=met,
+            all_successful=met,
         )
-
-
-def paired_interval(*, differences: tuple[int, ...], rule: Rule) -> tuple[float, float] | None:
-    """Bound paired family differences in [-1,1]. Withhold imprecise comparisons."""
-    if not differences or any(value not in (-1, 0, 1) for value in differences):
-        raise ValueError("Expected paired binary differences")
-    width = sqrt(2 * log(2 / (1 - rule.confidence)) / len(differences))
-    if width > rule.half_width:
-        return None
-    mean = sum(differences) / len(differences)
-    return max(-1, mean - width), min(1, mean + width)

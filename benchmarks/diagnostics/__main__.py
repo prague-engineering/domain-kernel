@@ -202,10 +202,11 @@ def replay(directory: Path, pin: str) -> None:
         _ = sys.stdout.write(
             f"replayed synthetic {name} {digest} witnessed stages {rows.ranking()}\n"
         )
-        for trace in rows.traces:
+        for i, trace in enumerate(rows.traces):
+            changes = saved.results[i].losses() if name == "rows" else trace.defects()
             gaps = [row.stage.value for row in trace.rows if row.state == "unobserved"]
             _ = sys.stdout.write(
-                f"{trace.key.arm} {trace.key.variant} changes {trace.defects()} gaps {gaps}\n"
+                f"{trace.key.arm} {trace.key.variant} changes {changes} gaps {gaps}\n"
             )
 
 

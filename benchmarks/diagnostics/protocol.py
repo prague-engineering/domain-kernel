@@ -2,21 +2,31 @@
 
 from __future__ import annotations
 
-import re
+from collections import Counter
 from itertools import product
-from typing import Annotated, Literal, Self
+from typing import TYPE_CHECKING, Annotated, Literal, Self
 
 from pydantic import Field, NonNegativeInt, PositiveInt, model_validator
 
-from benchmarks.diagnostics.trace import INVENTORY, Arm, Artifact, BlindId, Digest, Text
+from benchmarks.diagnostics.trace import (
+    INVENTORY,
+    Arm,
+    Artifact,
+    BlindId,
+    Digest,
+    Text,
+    fingerprint,
+)
 
-_INITIAL_GRADERS = 2
-_OPAQUE = re.compile("[a-f0-9]{24}")
+if TYPE_CHECKING:
+    from collections.abc import Set as AbstractSet
+
+_FAMILIES = 6
+_TRIALS = 3
 
 type Category = Literal[
     "instructions", "roles", "review-example", "exception", "negative", "long-table", "ambiguity"
 ]
-type Rate = Annotated[float, Field(gt=0, le=1)]
 type Labels = Annotated[tuple[Text, ...], Field(min_length=1)]
 
 
@@ -56,9 +66,9 @@ class Fixture(Artifact):
 
     @model_validator(mode="after")
     def check_affirmations(self) -> Self:
-        """Strict bool fields reject numeric substitutes before validating consent."""
-        if not (self.rights_verified and self.ancestry_verified and self.exposed):
-            raise ValueError("Missing permission, lineage or exposure record")
+        """Drafts may await clearance. Exposure always follows the source."""
+        if not self.exposed:
+            raise ValueError("Missing exposure record")
         return self
 
 
@@ -79,6 +89,12 @@ class Register(Artifact):
         if len({item.variant for item in self.entries}) != len(self.entries):
             raise ValueError("Repeated fixture")
         return self
+
+    def plan_digest(self) -> str:
+        """Freeze the actual inputs before approval. M06 separately seals both clearances."""
+        flags = {"rights_verified", "ancestry_verified"}
+        data = self.model_dump_json(exclude={"entries": {"__all__": flags}})
+        return fingerprint(data.encode())
 
     def exposed(self, family: str) -> tuple[str, ...]:
         """Exposure follows each relative, including the custodian and key authors."""
@@ -136,54 +152,33 @@ class Profile(Artifact):
 
 
 class Rule(Artifact):
-    """Study decisions have no connection to ordinary discovery options."""
+    """Technical gates apply to the automated handoff, outside ordinary SDK options."""
 
     critical_omissions: Labels
-    critical_reviewed_gaps: tuple[Text, ...]
     critical_errors: Labels
     checkpoint: Literal["automated handoff"]
-    minimum_usable: Rate
-    improvement: Rate
-    noninferiority: Rate
-    max_corrections: NonNegativeInt
-    correction_s: PositiveInt
-    active_s: PositiveInt
-    elapsed_s: PositiveInt
-    cost_delta_micro_usd: NonNegativeInt
-    active_increase_s: NonNegativeInt
-    elapsed_increase_s: NonNegativeInt
-    interval: Literal["paired Hoeffding"]
-    confidence: Annotated[float, Field(gt=0, lt=1)]
-    half_width: Rate
-    incomplete: Literal["retain and withhold"]
-    tie: Literal["whole interval inside band"]
+    max_repairs: Literal[1]
+    uncertainty: Literal["retain and withhold"]
     stopping: Literal["fixed assignments, no enlargement"]
-    family: Literal["all variants and repeats usable"]
     rationale: Text
-
-    @model_validator(mode="after")
-    def consistent(self) -> Self:
-        """Do not silently expand the total time or approve an empty harm rule."""
-        if (
-            not self.correction_s <= self.active_s <= self.elapsed_s
-            or "holiday exception" not in self.critical_omissions
-        ):
-            raise ValueError("Invalid clock or missing holiday exception veto")
-        return self
 
 
 class Task(Artifact):
-    """One ordered assignment, before any results, including the independent reviewer."""
+    """One position in the private manifest. Only the opaque ID leaves it for grading."""
 
     variant: Text
     profile: Text
     arm: Arm
-    reviewer: Text
+    trial: Annotated[int, Field(ge=1, le=_TRIALS)]
     blind_id: BlindId
+
+    def cell(self) -> tuple[str, str, int, Arm]:
+        """Identify the assigned comparison independently of its opaque grading ID."""
+        return self.variant, self.profile, self.trial, self.arm
 
 
 class Protocol(Artifact):
-    """Precommit one cold pass per variant with no optional enlargement."""
+    """One seal covers both the primary matrix and the separately authorized repeat."""
 
     version: Text
     mode: Literal["synthetic", "live"]
@@ -200,51 +195,74 @@ class Protocol(Artifact):
     rule: Rule
     profiles: tuple[Profile, Profile]
     tasks: tuple[Task, ...]
-    qualified: Labels
-    graders: Labels
+    reproduction: tuple[Task, ...]
+    executor: Text
+    verifier: Text
+    graders: tuple[Text, Text]
 
     def verify_tasks(self, record: Register) -> None:
-        """Require complete pairs in each profile with no remembered family answers."""
+        """Small controls cannot claim matrix coverage or authorize live work."""
         items = {entry.variant: entry for entry in record.entries}
         profiles = {profile.name for profile in self.profiles}
-        expected = set(product(items, profiles, ("open", "direct")))
-        actual = {(task.variant, task.profile, task.arm) for task in self.tasks}
+        full = self.mode == "live" or bool(self.reproduction) or len(items) > 1
+        roles = {name.strip().casefold() for name in (self.executor, self.verifier, *self.graders)}
+        exposed = {
+            name.strip().casefold()
+            for item in items.values()
+            for name in record.exposed(item.family)
+        }
+        all_tasks = self.tasks + self.reproduction
+        if (
+            len(roles) != len(self.graders) + 2
+            or roles & exposed
+            or len({t.blind_id for t in all_tasks}) != len(all_tasks)
+        ):
+            raise ValueError("Invalid independent allocation")
+        categories = {c for entry in items.values() for c in entry.categories}
         if (
             not items
-            or actual != expected
-            or len(self.tasks) != len(expected)
             or len(profiles) != len(self.profiles)
             or {p.route for p in self.profiles} != {"hosted", "local"}
+            or categories.difference({"review-example"})
+            != {"instructions", "roles", "exception", "negative", "long-table", "ambiguity"}
+            or (
+                full
+                and (
+                    len(items) != _FAMILIES
+                    or len({e.family.strip().casefold() for e in items.values()}) != _FAMILIES
+                    or any(len(e.categories) != 1 for e in items.values())
+                )
+            )
         ):
+            raise ValueError("Unmatched families, diagnostic categories or profiles")
+        expected = set(
+            product(items, profiles, range(1, (_TRIALS if full else 1) + 1), ("open", "direct"))
+        )
+        self._check(self.tasks, expected, balanced=full)
+        if full:
+            subset = {(t.variant, t.trial) for t in self.reproduction}
+            if not subset or not {t.cell() for t in self.reproduction} <= expected:
+                raise ValueError("Invalid reproduction subset")
+            cells = {(v, p, n, a) for v, n in subset for p in profiles for a in ("open", "direct")}
+            self._check(self.reproduction, cells, balanced=True)
+
+    @staticmethod
+    def _check(
+        tasks: tuple[Task, ...], expected: AbstractSet[tuple[str, str, int, str]], *, balanced: bool
+    ) -> None:
+        if len(tasks) != len(expected) or {t.cell() for t in tasks} != expected:
             raise ValueError("Unmatched study assignments")
-        grading = {name.strip().casefold() for name in self.graders}
-        if len(grading) < _INITIAL_GRADERS:
-            raise ValueError("Require two distinct qualified initial graders")
-        seen: set[tuple[str, str]] = set()
-        blind: set[str] = set()
-        for task in self.tasks:
-            item = items[task.variant]
-            identity = task.reviewer.strip().casefold()
-            pair = (item.family, identity)
-            excluded = {name.strip().casefold() for name in record.exposed(item.family)}
-            if (
-                task.blind_id in blind
-                or not _OPAQUE.fullmatch(task.blind_id)
-                or pair in seen
-                or identity in grading
-                or task.reviewer not in self.qualified
-                or identity in excluded
-                or len(grading - excluded) < _INITIAL_GRADERS
-            ):
-                raise ValueError("Invalid independent allocation")
-            seen.add(pair)
-            blind.add(task.blind_id)
+        first: dict[tuple[str, str, int], str] = {}
+        for task in tasks:
+            _ = first.setdefault((task.variant, task.profile, task.trial), task.arm)
+        orders = Counter((p, a) for (_, p, _), a in first.items())
+        if balanced and any(orders[p, "open"] != orders[p, "direct"] for _, p, _ in first):
+            raise ValueError("Unbalanced method order")
 
 
 class Approval(Artifact):
-    """One role-specific external decision, including independent receipt chronology."""
+    """One maintainer decision compared with the host's prospective receipt."""
 
-    role: Literal["maintainer", "domain owner"]
     signer: Text
     plan: Digest
     signed_at: PositiveInt
@@ -253,17 +271,19 @@ class Approval(Artifact):
 
 
 class Authority(Artifact):
-    """Trusted host record obtained independently of the submitted plan and signatures."""
+    """External evidence under the register lock. No launch or signing capability."""
 
     mode: Literal["synthetic", "live"]
     maintainer: Text
-    domain_owner: Text
-    released: tuple[Approval, Approval]
+    released: tuple[Approval]
     m06_register: Digest
     m11_protocol: Digest
     assignment_time: PositiveInt
     expires_at: PositiveInt
     reproduction: bool
+    prior_attempts: tuple[Text, ...]
+    operator: Text
+    m11_receipt: Text
 
     def verify(
         self,
@@ -274,42 +294,36 @@ class Authority(Artifact):
         at: int,
         reproducing: bool = False,
     ) -> None:
-        """Verify immediately before use under the custodian's revision lock."""
+        """Check immediacy and separate session authority before each use."""
         if not self.assignment_time <= at < self.expires_at:
             raise PermissionError("Outside assigned session")
-        if self.mode != plan.mode or (reproducing and not self.reproduction):
+        if (
+            self.mode != plan.mode
+            or not self.m11_receipt.strip()
+            or self.operator != (plan.verifier if reproducing else plan.executor)
+            or reproducing != self.reproduction
+            or (reproducing and (not self.prior_attempts or not plan.reproduction))
+        ):
             raise PermissionError("Study scope unavailable")
-        if current.digest() != self.m06_register or plan.register_digest != self.m06_register:
+        if (
+            current.digest() != self.m06_register
+            or plan.register_digest != current.plan_digest()
+            or any(
+                not (e.rights_verified and e.ancestry_verified and e.exposed)
+                for e in current.entries
+            )
+        ):
             raise PermissionError("Recheck rights, exposure and ancestry")
         if self.m11_protocol != plan.digest() or plan.inventory != INVENTORY.digest():
             raise PermissionError("Changed protocol or inventory")
-        self._check_approvals(approvals, plan)
-        if any(
-            entry.recorded_at >= min(a.signed_at for a in approvals) for entry in current.entries
-        ):
-            raise PermissionError("Register must precede approval")
-        categories = {category for entry in current.entries for category in entry.categories}
-        if categories != {
-            "instructions",
-            "roles",
-            "review-example",
-            "exception",
-            "negative",
-            "long-table",
-            "ambiguity",
-        }:
-            raise PermissionError("Incomplete diagnostic inventory")
-        plan.verify_tasks(current)
-
-    def _check_approvals(self, approvals: tuple[Approval, ...], plan: Protocol) -> None:
-        if approvals != self.released or len({a.receipt for a in approvals}) != len(self.released):
+        if approvals != self.released or len(approvals) != 1:
             raise PermissionError("Missing or altered approval")
-        expected = {"maintainer": self.maintainer, "domain owner": self.domain_owner}
-        if {a.role: a.signer for a in approvals} != expected:
-            raise PermissionError("Require both accountable roles")
-        for approval in approvals:
-            if (
-                approval.plan != plan.digest()
-                or not approval.signed_at <= approval.witnessed_at < self.assignment_time
-            ):
-                raise PermissionError("Unsealed or late decision")
+        approval = approvals[0]
+        if (
+            approval.signer != self.maintainer
+            or approval.plan != plan.digest()
+            or not approval.signed_at <= approval.witnessed_at < self.assignment_time
+            or any(e.recorded_at >= approval.signed_at for e in current.entries)
+        ):
+            raise PermissionError("Unsealed or late approval")
+        plan.verify_tasks(current)

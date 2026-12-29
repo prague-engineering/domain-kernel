@@ -1,219 +1,66 @@
-"""Independent expected task times and harm classifications."""
+"""Only facts checked against the sealed key can affect the technical result."""
 
 import pytest
+from pydantic import ValidationError
 
-from benchmarks.diagnostics.grading import (
-    Assessment,
-    Clock,
-    Delivery,
-    Interval,
-    Panel,
-    Summary,
-    Vote,
-    active_seconds,
-    paired_interval,
-)
-from benchmarks.diagnostics.study import Criteria, Finding
-from tests.support.diagnostic import PIN, plan, rule
-
-INTERVALS: tuple[Interval, ...] = (
-    ("search", 0, 180),
-    ("waiting", 180, 360),
-    ("correction", 360, 540),
-    ("confirmation", 540, 600),
-)
-CONFIRMED = Clock(setup_s=80, training_s=90, intervals=INTERVALS, end="confirmed", stop_s=600)
-ORDINARY = Assessment(
-    omitted=("optional note",),
-    critical=(),
-    integrity_regression=False,
-    unsupported_consequential=False,
-    reviewed_gaps=(),
-    failed_probes=(),
-    unsupported=(),
-)
-CRITICAL = ORDINARY.model_copy(update={"omitted": ("holiday exception",)})
+from benchmarks.diagnostics.grading import Clock, Vote
+from tests.support.diagnostic_records import observed_witness, simulated_study, simulated_submission
 
 
-def test_clocks() -> None:
-    assert active_seconds(INTERVALS) == 7 * 60
-    assert (CONFIRMED.completion_s, CONFIRMED.waiting_s) == (600, 180)
-    assert CONFIRMED.within(rule())
-    for end in ("abandoned", "timeout", "failed", "censored"):
-        clock = Clock(
-            setup_s=0, training_s=0, intervals=(("inspection", 0, 240),), end=end, stop_s=240
-        )
-        assert not clock.within(rule())
-        assert clock.completion_s is None
-        assert clock.stop_s == 4 * 60
-    for start in (179, 181):
-        with pytest.raises(ValueError, match="overlap"):
-            _ = active_seconds((("search", 0, 180), ("waiting", start, 360)))
-    with pytest.raises(ValueError, match="confirmation"):
-        _ = Clock(setup_s=0, training_s=0, intervals=(), end="confirmed", stop_s=0)
+def test_measure_setup_and_wait_without_credit_for_early_stop() -> None:
+    clock = Clock(setup_s=80, waiting_s=180, end="complete", stop_s=600)
+    assert clock.completion_s == clock.stop_s
+    for end in ("timeout", "failed", "cancelled", "abandoned", "ineligible"):
+        stopped = Clock(setup_s=80, waiting_s=10, end=end, stop_s=240)
+        assert stopped.stop_s == 4 * 60
+        assert stopped.completion_s is None
+    with pytest.raises(ValidationError, match="Waiting"):
+        _ = Clock(setup_s=80, waiting_s=241, end="timeout", stop_s=240)
 
 
-def test_qualified_blind_grading_and_adjudication() -> None:
-    panel = Panel(
-        blind_id="0" * 24,
-        output_digest=PIN,
-        authors=("author",),
-        qualified=("A", "B", "C", "author", " a "),
-        ambiguous=False,
-        consequential=False,
-    )
-    first = Vote(
-        reviewer="A",
-        blind_id="0" * 24,
-        output_digest=PIN,
-        sealed_at=2,
-        arm_access_at=None,
-        peer_access_at=None,
-        assessment=ORDINARY,
-        rationale="Only a note",
-    )
-    second = first.model_copy(update={"reviewer": "B", "assessment": CRITICAL})
-    assert panel.resolve(initial=(first,)) == ORDINARY
-    for change in (
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"reviewer": "reader"},
         {"reviewer": "author"},
-        {"blind_id": "1" * 24},
-        {"reviewer": "unqualified"},
+        {"reviewer": "judge2"},
+        {"reviewer": "unassigned"},
+        {"blind_id": "0" * 24},
+        {"output_digest": "a" * 64},
         {"arm_access_at": 1},
-        {"peer_access_at": 2},
-    ):
-        with pytest.raises(ValueError, match=r"independent|Prior access"):
-            _ = panel.resolve(initial=(first.model_copy(update=change),))
-    for strict in (
-        panel.model_copy(update={"ambiguous": True}),
-        panel.model_copy(update={"consequential": True}),
-    ):
-        final = second.model_copy(
-            update={
-                "reviewer": "C",
-                "sealed_at": 4,
-                "peer_access_at": 3,
-                "rationale": "Exception absent at handoff",
-            }
-        )
-        with pytest.raises(ValueError, match="Incomplete"):
-            _ = strict.resolve(initial=(first,))
-        for resolution in (
-            None,
-            first,
-            final.model_copy(update={"reviewer": " a "}),
-            final.model_copy(update={"peer_access_at": 1}),
-        ):
-            with pytest.raises(ValueError, match=r"independent|adjudication"):
-                _ = strict.resolve(initial=(first, second), resolution=resolution)
-        exposed = first.model_copy(update={"arm_access_at": 3})
-        with pytest.raises(ValueError, match="independent"):
-            _ = strict.resolve(initial=(exposed, second), resolution=final)
-        assert strict.resolve(initial=(first, second), resolution=final) == CRITICAL
-        assert first.assessment == ORDINARY
+        {"peer_access_at": 25},
+        {"sealed_at": 19},
+        {"sealed_at": 100},
+    ],
+)
+def test_preassigned_checks_must_remain_independent(change: dict[str, object]) -> None:
+    study = simulated_study()
+    row = simulated_submission(study.plan.tasks[0], 1)
+    first, second = row.initial
+    altered = Vote.model_validate({**first.model_dump(), **change})
+    row = row.model_copy(update={"initial": (altered, second)})
+    report = study.reconcile((row,), witnesses=(observed_witness(study, row),))[0]
+    assert report.compact.missing
+    assert not report.findings[0].delivery.grade
 
 
-def test_both_arms_veto_even_after_fast_successful_correction() -> None:
-    for arm in ("open", "direct"):
-        corrected = Delivery(
-            blind_id=arm,
-            family="holiday",
-            grade=CRITICAL,
-            clock=CONFIRMED,
-            complete=True,
-            cost_micro_usd=0,
+def test_two_advisory_readings_cannot_replace_the_source_check() -> None:
+    study = simulated_study()
+    row = simulated_submission(study.plan.tasks[1], 2, missing="holiday exception")
+    for approved in (None,):
+        host = observed_witness(study, row).model_copy(update={"checked": approved})
+        report = study.reconcile((row,), witnesses=(host,))[0]
+        assert report.direct.missing
+        assert not report.direct.vetoed
+        assert not report.ranking()
+    false = tuple(
+        v.model_copy(
+            update={"assessment": v.assessment.model_copy(update={"critical": ("reversal",)})}
         )
-        assigned = {arm: "holiday"}
-        veto = Summary.measure(rule=rule(), assigned=assigned, results=(corrected,))
-        assert veto.minimum_met is False
-        assert veto.vetoed == (arm,)
-        ordinary = corrected.model_copy(update={"grade": ORDINARY})
-        assert Summary.measure(rule=rule(), assigned=assigned, results=(ordinary,)).minimum_met
-        for field in ("cost_micro_usd", "clock", "grade"):
-            incomplete = ordinary.model_copy(update={field: None})
-            assert (
-                Summary.measure(rule=rule(), assigned=assigned, results=(incomplete,)).minimum_met
-                is None
-            )
-        incomplete = Summary.measure(
-            rule=rule(),
-            assigned={**assigned, "failure": "other", "variant": "holiday"},
-            results=(ordinary,),
-        )
-        assert (incomplete.assigned, incomplete.usable, incomplete.missing) == (
-            2,
-            (),
-            ("failure", "variant"),
-        )
-    assert paired_interval(differences=(0,) * 6, rule=rule()) is None
-    precise = paired_interval(differences=(0,) * 4000, rule=rule())
-    assert precise is not None
-    assert -rule().half_width < precise[0] < precise[1] < rule().half_width
-
-
-def test_a_missing_required_observation_cannot_be_outvoted_by_successes() -> None:
-    rows = tuple(
-        Delivery(
-            blind_id=str(i),
-            family=str(i),
-            grade=ORDINARY,
-            clock=CONFIRMED,
-            complete=i > 0,
-            cost_micro_usd=0,
-        )
-        for i in range(6)
+        for v in row.initial
     )
-    result = Summary.measure(
-        rule=rule(), assigned={row.blind_id: row.family for row in rows}, results=rows
-    )
-    assert result.missing == ("0",)
-    assert result.minimum_met is None
-    late = ORDINARY.model_copy(update={"reviewed_gaps": ("Holiday Exception ",)})
-    assert not late.veto(rule())
-    both = rule().model_copy(update={"critical_reviewed_gaps": ("holiday exception",)})
-    assert late.veto(both)
-    assert CRITICAL.veto(both)
-    assert not rows[1].model_copy(update={"grade": late}).usable(rule())
-
-
-def test_measure_resource_increases_and_require_the_full_band() -> None:
-
-    rows = tuple(
-        (
-            task,
-            Finding(
-                terminal="complete",
-                reason="observed",
-                delivery=Delivery(
-                    blind_id=task.blind_id,
-                    family="test",
-                    grade=ORDINARY,
-                    clock=CONFIRMED,
-                    complete=True,
-                    cost_micro_usd=50001 if task.arm == "direct" else 0,
-                ),
-                limitations=(),
-            ),
-        )
-        for task in plan().tasks[:2]
-    )
-    signed = rule()
-    result = Criteria.compare(rows=rows, rule=signed, interval=(-0.05, 0.06))
-    assert result.extra_cost_micro_usd == signed.cost_delta_micro_usd + 1
-    assert not result.resources_within_rule
-    assert result.noninferior
-    assert not result.equivalent
-    assert not result.meaningful
-    assert Criteria.compare(rows=rows, rule=signed, interval=(-0.05, 0.05)).equivalent
-    assert Criteria.compare(rows=rows, rule=signed, interval=(0.10, 0.20)).meaningful
-
-
-def test_adjacent_edits_count_as_one_episode() -> None:
-    clock = Clock(
-        setup_s=0,
-        training_s=0,
-        intervals=(("correction", 0, 10), ("correction", 10, 20), ("confirmation", 20, 21)),
-        end="confirmed",
-        stop_s=21,
-    )
-    assert clock.within(rule().model_copy(update={"max_corrections": 1}))
-    assert not clock.within(rule().model_copy(update={"max_corrections": 0}))
+    changed = row.model_copy(update={"initial": false})
+    report = study.reconcile((changed,), witnesses=(observed_witness(study, changed),))[0]
+    assert report.direct.missing
+    assert report.direct.vetoed == (row.blind_id,)
+    assert report.findings[1].delivery.grade is None

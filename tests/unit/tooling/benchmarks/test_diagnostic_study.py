@@ -38,12 +38,9 @@ def test_close_ledger_by_profile_and_withhold_incomplete_assignments() -> None:
     hosted, local = study.reconcile(submissions, witnesses=witnesses)
     assert hosted.origin == local.origin == "synthetic"
     assert hosted.protocol == local.protocol == study.plan.digest()
-    assert hosted.criteria is not None
-    assert hosted.criteria.resources_within_rule
-    assert hosted.criteria.meaningful is None
-    assert study.reconcile(submissions)[0].compact.minimum_met is None
+    assert not hosted.limitations
+    assert study.reconcile(submissions)[0].compact.all_successful is None
     assert hosted.direct.usable == local.compact.usable == ("mortgage",)
-    assert hosted.interval is local.interval is None
     first, *others = submissions
     for changes in (
         {"traces": ()},
@@ -98,7 +95,7 @@ def test_stale_evidence_and_unmatched_receipts_withhold_credit() -> None:
         changed = original.model_copy(update=changes)
         rows = study.reconcile((changed,), witnesses=(observed_witness(study, changed),))
         assert rows[0].findings[0].delivery.grade is None
-        assert rows[0].compact.minimum_met is None
+        assert rows[0].compact.all_successful is None
 
 
 def test_a_sealed_method_cannot_change_independent_questions() -> None:
@@ -137,8 +134,8 @@ def test_corrected_omission_in_both_profiles_uses_the_precommitted_veto(missing:
     for result in study.reconcile(cases, witnesses=independent):
         for arm in (result.direct, result.compact):
             assert bool(arm.vetoed) == (missing == "holiday exception")
-            assert arm.minimum_met == (missing == "minor note")
-        assert "insufficient precision" in result.limitations
+            assert arm.all_successful is False
+        assert ("critical veto" in result.limitations) == (missing == "holiday exception")
     for row in cases:
         packet = row.packet()
         assert "profile" not in packet.model_dump_json()
@@ -159,7 +156,7 @@ def test_contradictory_votes_even_with_new_seals_are_unresolved() -> None:
         )
         changed = row.model_copy(update={"initial": initial})
         report = study.reconcile((changed,), witnesses=(observed_witness(study, changed),))[0]
-        assert report.compact.minimum_met is None
+        assert report.compact.all_successful is None
         assert report.findings[0].delivery.grade is None
 
 
@@ -176,13 +173,13 @@ def _regrade(row: Submission) -> Submission:
     )
 
 
-@pytest.mark.parametrize("defect", ["elapsed", "correction", "family", "arm"])
+@pytest.mark.parametrize("defect", ["elapsed", "duration", "family", "arm"])
 def test_corrupt_fresh_record_cannot_grant_credit_or_misattribute_veto(defect: str) -> None:
     study = simulated_study()
     original = simulated_submission(
         study.plan.tasks[0],
         1,
-        missing="minor note" if defect in ("elapsed", "correction") else "holiday exception",
+        missing="minor note" if defect in ("elapsed", "duration") else "holiday exception",
     )
     w = original.work
     call = w.attempts[0]
@@ -201,13 +198,9 @@ def test_corrupt_fresh_record_cannot_grant_credit_or_misattribute_veto(defect: s
                 )
             }
         )
-    elif defect == "correction":
+    elif defect == "duration":
         assert original.clock is not None
-        row = original.model_copy(
-            update={
-                "clock": original.clock.model_copy(update={"intervals": (("confirmation", 0, 4),)})
-            }
-        )
+        row = original.model_copy(update={"clock": original.clock.model_copy(update={"stop_s": 5})})
     elif defect == "family":
         row = original.model_copy(
             update={
@@ -221,7 +214,7 @@ def test_corrupt_fresh_record_cannot_grant_credit_or_misattribute_veto(defect: s
         row = original.model_copy(update={"work": w.model_copy(update={"arm": "direct"})})
     fresh = Submission.model_validate_json(_regrade(row).model_dump_json())
     report = study.reconcile((fresh,), witnesses=(observed_witness(study, fresh),))[0]
-    assert report.compact.minimum_met is None
+    assert report.compact.all_successful is None
     assert not report.compact.vetoed
     assert not report.compact.usable
     assert report.findings[0].limitations
@@ -246,7 +239,7 @@ def test_failed_final_pass_cannot_hide_behind_a_shared_provider_stage(
     assert not report.compact.usable
     assert "missing installed path or unmatched repair" in report.findings[0].limitations
     assert "incomplete assignment" in report.findings[0].limitations
-    assert report.criteria is None
+    assert "incomplete pairs" in report.limitations
 
 
 def test_conditional_repair_requires_its_own_receipt_and_positive_trigger() -> None:
@@ -297,7 +290,7 @@ def test_host_times_must_confirm_signed_serial_order(start: int) -> None:
         update={"started_at": start, "stopped_at": start + 4}
     )
     rows = study.reconcile((first, second), witnesses=(first_receipt, second_receipt))[0]
-    assert rows.criteria is None
+    assert "incomplete pairs" in rows.limitations
     assert all(f.limitations == ("out of order or overlapping assignments",) for f in rows.findings)
 
 
@@ -311,7 +304,7 @@ def test_confirmed_critical_veto_survives_unknown_cost() -> None:
     )
     report = study.reconcile((row,), witnesses=(observed_witness(study, row),))[0]
     assert report.compact.vetoed == (row.blind_id,)
-    assert report.compact.minimum_met is False
+    assert report.compact.all_successful is False
     assert report.compact.missing == (row.blind_id,)
 
 
@@ -422,7 +415,7 @@ def test_unresolved_final_discrepancy_cannot_be_graded_usable(stage: Stage) -> N
     row = _regrade(original.model_copy(update={"traces": (changed, second)}))
     report = study.reconcile((row,), witnesses=(observed_witness(study, row),))[0]
     assert not report.direct.usable
-    assert report.direct.minimum_met is not True
+    assert report.direct.all_successful is not True
 
 
 def test_incomplete_execution_preserves_a_witnessed_veto() -> None:
@@ -435,7 +428,7 @@ def test_incomplete_execution_preserves_a_witnessed_veto() -> None:
     )
     report = study.reconcile((row,), witnesses=(observed_witness(study, row),))[0]
     assert report.compact.vetoed == (row.blind_id,)
-    assert report.compact.minimum_met is False
+    assert report.compact.all_successful is False
     assert not report.compact.usable
 
 
@@ -513,7 +506,7 @@ def test_full_reconstruction_detects_changes_to_dynamic_review_fields() -> None:
         row = _regrade(original.model_copy(update={"work": revised}))
         report = study.reconcile((row,), witnesses=(observed_witness(study, row),))[0]
         assert report.findings[0].delivery.grade is None
-        assert report.compact.minimum_met is None
+        assert report.compact.all_successful is None
 
 
 def test_independent_links_require_both_returns_and_terminal_support() -> None:
@@ -537,7 +530,7 @@ def test_independent_links_require_both_returns_and_terminal_support() -> None:
         updated = original.model_copy(update=change)
         report = study.reconcile((row,), witnesses=(updated,))[0]
         assert report.findings[0].delivery.grade is None
-        assert report.compact.minimum_met is None
+        assert report.compact.all_successful is None
 
 
 def test_unchanged_direct_contract_refuses_duplicate_proposals_and_total_over_128() -> None:
@@ -570,11 +563,11 @@ def test_missing_detailed_clock_cannot_erase_confirmed_harm(index: int) -> None:
     row = _regrade(original.model_copy(update={"clock": None}))
     report = study.reconcile((row,), witnesses=(observed_witness(study, row),))[0]
     arm = report.compact if index == 0 else report.direct
-    assert arm.minimum_met is False
+    assert arm.all_successful is False
     assert arm.vetoed == (row.blind_id,)
     assert arm.missing == (row.blind_id,)
     assert not arm.usable
-    assert report.criteria is None
+    assert "incomplete pairs" in report.limitations
 
 
 def test_late_human_omission_is_a_failed_delivery_not_a_handoff_veto() -> None:
@@ -611,9 +604,12 @@ def test_late_human_omission_is_a_failed_delivery_not_a_handoff_veto() -> None:
             update={"traces": (changed, second), "initial": marks, "outputs": outputs}
         )
     )
-    report = study.reconcile((row,), witnesses=(observed_witness(study, row),))[0]
+    host = observed_witness(study, row)
+    assert host.checked is not None
+    checked = host.checked.model_copy(update={"reviewed_gaps": ("holiday exception",)})
+    report = study.reconcile((row,), witnesses=(host.model_copy(update={"checked": checked}),))[0]
     assert not report.direct.usable
-    assert report.direct.minimum_met is False
+    assert report.direct.all_successful is False
     assert not report.direct.vetoed
     assert report.findings[1].delivery.grade is not None
 
@@ -651,8 +647,8 @@ def test_a_failed_edit_can_still_leave_a_confirmed_critical_omission(status: str
     assert not report.compact.usable
     assert report.compact.failures == report.compact.missing == (row.blind_id,)
     assert report.compact.vetoed == (row.blind_id,)
-    assert report.compact.minimum_met is False
-    assert report.criteria is None
+    assert report.compact.all_successful is False
+    assert "incomplete pairs" in report.limitations
 
 
 @pytest.mark.parametrize(
@@ -684,13 +680,13 @@ def test_losing_another_observation_never_clears_a_verified_handoff_veto(
     arm = result.direct if task.arm == "direct" else result.compact
     assert arm.missing == (submission.blind_id,)
     assert not arm.usable
-    assert result.criteria is None
+    assert "incomplete pairs" in result.limitations
     if checkpoint == handoff:
         assert not arm.vetoed
-        assert arm.minimum_met is None
+        assert arm.all_successful is None
     else:
         assert arm.vetoed == (submission.blind_id,)
-        assert arm.minimum_met is False
+        assert arm.all_successful is False
 
 
 def test_a_refused_window_and_a_parser_failure_survive_the_ledger_join() -> None:
@@ -719,7 +715,7 @@ def test_a_refused_window_and_a_parser_failure_survive_the_ledger_join() -> None
         report = study.reconcile((row,))[0]
         assert report.direct.missing == (row.blind_id,)
         assert not report.direct.usable
-        assert report.criteria is None
+        assert "incomplete pairs" in report.limitations
         finding = report.findings[1]
         assert finding.terminal == terminal
         assert finding.reason == reason
@@ -756,9 +752,9 @@ def test_an_absent_second_probe_does_not_exonerate_a_confirmed_omission(
     arm = result.direct if index else result.compact
     assert arm.missing == (row.blind_id,)
     assert arm.vetoed == (row.blind_id,)
-    assert arm.minimum_met is False
+    assert arm.all_successful is False
     assert not arm.usable
-    assert not result.criteria
+    assert "incomplete pairs" in result.limitations
 
 
 @pytest.mark.parametrize("variant", ["extra", "stripped", "questions"])
@@ -786,7 +782,7 @@ def test_a_hidden_unsigned_or_unsupported_proposal_cannot_collect_a_positive_gra
     conflict = witness.model_copy(update={"reconstruction": changed_proof})
     result = study.reconcile((row,), witnesses=(conflict,))[0]
     assert not result.direct.usable
-    assert result.direct.minimum_met is None
+    assert result.direct.all_successful is None
 
     # Supply the altered output itself and two fresh judgments. A new seal
     # cannot authorize unexamined additions or turn questions into assertions.
@@ -810,7 +806,7 @@ def test_a_hidden_unsigned_or_unsupported_proposal_cannot_collect_a_positive_gra
     report = study.reconcile((edited,), witnesses=(updated,))[0]
     assert "unverified or uncovered model output" in report.findings[1].limitations
     assert not report.direct.usable
-    assert report.direct.minimum_met is None
+    assert report.direct.all_successful is None
 
     # A separately judged harmful assertion must survive its subsequent removal.
     if variant == "extra":
@@ -825,10 +821,12 @@ def test_a_hidden_unsigned_or_unsupported_proposal_cannot_collect_a_positive_gra
             for v in edited.initial
         )
         sealed = edited.model_copy(update={"initial": votes})
-        receipt = updated.model_copy(update={"submission": sealed.digest()})
+        receipt = updated.model_copy(
+            update={"submission": sealed.digest(), "checked": votes[0].assessment}
+        )
         failed = study.reconcile((sealed,), witnesses=(receipt,))[0]
         assert failed.direct.vetoed == (row.blind_id,)
-        assert failed.direct.minimum_met is False
+        assert failed.direct.all_successful is False
         assert not failed.direct.usable
 
 
@@ -859,7 +857,7 @@ def test_an_empty_observation_cannot_hide_actual_first_answers(index: int) -> No
     result = study.reconcile((row,), witnesses=(witness,))[0]
     arm = result.direct if index else result.compact
     assert not arm.usable
-    assert arm.minimum_met is None
+    assert arm.all_successful is None
     assert "unverified or uncovered model output" in result.findings[index].limitations
 
 
@@ -894,5 +892,5 @@ def test_positive_mark_for_the_same_fact_conflicts_with_a_claimed_omission(index
     arm = report.direct if index else report.compact
     assert not arm.usable
     assert not arm.vetoed
-    assert arm.minimum_met is None
+    assert arm.all_successful is None
     assert "unresolved judgment" in report.findings[index].limitations

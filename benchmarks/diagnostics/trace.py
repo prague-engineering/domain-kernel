@@ -189,8 +189,15 @@ class Trace(Artifact):
             json.dumps(self.expected, ensure_ascii=False, separators=(",", ":")).encode()
         )
 
-    def defects(self, *, unverified: tuple[Stage, ...] = ()) -> tuple[Defect, ...]:
+    def defects(self, *, unverified: tuple[Stage, ...] | None = None) -> tuple[Defect, ...]:
         """Report changed values once, even when they persist into later stages."""
+        if unverified is None:
+            # A bare row cannot witness the dispatch of a failed SDK edit.
+            unverified = tuple(
+                row.stage
+                for row in self.rows
+                if row.stage in (Stage.REPAIR, Stage.AUTOMATED) and row.state == "failed"
+            )
         active = tuple(row for row in self.rows if row.state != "not applicable")
         values = tuple(
             (row.stage.value, None if row.stage in unverified else _damage(row, self.expected))
@@ -375,6 +382,8 @@ class Bundle(Artifact):
 
     def ranking(self) -> tuple[tuple[str, int], ...]:
         """Triage by distinct affected families, then stage name. Exclude uncertain causes."""
+        if any(t.key.origin != "synthetic" for t in self.traces):
+            raise ValueError("Use the reconciled study for confirmed rankings")
         witnessed = {
             (trace.key.family, loss.by)
             for trace in self.traces

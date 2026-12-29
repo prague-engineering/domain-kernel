@@ -128,7 +128,11 @@ async def test_observe_first_and_terminal_independently(
     tmp_path: Path, mode: Mode, onset: str, reopened: str
 ) -> None:
     result = await exercise(workspace=tmp_path / mode, arm="open", mode=mode)
-    (loss,) = result.trace.defects()
+    (loss,) = result.losses()
+    if mode in {"rejected", "bad-review"}:
+        assert not result.trace.defects()
+        hidden = result.work.model_copy(update={"transport_identities": None})
+        assert not result.model_copy(update={"work": hidden}).losses()
     assert loss.by == onset
     assert loss.exact
     rows = {row.stage: row for row in result.trace.rows}
@@ -380,6 +384,7 @@ def _check_edit_marks(result: Result) -> None:
         result.trace, sends=sends, edits=marks, duration_ns=result.work.elapsed_ns
     )
     assert verified.losses == (loss,)
+    assert not verified.confirmed  # An edit witness alone cannot settle semantic harm.
     for altered in (
         marks[:-1],
         (*marks[:-1], marks[-1].model_copy(update={"proposed": before})),
@@ -387,6 +392,7 @@ def _check_edit_marks(result: Result) -> None:
         disputed = inspect_trace(
             result.trace, sends=sends, edits=altered, duration_ns=result.work.elapsed_ns
         )
+        assert not disputed.confirmed
         assert marks[-1].stage in disputed.gaps
         (bounded,) = disputed.losses
         assert not bounded.exact

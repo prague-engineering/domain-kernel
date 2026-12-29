@@ -2,8 +2,9 @@
 
 from typing import Literal
 
+from benchmarks.diagnostics.parity import repair_questions
 from benchmarks.diagnostics.recording import Attempt, Work
-from benchmarks.diagnostics.trace import Artifact, Defect, Digest, Stage, Text, Trace
+from benchmarks.diagnostics.trace import Artifact, Defect, Digest, Row, Stage, Text, Trace
 
 
 class EditMark(Artifact):
@@ -23,6 +24,9 @@ class Diagnostic(Artifact):
     trace: Digest
     gaps: tuple[Stage, ...]
     losses: tuple[Defect, ...]
+    confirmed: bool
+    observable: Text
+    severity: Literal["critical", "major", "minor"]
 
 
 def receipts(work: Work) -> dict[Stage, Attempt]:
@@ -59,8 +63,43 @@ def _confirmed(trace: Trace, stage: Stage, send: Attempt, edits: tuple[EditMark,
     )
 
 
+def _supported(
+    trace: Trace,
+    row: Row,
+    send: Attempt | None,
+    edits: tuple[EditMark, ...],
+    *,
+    rejected: str | None,
+) -> bool:
+    """A failure must also have an applicable exchange. A refusal is not an edit."""
+    stage = row.stage
+    if stage not in (Stage.RAW, Stage.AUTOMATED, Stage.REPAIR):
+        return True
+    if send is None or send.status in ("retryable denial", "resource limit"):
+        return False
+    if stage == Stage.REPAIR:
+        try:
+            if (
+                send.stage != "targeted"
+                or send.spec.stage != "schema-compact-repair"
+                or trace.grounded_gap is not True
+                or trace.key.question not in repair_questions(send)
+            ):
+                return False
+        except ValueError:
+            return False
+    if row.state == "failed":
+        return not send.structured() or (stage != Stage.RAW and send.exchange() == rejected)
+    return send.structured() and (stage == Stage.RAW or _confirmed(trace, stage, send, edits))
+
+
 def inspect_trace(
-    trace: Trace, *, sends: dict[Stage, Attempt], edits: tuple[EditMark, ...], duration_ns: int
+    trace: Trace,
+    *,
+    sends: dict[Stage, Attempt],
+    edits: tuple[EditMark, ...],
+    duration_ns: int,
+    rejected: str | None = None,
 ) -> Diagnostic:
     """A missing or disputed exchange leaves a gap, never evidence for a new defect."""
     gaps: list[Stage] = []
@@ -78,16 +117,16 @@ def inspect_trace(
                 and (
                     reading.receipt != send.identity
                     or reading.elapsed_ns not in (None, send.elapsed_ns)
-                    or (row.state == "observed" and not send.structured())
                 )
             )
-            or (
-                row.stage in (Stage.AUTOMATED, Stage.REPAIR)
-                and row.state == "observed"
-                and (not send or not _confirmed(trace, row.stage, send, edits))
-            )
+            or not _supported(trace, row, send, edits, rejected=rejected)
         ):
             gaps.append(row.stage)
     return Diagnostic(
-        trace=trace.digest(), gaps=tuple(gaps), losses=trace.defects(unverified=tuple(gaps))
+        trace=trace.digest(),
+        observable=trace.key.observable,
+        confirmed=False,
+        severity="major",
+        gaps=tuple(gaps),
+        losses=trace.defects(unverified=tuple(gaps)),
     )

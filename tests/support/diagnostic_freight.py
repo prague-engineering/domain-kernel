@@ -82,7 +82,7 @@ def freight_study(material: Material) -> Study:
             "profiles": (PROFILE, base.plan.profiles[0]),
             "schema_meaning": PARSED,
             "methods": methods.digest(),
-            "register_digest": register.digest(),
+            "register_digest": register.plan_digest(),
         }
     )
     records = tuple(r.model_copy(update={"plan": plan.digest()}) for r in base.approvals)
@@ -179,6 +179,7 @@ def check_freight_veto(*, study: Study, work: Work, original: Blind, proof: Reco
     )
     host = witness.model_copy(
         update={
+            "checked": votes[0].assessment,
             "plan": study.plan.digest(),
             "handoff_ns": None,
             "effective_limits": PROFILE.limits,
@@ -199,7 +200,7 @@ def check_freight_veto(*, study: Study, work: Work, original: Blind, proof: Reco
         == report.compact.missing
         == (row.blind_id,)
     )
-    assert report.compact.minimum_met is False
+    assert report.compact.all_successful is False
     assert not report.compact.usable
-    assert report.criteria is None
+    assert "incomplete pairs" in report.limitations
     assert "incomplete SDK reconstruction" in report.findings[0].limitations

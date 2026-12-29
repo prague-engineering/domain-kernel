@@ -3,6 +3,7 @@
 import json
 
 from benchmarks.diagnostics.grading import Assessment, Clock, Vote
+from benchmarks.diagnostics.metrics import Reference
 from benchmarks.diagnostics.observations import EditMark
 from benchmarks.diagnostics.parity import Material, Passage, Question, Role
 from benchmarks.diagnostics.protocol import Task
@@ -262,7 +263,7 @@ def _trace(
     )
 
 
-def simulated_study() -> Study:
+def simulated_study(*, reference: Reference | None = None) -> Study:
     host = authority()
     original = plan()
     methods = Methods(
@@ -274,6 +275,7 @@ def simulated_study() -> Study:
                 stages=tuple(send.spec for send in _sends(task, targeted=True)),
                 required=tuple(send.stage for send in _sends(task, targeted=False)),
                 negative_probes=PIN,
+                reference=reference,
                 kinds=("concept", "concept"),
                 probes=tuple(
                     ("question", name, _trace(task, name).expected_digest())
@@ -296,7 +298,7 @@ def simulated_study() -> Study:
     )
     current = register().model_copy(update={"entries": (fixture,)})
     updated = original.model_copy(
-        update={"methods": methods.digest(), "register_digest": current.digest()}
+        update={"methods": methods.digest(), "register_digest": current.plan_digest()}
     )
     release = tuple(
         approval.model_copy(update={"plan": updated.digest()}) for approval in host.released
@@ -369,13 +371,7 @@ def simulated_submission(
         )
         for name in ("judge1", "judge2")
     )
-    clock = Clock(
-        setup_s=0,
-        training_s=0,
-        intervals=(("waiting", 0, 1), ("correction", 1, 3), ("confirmation", 3, 4)),
-        end="confirmed",
-        stop_s=4,
-    )
+    clock = Clock(setup_s=0, waiting_s=1, stop_s=4, end="complete")
     initial_view = View.from_blind(_reference(task, targeted=targeted, missing=missing).terminal)
     confirmed = View.from_blind(_reference(task, targeted=targeted, missing=None).terminal)
     row = Submission(
@@ -465,11 +461,22 @@ def _links(task: Task, row: Submission, missing: str | None) -> tuple[Link, ...]
 
 def observed_witness(study: Study, row: Submission) -> Witness:
     # Construct expected returns from the fixture script independently of recorded request bytes.
-    task = next(t for t in study.plan.tasks if t.blind_id == row.blind_id)
+    task = next(t for t in study.plan.tasks + study.plan.reproduction if t.blind_id == row.blind_id)
     missing = next((a.observable for a in row.packet().answers if a.handoff == ()), None)
     targeted = any(t.grounded_gap is True for t in row.traces)
     return Witness(
         reconstruction=_reference(task, targeted=targeted, missing=missing),
+        checked=Assessment(
+            omitted=(missing,) if missing else (),
+            critical=(),
+            integrity_regression=False,
+            unsupported_consequential=False,
+            reviewed_gaps=(),
+            failed_probes=(),
+            unsupported=(),
+        ),
+        decision=row.resolution.digest() if row.resolution else None,
+        attempt_ids=tuple(f"{task.blind_id}/{i}" for i, _ in enumerate(row.work.attempts)),
         links=_links(task, row, missing),
         edits=tuple(
             EditMark(

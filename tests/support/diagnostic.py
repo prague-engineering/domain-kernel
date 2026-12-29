@@ -61,24 +61,9 @@ def rule() -> Rule:
         critical_errors=("reversal", "false payer"),
         critical_omissions=("holiday exception", "charge distinction"),
         checkpoint="automated handoff",
-        critical_reviewed_gaps=(),
-        minimum_usable=0.8,
-        improvement=0.1,
-        noninferiority=0.05,
-        max_corrections=2,
-        correction_s=180,
-        active_s=600,
-        elapsed_s=1200,
-        cost_delta_micro_usd=50000,
-        active_increase_s=0,
-        elapsed_increase_s=0,
-        interval="paired Hoeffding",
-        confidence=0.95,
-        half_width=0.05,
-        incomplete="retain and withhold",
-        tie="whole interval inside band",
+        max_repairs=1,
+        uncertainty="retain and withhold",
         stopping="fixed assignments, no enlargement",
-        family="all variants and repeats usable",
         rationale="Synthetic limit test",
     )
 
@@ -108,7 +93,6 @@ def plan() -> Protocol:
     local = hosted.model_copy(
         update={"name": "mock-local", "route": "local", "endpoint": "offline"}
     )
-    reviewers = ("A", "B", "C", "D")
     order: tuple[tuple[Profile, Arm, str], ...] = (
         (hosted, "open", "A"),
         (hosted, "direct", "B"),
@@ -120,7 +104,7 @@ def plan() -> Protocol:
             variant="one",
             profile=profile.name,
             arm=arm,
-            reviewer=reviewer,
+            trial=1,
             blind_id=f"{ord(reviewer):024x}",
         )
         for profile, arm, reviewer in order
@@ -131,7 +115,7 @@ def plan() -> Protocol:
         scope="end-to-end",
         subject=PIN,
         build=PIN,
-        register_digest=register().digest(),
+        register_digest=register().plan_digest(),
         inventory=INVENTORY.digest(),
         methods=PIN,
         schema_meaning=PIN,
@@ -141,34 +125,29 @@ def plan() -> Protocol:
         rule=rule(),
         profiles=(hosted, local),
         tasks=tasks,
-        qualified=reviewers,
-        graders=("judge1", "judge2", "arbiter"),
+        executor="reader",
+        verifier="verifier",
+        reproduction=(),
+        graders=("judge1", "judge2"),
     )
 
 
 def authority() -> Authority:
     key = plan().digest()
     maintainer = Approval(
-        role="maintainer",
-        signer="control",
+        signer="arbiter",
         plan=key,
         signed_at=2,
         witnessed_at=3,
         receipt="receipt-a",
     )
-    owner = Approval(
-        role="domain owner",
-        signer="control",
-        plan=key,
-        signed_at=2,
-        witnessed_at=3,
-        receipt="receipt-b",
-    )
     return Authority(
         mode="synthetic",
-        maintainer="control",
-        domain_owner="control",
-        released=(maintainer, owner),
+        maintainer="arbiter",
+        released=(maintainer,),
+        prior_attempts=(),
+        operator="reader",
+        m11_receipt="primary-grant",
         m06_register=register().digest(),
         m11_protocol=key,
         assignment_time=4,

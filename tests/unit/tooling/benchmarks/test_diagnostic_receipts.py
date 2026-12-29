@@ -2,8 +2,7 @@
 
 import pytest
 
-from benchmarks.diagnostics.grading import Interval
-from benchmarks.diagnostics.study import Submission, Witness
+from benchmarks.diagnostics.study import Submission
 from benchmarks.diagnostics.trace import Stage, Trace
 from tests.support.diagnostic_records import observed_witness, simulated_study, simulated_submission
 
@@ -97,45 +96,12 @@ def test_impossible_stage_measurement_withholds_utility(stage: Stage, elapsed_ns
     assert report.compact.missing == (row.blind_id,)
 
 
-@pytest.mark.parametrize("index", [0, 1])
-@pytest.mark.parametrize(
-    ("intervals", "handoff_ns", "allowed"),
-    [
-        ((("correction", 0, 1), ("waiting", 1, 3), ("confirmation", 3, 4)), 3_000_000_000, False),
-        ((("omission", 0, 1), ("correction", 1, 3), ("confirmation", 3, 4)), 1_000_000_000, False),
-        ((("inspection", 0, 1), ("correction", 1, 3), ("confirmation", 3, 4)), 1_000_000_000, True),
-        ((("search", 0, 1), ("correction", 1, 3), ("confirmation", 3, 4)), 1_000_000_001, False),
-        ((("waiting", 0, 1), ("correction", 1, 3), ("confirmation", 3, 4)), None, False),
-        ((("waiting", 0, 1), ("correction", 1, 3), ("confirmation", 3, 4)), 999_999_999, False),
-        ((("waiting", 0, 3), ("confirmation", 3, 4)), 3_000_000_000, True),
-        ((("waiting", 0, 3), ("confirmation", 3, 4)), 3_000_000_001, False),
-        ((("waiting", 0, 3), ("confirmation", 3, 4)), 4_000_000_001, False),
-    ],
-)
-def test_handoff_precedes_answer_dependent_work(
-    index: int, intervals: tuple[Interval, ...], handoff_ns: int | None, *, allowed: bool
-) -> None:
+@pytest.mark.parametrize("time", [None, 0, 4_000_000_001])
+def test_unverified_technical_handoff_blocks_credit(time: int | None) -> None:
     study = simulated_study()
-    edit = any(a == "correction" for a, _, _ in intervals)
-    original = simulated_submission(
-        study.plan.tasks[index], index + 1, missing="minor note" if edit else None
-    )
-    assert original.clock
-    # The first response arrives after one or three seconds. The host independently
-    # records when the complete answer actually became available to the reviewer.
-    elapsed = 3_000_000_000 if intervals[0][0] == "correction" else 1_000_000_000
-    sends = original.work.attempts
-    first = sends[0].model_copy(update={"elapsed_ns": elapsed - len(sends) + 1})
-    work = original.work.model_copy(update={"elapsed_ns": elapsed, "attempts": (first, *sends[1:])})
-    traces = tuple(_change(t, Stage.RAW, elapsed_ns=first.elapsed_ns) for t in original.traces)
-    clock = original.clock.model_copy(update={"intervals": intervals})
-    row = _sealed(original.model_copy(update={"work": work, "clock": clock, "traces": traces}))
-    receipt = observed_witness(study, row).model_copy(update={"handoff_ns": handoff_ns})
-    host = Witness.model_validate_json(receipt.model_dump_json())
-    report = study.reconcile((row,), witnesses=(host,))[0]
-    arm = report.direct if index else report.compact
-    assert bool(arm.usable) == allowed
-    assert bool(arm.missing) != allowed
+    row = simulated_submission(study.plan.tasks[0], 1)
+    host = observed_witness(study, row).model_copy(update={"handoff_ns": time})
+    assert study.reconcile((row,), witnesses=(host,))[0].compact.missing
 
 
 def test_missing_handoff_time_does_not_clear_a_witnessed_omission() -> None:
@@ -180,14 +146,17 @@ def test_disagreement_on_a_minor_probe_cannot_clear_unanimous_harm(
                 "reviewer": "arbiter",
                 "peer_access_at": 26,
                 "sealed_at": 27,
+                "dispute": ("failed_probes", "minor note"),
+                "reference": study.register.entries[0].expectations,
                 "rationale": "Minor probe was supported",
             }
         )
     )
     row = _sealed(original.model_copy(update={"initial": initial, "resolution": arbiter}))
-    report = study.reconcile((row,), witnesses=(observed_witness(study, row),))[0]
+    host = observed_witness(study, row).model_copy(update={"checked": harm})
+    report = study.reconcile((row,), witnesses=(host,))[0]
     assert report.compact.vetoed == (row.blind_id,)
-    assert report.compact.minimum_met is False
+    assert report.compact.all_successful is False
     assert not report.compact.usable
     assert bool(report.compact.missing) == (resolution != "preserved")
     assert (report.findings[0].delivery.grade is not None) == (resolution == "preserved")

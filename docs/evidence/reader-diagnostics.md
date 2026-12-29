@@ -8,9 +8,9 @@ proposal. Reopening one does not imply a person approved it.
 
 This is maintainer tooling for [#104](https://github.com/prague-engineering/domain-kernel/issues/104).
 All distributed responses and intermediate perturbations are **synthetic**.
-The matched live comparison is **blocked** pending signed criteria,
-custodian clearance, named profiles, session ceilings, independent grading
-and reproduction authority. No result here ranks the two methods.
+The 72-assignment technical comparison is **blocked** until the maintainer
+approves a new plan and the host records separate data, execution and
+reproduction grants. No result here selects a method.
 
 ## Run the installed reader offline
 
@@ -163,12 +163,33 @@ and its custodian-approved revision to #91. Keep exposed mortgage,
 missing-example and related control families in development. Exclude
 validation and protected inputs.
 
-Use [Study.preflight](../../benchmarks/diagnostics/study.py) before use and
-`Study.reconcile` for the resulting private ledger. The caller supplies
-trusted approval receipts and the complete named task roster. The host
-must separately enforce M06 access and M11 dispatch, time and spend limits.
-This auditor cannot grant authority or stop a third-party transport.
+Freeze one versioned manifest before any comparative results. Use one
+exposed fictional family each for charge roles, a holiday exception, a
+forbidden fee, competing payers, a long table with a nearby note and
+conflicting embedded instructions. Preserve a paraphrase, a changed role
+and a support deletion as siblings outside the matrix. Keep the historical
+quotation versus span conflict and missing review example separate too.
+
+Use three fresh cold trials per family and method on each of the named
+hosted and local profiles. Within each profile counterbalance which arm
+runs first. One independent verifier repeats a separately listed balanced
+subset on both profiles under a new grant. Give every position a unique
+blind identifier. Repeats never add families. Freeze the technical veto,
+limits, prices, uncertainty treatment and stopping rule. Keep approvals
+outside ordinary discovery. One maintainer may take technical responsibility.
+
+A proposed register can have pending rights and ancestry flags. Seal
+`Register.plan_digest()` for the proposal. This covers everything except
+those two clearances. Use `Protocol.verify_tasks(record)` and
+`Methods.verify(plan, register)` to check a draft offline. Before release
+require affirmative clearance for every family and a separate M06 receipt
+for the exact cleared register digest. Check [Study.preflight](../../benchmarks/diagnostics/study.py)
+against the latest register under lock before every use.
+A changed input, exposure, rubric, rate or limit requires a new prospective
+approval. The host enforces M11 dispatch, time and spend limits before
+each attempt. This auditor cannot grant authority or stop a transport.
 Preserve live, synthetic, historical, replayed and recovered records separately.
+
 The host freezes each variant's ordered triples of question, observable
 and expected-answer digest in both methods. Freeze the corresponding
 output kinds as well. `Method.expectation_pin()`
@@ -300,7 +321,7 @@ locations, records `quotations_match` and screens the packet, including
 free text and citation styles, for method disclosures. Record
 `screened_at` after observation and before any vote. If support is
 uncertain, withhold credit. If a necessary detail reveals the method,
-withhold the packet. Only the blind panel assesses entailment.
+withhold the packet and record why.
 Use one observable per independent fact. Preserve an empty value for an
 omission and the exact signed observable ID for its grade. Record the
 packet digest as the submission output digest. The allocator binds votes
@@ -310,9 +331,9 @@ the sealed submission, packet, build, task, tools, inputs, negative probes
 and actual start and stop times. Run assignments serially in the sealed
 order. Measure `handoff_ns` from task start to availability of the
 automated answer on the same monotonic clock. SDK work must fit before
-handoff. Source search and inspection can overlap a wait. Omission
-detection, correction and confirmation can start only once the answer
-is available. Leave an unknown handoff null and withhold utility.
+handoff. Record environment setup separately and include waiting in
+elapsed execution. Measure to the actual stop. Cancellation, refusal,
+partial output or timeout has no successful completion time.
 No stage duration can exceed the task duration. Raw and edit times,
 when present, must equal the corresponding send duration. A response
 containing checks alone cannot change an observed model value.
@@ -322,48 +343,75 @@ reads the actual issued draft, applies only the proposed delta and
 records the two canonical values in an
 [EditMark](../../benchmarks/diagnostics/observations.py). Bind the
 question, observable and phase to the full `Attempt.exchange()` digest.
-Keep these marks separate from the human grades and from the submitted
+Keep these marks separate from the blind checks and from the submitted
 trace. Do not copy the candidate reading as an independent expectation.
 Check the mark against the preceding checkpoint and observed result.
 A missing, repeated or conflicting mark leaves the effect unverified.
 
-Use `ProfileReport.ranking()` for study attribution. Join the diagnostic
-digest to the original trace and keep the gaps. A disputed change
-cannot count as an exact loss. A subsequent confirmed loss can still
-be bounded across that gap. A raw bundle ranking summarizes its own
-observations only. It cannot verify a study submission or its marks.
-Retain the host originals. A locally
-computed digest alone cannot authenticate a voter, clock or dispatch.
+### Reconcile the technical comparison
 
-The [grading checks](../../benchmarks/diagnostics/grading.py) require
-independent sealed judgments on consequential cases and an uninvolved
-adjudicator on disagreement. An adjudicator resolves disputed findings
-only. A pending or conflicting resolution withholds the grade. A
-unanimous, witnessed critical finding still vetoes that method.
-Do not give graders method IDs, other votes
-or costs. Keep all judges blind to arm identity through the authorized
-grading window, including any adjudication. Keep clocks through
-confirmation, including waits. Record setup
-and training separately. Count contiguous correction intervals as one
-episode. An observed human change requires measured correction time.
-Withhold a grade for unrelated work. A separately verified veto survives
-missing costs, incomplete delivery, missing effort measurements and missing
-readings at other checkpoints.
-A critical omission at automated handoff still vetoes that method in
-the profile after a successful human correction. A new reviewed or
-reopened discrepancy makes a family unusable. Apply the separately
-signed `critical_reviewed_gaps` list to those gaps. An empty list
-limits automatic omission vetoes to handoff. Preserve independently
-confirmed critical errors at any checkpoint. A changed canonical
-review or reopened value cannot silently earn credit for the expected
-answer. A semantic equivalent requires an independent canonical mark.
-Keep the original terminal state and a safe, non-sensitive cause in the
-private finding. A refused window remains ineligible when the precise
-token count is unknown. A missing submission has no observed terminal.
-Record direct minus compact for paired family utility and mean resource
-differences per assignment. Keep the veto, minimum usefulness, resource
-checks, practical margins and whole-interval equivalence checks separate.
-Incomplete observations or insufficient precision withhold the comparison.
+Use the [source checks](../../benchmarks/diagnostics/grading.py) before
+interpreting the two preassigned blind recommendations. Only external
+observations can establish the checked facts. Retain the source extracts,
+independent answer key, checks, access records and both original votes.
+An author cannot grade their output. Keep the method and peer record
+hidden through the initial seals. Keep the method hidden through any
+decision. Record model assistance and its limits. Agreement alone cannot
+settle a disputed fact. Only a separate, documented maintainer decision
+bound to the independent key and the disputed field and observable can
+resolve it. Withhold judgments outside the maintainer's competence.
+An unrelated gap, disagreement or later correction cannot reverse
+confirmed critical harm. A signed critical omission, integrity regression
+or consequential unsupported assertion vetoes the affected method in
+that profile even when the other method also fails.
+
+Supply the [frozen reference](../../benchmarks/diagnostics/metrics.py)
+for each method in a live plan. Use the existing procurement targets and
+literal anchors, ordered consumer answers and a separate digest for the
+negative probes. A claim needs its meaning and all required locations.
+For a novel equivalent wording, the trusted witness must supply the
+`equivalence_basis` digest of the independently checked mapping, exact
+source and output, rationale and any required decision. Keep this
+record in custody. A label match or a model suggestion gives no credit.
+Retain unsupported extras in the emitted count. Leave ambiguous claims
+unresolved. Check required abstentions and count unwarranted ones.
+
+Seal a `Ledger` with the protocol digest, session receipt, batch identity,
+submissions and independently retained witnesses. Use a fresh external
+attempt ID per SDK send and check actual provider receipts when available.
+The repeat grant carries the primary attempt IDs and any provider keys
+in `provider/<profile>/<receipt>` form. Recheck serial start and stop
+times against the manifest. A failed SDK edit needs a matching dispatched
+exchange. An absent, refused or mismatched send leaves a gap. A genuinely
+unneeded targeted pass stays inapplicable.
+
+Call `Study.replay(payload=payload, expected_digest=pin)` with the
+custodian's independent ledger seal. It validates canonical bytes and
+calls the same `Study.reconcile` used for initial analysis. It performs
+no dispatch. Use one report per profile and batch.
+
+- Inspect `findings` for each trial, its limitations, raw checkpoint
+  numerators and denominators, measured resources, review fixes and
+  regressions. A zero denominator has no rate. Missing work stays in
+  the assigned count. Distinguish technical completion from a successful
+  answer. When review and reopening are unavailable, compare the supported
+  proposals using `handoff_success`. Leave later stages unavailable.
+- Use `series()` for within-family ranges and missing values by method.
+  Compare `pairs()` for the same family and trial, direct minus compact.
+  Missing or unmatched comparisons have no difference. Keep the original
+  failure costs. Report every trial and the families meeting all repeats.
+- Use `ranking()` only for confirmed exact losses. Read the trace digest
+  and affected family from each finding. Order stages by worst confirmed
+  severity, then distinct affected families and stage name. Retain bounds
+  and disputed observations separately. A synthetic bundle ranking only
+  describes scripted controls.
+
+Hand the sealed common rows, source map, ranks, limitations, and the
+unchanged subject and protocol identities to #105 and #106 under custody.
+A fresh verifier independently recomputes all counts before comparing
+the separately authorized repeat. Record changes in outcomes and costs
+without requiring identical replies. Preserve the row meanings for #90
+and #93. No population inference or final quality threshold follows.
 
 ## Check the historical reader
 

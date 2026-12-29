@@ -6,7 +6,7 @@ from typing import Annotated, Literal, Self
 
 from pydantic import BeforeValidator, PositiveInt, ValidationInfo, model_validator
 
-from benchmarks.diagnostics.trace import Artifact, Stage, Text
+from benchmarks.diagnostics.trace import Artifact, Digest, Stage, Text
 from benchmarks.procurement_score import Blind, Proposal
 
 type Kind = Literal["concept", "relationship", "rule", "clarification"]
@@ -39,6 +39,7 @@ class Link(Artifact):
     quote: Text
     kind: Kind
     position: PositiveInt
+    equivalence_basis: Digest | None = None
 
 
 def _neutral(item: Proposal, names: dict[str, str]) -> Proposal:
@@ -201,7 +202,12 @@ class Outputs(Artifact):
         )
 
     def coverage(
-        self, *, handoff: Stage, links: tuple[Link, ...], kinds: dict[tuple[str, str], Kind]
+        self,
+        *,
+        handoff: Stage,
+        links: tuple[Link, ...],
+        kinds: dict[tuple[str, str], Kind],
+        proposal_only: bool = False,
     ) -> bool:
         """Require complete review of every proposal, rule and clarification for credit."""
         if any(kinds.get((link.question, link.observable)) != link.kind for link in links):
@@ -211,9 +217,13 @@ class Outputs(Artifact):
             (Stage.REVIEWED, self.reviewed),
             (Stage.REOPENED, self.reopened),
         ):
+            if proposal_only and stage != handoff and view is None:
+                continue
             if view is None or not view.grounded():
                 return False
             selected = [link for link in links if link.stage == stage]
             if {(link.kind, link.position) for link in selected} != view.targets().keys():
                 return False
+        if proposal_only and self.reviewed is None and self.reopened is None:
+            return True
         return self.reviewed is not None and self.reviewed.same_model(self.reopened)

@@ -10,11 +10,13 @@ from typing import Literal, override
 
 from pydantic import BaseModel, Field
 
+from benchmarks.diagnostics.observations import inspect_trace, receipts
 from benchmarks.diagnostics.protocol import Limits, Profile
 from benchmarks.diagnostics.recording import Conditions, Recorder, Specification, Work, envelope
 from benchmarks.diagnostics.trace import (
     Arm,
     Artifact,
+    Defect,
     Key,
     Reading,
     Stage,
@@ -339,6 +341,26 @@ class Result(Artifact):
     trace: Trace
     terminal: RecordedBlind | None
     contract: tuple[Specification, ...]
+
+    def losses(self) -> tuple[Defect, ...]:
+        """Recover the two scripted failed reviews only with their actual exchange."""
+        sends = receipts(self.work)
+        failed = sends.get(Stage.AUTOMATED)
+        if (
+            self.work.transport_identities != tuple(a.identity for a in self.work.attempts)
+            or self.work.terminal != "incomplete"
+            or not failed
+            or failed is not self.work.attempts[-1]
+            or not any(r.stage == Stage.AUTOMATED and r.state == "failed" for r in self.trace.rows)
+        ):
+            return self.trace.defects()
+        return inspect_trace(
+            self.trace,
+            sends=sends,
+            edits=(),
+            duration_ns=self.work.elapsed_ns,
+            rejected=failed.exchange(),
+        ).losses
 
 
 def _mark(
