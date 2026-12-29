@@ -21,6 +21,7 @@ from benchmarks.diagnostics.trace import (
     Trace,
     fingerprint,
 )
+from benchmarks.diagnostics.views import RecordedBlind
 from benchmarks.procurement_data import Packet, Question, Source
 from benchmarks.procurement_run import DirectDraft, run_packet
 from benchmarks.procurement_score import Blind
@@ -336,7 +337,7 @@ class Result(Artifact):
 
     work: Work
     trace: Trace
-    terminal: Blind | None
+    terminal: RecordedBlind | None
     contract: tuple[Specification, ...]
 
 
@@ -370,7 +371,7 @@ def _first(work: Work, readings: dict[Stage, Reading]) -> None:
                 )
             )
         else:
-            direct = DirectDraft.model_validate_json(raw)
+            direct = DirectDraft.model_validate_json(raw, strict=True)
             values = tuple(sorted(f"{c.id}={c.meaning}" for c in direct.proposals))
             cited = tuple(
                 sorted(

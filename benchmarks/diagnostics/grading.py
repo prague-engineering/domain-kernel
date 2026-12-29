@@ -77,6 +77,14 @@ class Clock(Artifact):
             for i, (activity, _, _) in enumerate(self.intervals)
         )
 
+    def after_handoff(self, handoff_ns: int) -> bool:
+        """Source work can overlap SDK work. An answer must exist before acting on it."""
+        return all(
+            start * 1_000_000_000 >= handoff_ns
+            for activity, start, _ in self.intervals
+            if activity in ("omission", "correction", "confirmation")
+        )
+
     def within(self, rule: Rule) -> bool:
         """Apply inclusive limits for each task, including manual work."""
         return (
@@ -98,6 +106,19 @@ class Assessment(Artifact):
     reviewed_gaps: tuple[Text, ...]
     failed_probes: tuple[Text, ...]
     unsupported: tuple[Text, ...]
+
+    def common(self, other: Self) -> Self:
+        """Keep agreed findings independently of any remaining disagreement."""
+        return type(self)(
+            omitted=tuple(x for x in self.omitted if x in other.omitted),
+            critical=tuple(x for x in self.critical if x in other.critical),
+            reviewed_gaps=tuple(x for x in self.reviewed_gaps if x in other.reviewed_gaps),
+            failed_probes=tuple(x for x in self.failed_probes if x in other.failed_probes),
+            unsupported=tuple(x for x in self.unsupported if x in other.unsupported),
+            integrity_regression=self.integrity_regression and other.integrity_regression,
+            unsupported_consequential=self.unsupported_consequential
+            and other.unsupported_consequential,
+        )
 
     def veto(self, rule: Rule) -> bool:
         """Evaluate confirmed handoff omissions and later gaps at their own signed checkpoints."""
@@ -127,6 +148,13 @@ class Vote(Artifact):
     assessment: Assessment
     rationale: Text
 
+    def check_seal(self, expires_at: int) -> None:
+        """Check each judgment against the authorized blind window."""
+        if self.arm_access_at is not None and self.arm_access_at < expires_at:
+            raise ValueError("Arm identity exposed during study")
+        if self.sealed_at >= expires_at:
+            raise ValueError("Judgment outside authorized window")
+
 
 class Panel(Artifact):
     """Allocation and access records held outside the anonymous scoring packet."""
@@ -138,17 +166,12 @@ class Panel(Artifact):
     consequential: bool
     ambiguous: bool
 
-    def resolve(
-        self, *, initial: tuple[Vote, ...], resolution: Vote | None = None, after: int = 0
-    ) -> Assessment:
-        """Withhold any unresolved or unblinded conclusion. Keep both initial records."""
+    def consensus(self, *, initial: tuple[Vote, ...], after: int = 0) -> Assessment:
+        """Authenticate the initial panel before retaining any shared findings."""
         required = 2 if self.consequential or self.ambiguous else 1
         if not self.authors or len(initial) != required:
             raise ValueError("Incomplete independent grades")
         last_seal = max(v.sealed_at for v in initial)
-        final_seal = max(last_seal, resolution.sealed_at) if resolution else last_seal
-        if any(v.arm_access_at is not None and v.arm_access_at <= final_seal for v in initial):
-            raise ValueError("Require independent blind review through the last seal")
         involved = {author.strip().casefold() for author in self.authors}
         for vote in initial:
             if vote.sealed_at <= after:
@@ -156,6 +179,17 @@ class Panel(Artifact):
             self._verify(vote, involved)
             if vote.peer_access_at is not None and vote.peer_access_at <= last_seal:
                 raise ValueError("Prior access to a peer grade")
+        return initial[0].assessment.common(initial[-1].assessment)
+
+    def resolve(
+        self, *, initial: tuple[Vote, ...], resolution: Vote | None = None, after: int = 0
+    ) -> Assessment:
+        """Resolve disputed findings only. Keep both initial records."""
+        agreed = self.consensus(initial=initial, after=after)
+        last_seal = max(v.sealed_at for v in initial)
+        final_seal = max(last_seal, resolution.sealed_at) if resolution else last_seal
+        if any(v.arm_access_at is not None and v.arm_access_at <= final_seal for v in initial):
+            raise ValueError("Require independent blind review through the last seal")
         first = initial[0].assessment
         if all(v.assessment == first for v in initial):
             if resolution:
@@ -163,12 +197,16 @@ class Panel(Artifact):
             return first
         if resolution is None:
             raise ValueError("Withhold pending adjudication")
+        involved = {name.strip().casefold() for name in self.authors}
+        involved.update(v.reviewer.strip().casefold() for v in initial)
         self._verify(resolution, involved)
         if (
             resolution.peer_access_at is None
             or not last_seal < resolution.peer_access_at <= resolution.sealed_at
         ):
             raise ValueError("Adjudicate after independent sealing")
+        if agreed.common(resolution.assessment) != agreed:
+            raise ValueError("Cannot retract agreed findings during adjudication")
         return resolution.assessment
 
     def _verify(self, vote: Vote, involved: set[str]) -> None:
@@ -194,6 +232,7 @@ class Delivery(Artifact):
     complete: bool
     cost_micro_usd: NonNegativeInt | None
     failed: bool = False
+    confirmed_harm: bool = False
 
     def usable(self, rule: Rule) -> bool:
         """Require complete reviewed support, consumer answers and a measured clock."""
@@ -203,6 +242,7 @@ class Delivery(Artifact):
             and self.clock
             and self.clock.within(rule)
             and self.grade
+            and not self.confirmed_harm
             and not self.grade.veto(rule)
             and not self.grade.reviewed_gaps
             and not self.grade.failed_probes
@@ -242,7 +282,11 @@ class Summary(Artifact):
             or clock.completion_s is None
             or by_id[key].cost_micro_usd is None
         )
-        vetoed = tuple(row.blind_id for row in results if row.grade and row.grade.veto(rule))
+        vetoed = tuple(
+            row.blind_id
+            for row in results
+            if row.confirmed_harm or (row.grade and row.grade.veto(rule))
+        )
         families = set(assigned.values())
         usable = tuple(
             sorted(

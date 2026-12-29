@@ -5,9 +5,8 @@ from typing import TYPE_CHECKING, Literal, override
 
 from benchmarks.diagnostics.recording import Attempt, Work, envelope, request_digest
 from benchmarks.diagnostics.trace import Arm, Artifact, Digest, Stage, Trace, fingerprint
-from benchmarks.diagnostics.views import Kind, Link, Outputs, View
+from benchmarks.diagnostics.views import Kind, Link, Outputs, RecordedBlind, View
 from benchmarks.procurement_run import DirectDraft, run_packet
-from benchmarks.procurement_score import Blind
 from domain_kernel import ModelGateway, ModelRequest, ModelResponse
 from domain_kernel.discovery.application.errors.dispatch_denied_error import DispatchDeniedError
 from domain_kernel.discovery.application.errors.inference_error import InferenceError
@@ -34,11 +33,11 @@ def _raw(work: Work) -> dict[tuple[Kind, int], str]:
         ),
         None,
     )
-    if first is None or not first.raw or not first.structured():
+    if first is None or first.spec.stage != first.stage or not first.raw or not first.structured():
         return {}
     result: dict[tuple[Kind, int], str] = {}
-    if first.spec.stage == "procurement_direct":
-        direct = DirectDraft.model_validate_json(first.raw)
+    if first.stage == "procurement_direct":
+        direct = DirectDraft.model_validate_json(first.raw, strict=True)
         for i, proposal in enumerate(direct.proposals, 1):
             result[(proposal.kind, i)] = proposal.meaning
         questions = tuple(direct.clarifications)
@@ -61,7 +60,7 @@ class Reconstruction(Artifact):
     arm: Arm
     exchanges: tuple[Digest, ...]
     complete: bool
-    terminal: Blind
+    terminal: RecordedBlind
 
     def matches(self, work: Work) -> bool:
         """Check dynamic review drafts and gaps as well as static prompt material."""

@@ -7,7 +7,7 @@ import pytest
 from benchmarks.diagnostics.controls import EXPECTED, control, controls
 from benchmarks.diagnostics.trace import Bundle, Defect, Stage, Trace, losses
 
-PIN = "b415fc3fc559183f429b8fd944268acf6fb06923f61f6feceed422283908ef05"
+PIN = "5c3b070f3c5672467c538e0e5a1dda428d0b133eedecba04ebe7f09e650674cd"
 
 
 def test_missing_selection_bounds_loss_and_keeps_adjacent_damage() -> None:
@@ -58,6 +58,14 @@ def test_sealed_positive_and_adverse_replay() -> None:
     assert {count for _, count in reopened.ranking()} == {1}
     with pytest.raises(ValueError, match="Changed"):
         _ = Bundle.replay(payload=payload + b" ", expected_digest=PIN)
+
+
+def test_terminal_results_cannot_be_relabelled_as_first() -> None:
+    trace = controls().traces[0]
+    text = trace.model_dump_json()
+    assert text.count('"phase":"terminal"') == len((Stage.ADMITTED, Stage.RECONCILED))
+    with pytest.raises(ValueError, match="inventory"):
+        _ = Trace.model_validate_json(text.replace('"phase":"terminal"', '"phase":"first"', 1))
 
 
 def test_missing_first_pass_cannot_be_exempted() -> None:

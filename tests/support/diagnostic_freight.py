@@ -180,10 +180,12 @@ def check_freight_veto(*, study: Study, work: Work, original: Blind, proof: Reco
     host = witness.model_copy(
         update={
             "plan": study.plan.digest(),
+            "handoff_ns": None,
             "effective_limits": PROFILE.limits,
             "inputs": study.register.entries[0].inputs,
             "reconstruction": proof,
             "links": links,
+            "edits": (),
             "submission": row.digest(),
             "packet": row.output_digest,
         }

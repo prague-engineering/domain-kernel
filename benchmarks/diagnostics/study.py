@@ -4,7 +4,7 @@ import json
 from dataclasses import dataclass
 from typing import Literal, Self
 
-from pydantic import PositiveInt
+from pydantic import NonNegativeInt, PositiveInt
 
 from benchmarks.diagnostics.grading import (
     Assessment,
@@ -16,6 +16,7 @@ from benchmarks.diagnostics.grading import (
     active_seconds,
     paired_interval,
 )
+from benchmarks.diagnostics.observations import Diagnostic, EditMark, inspect_trace, receipts
 from benchmarks.diagnostics.parity import Material, repair_questions
 from benchmarks.diagnostics.protocol import (
     Approval,
@@ -28,7 +29,7 @@ from benchmarks.diagnostics.protocol import (
     Task,
 )
 from benchmarks.diagnostics.reconstruction import Reconstruction
-from benchmarks.diagnostics.recording import Attempt, Conditions, Specification, Terminal, Work
+from benchmarks.diagnostics.recording import Conditions, Specification, Terminal, Work
 from benchmarks.diagnostics.trace import (
     Arm,
     Artifact,
@@ -38,6 +39,7 @@ from benchmarks.diagnostics.trace import (
     Text,
     Trace,
     fingerprint,
+    rank,
 )
 from benchmarks.diagnostics.views import Kind, Link, Outputs
 
@@ -116,12 +118,15 @@ class Submission(Artifact):
     initial: tuple[Vote, ...]
     resolution: Vote | None
 
+    def _answers(self) -> tuple[Answer, ...]:
+        return tuple(Answer.from_trace(t) for t in self.traces)
+
     def packet(self) -> BlindPacket:
         """Project the original, corrected and reopened answers for blind review."""
         return BlindPacket(
             blind_id=self.blind_id,
-            answers=tuple(Answer.from_trace(t) for t in self.traces),
-            outputs=self.outputs,
+            answers=self._answers(),
+            outputs=self.outputs.for_grading(),
         )
 
     def measurement_issues(self, conditions: Conditions) -> tuple[str, ...]:
@@ -151,17 +156,38 @@ class Submission(Artifact):
             answer.handoff is not None
             and answer.reviewed is not None
             and answer.handoff != answer.reviewed
-            for answer in self.packet().answers
+            for answer in self._answers()
         )
 
-    def verify_assessment(self, grade: Assessment, rule: Rule) -> None:
-        """Missing required answers must agree with the confirmed, signed labels."""
-        answers = self.packet().answers
-        omitted = {
+    def _omissions(self, answers: tuple[Answer, ...]) -> set[str]:
+        return {
             a.observable
             for a, t in zip(answers, self.traces, strict=True)
             if t.expected and a.handoff == ()
         }
+
+    def agreed_harm(
+        self, agreed: Assessment, rule: Rule, conflicts: frozenset[tuple[str, Stage]]
+    ) -> bool:
+        """Count only independently confirmed and applicable shared labels."""
+        answers = self._answers()
+        handoff = Stage.RECONCILED if self.work.arm == "open" else Stage.NORMALIZED
+        omitted = self._omissions(answers) - {name for name, stage in conflicts if stage == handoff}
+        names = {a.observable for a in answers} - {
+            name for name, stage in conflicts if stage != handoff
+        }
+        return agreed.model_copy(
+            update={
+                "omitted": tuple(x for x in agreed.omitted if x in omitted),
+                "reviewed_gaps": tuple(x for x in agreed.reviewed_gaps if x in names),
+                "critical": tuple(x for x in agreed.critical if x in rule.critical_errors),
+            }
+        ).veto(rule)
+
+    def verify_assessment(self, grade: Assessment, rule: Rule) -> None:
+        """Missing required answers must agree with the confirmed, signed labels."""
+        answers = self._answers()
+        omitted = self._omissions(answers)
         gaps = {
             a.observable
             for a, t in zip(answers, self.traces, strict=True)
@@ -175,14 +201,6 @@ class Submission(Artifact):
             or not gaps <= set(grade.reviewed_gaps) <= names
         ):
             raise ValueError("Unrecognized or contradictory judgment")
-
-    def check_seals(self, expires_at: int) -> None:
-        """Reject a judgment made after the session closed."""
-        votes = (*self.initial, self.resolution) if self.resolution else self.initial
-        if any(v.arm_access_at is not None and v.arm_access_at < expires_at for v in votes):
-            raise ValueError("Arm identity exposed during study")
-        if any(v.sealed_at >= expires_at for v in votes):
-            raise ValueError("Judgment outside authorized window")
 
     def evidence_digest(self) -> str:
         """Private commitment to the exact artifact issued for grading, before votes."""
@@ -200,9 +218,13 @@ class Witness(Artifact):
     negative_probes: Digest
     reconstruction: Reconstruction | None
     links: tuple[Link, ...]
+    edits: tuple[EditMark, ...]
     effective_limits: Limits
     started_at: PositiveInt
     stopped_at: PositiveInt
+    handoff_ns: NonNegativeInt | None
+    screened_at: PositiveInt | None
+    quotations_match: bool | None
     task_and_tools: Digest
     packet: Digest
     submission: Digest
@@ -229,18 +251,19 @@ class Witness(Artifact):
             < authority.expires_at
         )
 
-    def contradicts(self, submission: Submission) -> bool:
+    def conflicts(self, submission: Submission) -> frozenset[tuple[str, Stage]]:
         """A simultaneous positive mark cannot confirm absence at the same checkpoint."""
         marked = {(link.question, link.observable, link.stage) for link in self.links}
         handoff = Stage.RECONCILED if submission.work.arm == "open" else Stage.NORMALIZED
-        return any(
-            row.stage in (handoff, Stage.REVIEWED, Stage.REOPENED)
+        return frozenset(
+            (t.key.observable, row.stage)
+            for t in submission.traces
+            for row in t.rows
+            if row.stage in (handoff, Stage.REVIEWED, Stage.REOPENED)
             and row.state == "observed"
             and row.reading
             and not row.reading.value
             and (t.key.question, t.key.observable, row.stage) in marked
-            for t in submission.traces
-            for row in t.rows
         )
 
     def covers(self, submission: Submission, method: Method) -> bool:
@@ -263,6 +286,19 @@ class Witness(Artifact):
             )
         )
 
+    def diagnostics(self, submission: Submission) -> tuple[Diagnostic, ...]:
+        """Only for exchanges already attributed to this independently verified subject."""
+        sends = receipts(submission.work)
+        return tuple(
+            inspect_trace(
+                t,
+                sends=sends,
+                edits=self.edits,
+                duration_ns=(self.stopped_at - self.started_at) * 1_000_000_000,
+            )
+            for t in submission.traces
+        )
+
     def measurement_issues(self, submission: Submission) -> tuple[str, ...]:
         """Do not erase a verified critical finding when work telemetry is incomplete."""
         reasons: list[str] = []
@@ -273,6 +309,23 @@ class Witness(Artifact):
             or submission.work.elapsed_ns > duration * 1_000_000_000
         ):
             reasons.append("unverified task duration")
+        if (
+            self.handoff_ns is None
+            or not submission.work.elapsed_ns <= self.handoff_ns <= duration * 1_000_000_000
+            or submission.clock is None
+            or not submission.clock.after_handoff(self.handoff_ns)
+        ):
+            reasons.append("unverified handoff timing")
+        if any(
+            row.reading is not None
+            and row.reading.elapsed_ns is not None
+            and row.reading.elapsed_ns > duration * 1_000_000_000
+            for trace in submission.traces
+            for row in trace.rows
+        ):
+            reasons.append("stage exceeds task duration")
+        if self.quotations_match is not True:
+            reasons.append("unverified literal quotations")
         if self.effective_limits != submission.work.conditions.profile.limits:
             reasons.append("unverified effective limits")
         if self.reconstruction and not self.reconstruction.complete:
@@ -287,6 +340,7 @@ class Finding(Artifact):
     terminal: Terminal | None
     reason: Text
     limitations: tuple[Text, ...]
+    diagnostics: tuple[Diagnostic, ...] = ()
 
 
 class Criteria(Artifact):
@@ -349,6 +403,18 @@ class ProfileReport(Artifact):
     interval: tuple[float, float] | None
     criteria: Criteria | None
     limitations: tuple[Text, ...]
+
+    def ranking(self) -> tuple[tuple[str, int], ...]:
+        """Rank only independently reconciled defects in this profile."""
+        return rank(
+            {
+                (finding.delivery.family, loss.by)
+                for finding in self.findings
+                for observation in finding.diagnostics
+                for loss in observation.losses
+                if loss.exact
+            }
+        )
 
     @classmethod
     def from_rows(
@@ -583,14 +649,24 @@ class Study:
         attributable = not reasons
         if len(submission.traces) != len(method.probes):
             reasons.append("incomplete observable roster")
-        covered = receipt is not None and receipt.covers(submission, method)
+        covered = attributable and receipt is not None and receipt.covers(submission, method)
         if not covered:
             reasons.append("unverified or uncovered model output")
-        reasons.extend(self._limitations(submission, receipt, conditions, ordered=ordered))
+        diagnostics = receipt.diagnostics(submission) if covered and receipt else ()
+        reasons.extend(
+            self._limitations(
+                submission, receipt, conditions, ordered=ordered, diagnostics=diagnostics
+            )
+        )
         grade = None
+        confirmed_harm = False
         if attributable and receipt:
             try:
-                grade = self._grade(task, item, submission, receipt, covered=covered)
+                panel = self._panel(task, item, submission, receipt)
+                agreed = panel.consensus(initial=submission.initial, after=submission.observed_at)
+                conflicts = receipt.conflicts(submission)
+                confirmed_harm = submission.agreed_harm(agreed, self.plan.rule, conflicts)
+                grade = self._grade(panel, submission, covered=covered, conflicts=conflicts)
             except ValueError:
                 reasons.append("unresolved judgment")
         return Finding(
@@ -598,6 +674,7 @@ class Study:
                 blind_id=task.blind_id,
                 family=item.family,
                 grade=grade,
+                confirmed_harm=confirmed_harm,
                 clock=submission.clock,
                 complete=not reasons,
                 failed=work.terminal in {"failed", "incomplete", "ineligible"}
@@ -610,6 +687,7 @@ class Study:
             ),
             terminal=work.terminal,
             reason=work.reason,
+            diagnostics=diagnostics,
             limitations=tuple(reasons),
         )
 
@@ -656,9 +734,12 @@ class Study:
         conditions: Conditions,
         *,
         ordered: bool,
+        diagnostics: tuple[Diagnostic, ...],
     ) -> tuple[str, ...]:
         """Retain incomplete runs without losing independently witnessed harm."""
         issues = list(submission.measurement_issues(conditions))
+        if any(d.gaps for d in diagnostics) and "incomplete observations" not in issues:
+            issues.append("unverified observations")
         if not recorded_path(work=submission.work, traces=submission.traces):
             issues.append("missing installed path or unmatched repair")
         if receipt:
@@ -667,12 +748,16 @@ class Study:
             issues.append("out of order or overlapping assignments")
         return tuple(issues)
 
-    def _grade(
-        self, task: Task, item: Fixture, submission: Submission, receipt: Witness, *, covered: bool
-    ) -> Assessment | None:
-        if receipt.contradicts(submission):
-            raise ValueError("Conflicting observation and witness")
-        panel = Panel(
+    def _panel(self, task: Task, item: Fixture, submission: Submission, receipt: Witness) -> Panel:
+        if (
+            receipt.screened_at is None
+            or receipt.screened_at <= submission.observed_at
+            or any(v.sealed_at <= receipt.screened_at for v in submission.initial)
+        ):
+            raise ValueError("Missing or late blinding screen")
+        for vote in submission.initial:
+            vote.check_seal(self.authority.expires_at)
+        return Panel(
             blind_id=task.blind_id,
             output_digest=submission.evidence_digest(),
             authors=(task.reviewer, *self.register.exposed(item.family)),
@@ -680,7 +765,19 @@ class Study:
             consequential=True,
             ambiguous=False,
         )
-        submission.check_seals(self.authority.expires_at)
+
+    def _grade(
+        self,
+        panel: Panel,
+        submission: Submission,
+        *,
+        covered: bool,
+        conflicts: frozenset[tuple[str, Stage]],
+    ) -> Assessment | None:
+        if conflicts:
+            raise ValueError("Conflicting observation and witness")
+        if submission.resolution:
+            submission.resolution.check_seal(self.authority.expires_at)
         grade = panel.resolve(
             initial=submission.initial,
             resolution=submission.resolution,
@@ -733,21 +830,28 @@ def _provider(stage: str) -> str:
 
 def _receipts_match(work: Work, traces: tuple[Trace, ...]) -> bool:
     """Bind the first draft and each applicable edit to its own SDK send."""
-    logical = {
-        "schema-compact-draft": Stage.RAW,
-        "procurement_direct": Stage.RAW,
-        "whole-graph": Stage.AUTOMATED,
-        "targeted": Stage.REPAIR,
+    sends = receipts(work)
+    unchanged = {
+        stage
+        for stage, send in sends.items()
+        if stage in (Stage.AUTOMATED, Stage.REPAIR) and send.empty_edit()
     }
-    receipts: dict[Stage, Attempt] = {}
-    for send in work.attempts:
-        if send.stage in logical:
-            _ = receipts.setdefault(logical[send.stage], send)
-    return all(
+    return all(_unchanged(trace, unchanged) for trace in traces) and all(
         row.reading is not None
-        and row.reading.receipt == receipts[row.stage].identity
-        and (row.state == "failed" or receipts[row.stage].structured())
+        and row.reading.receipt == sends[row.stage].identity
+        and row.reading.elapsed_ns in (None, sends[row.stage].elapsed_ns)
+        and (row.state == "failed" or sends[row.stage].structured())
         for trace in traces
         for row in trace.rows
-        if row.stage in receipts and row.state != "not applicable"
+        if row.stage in sends and row.state != "not applicable"
+    )
+
+
+def _unchanged(trace: Trace, stages: set[Stage]) -> bool:
+    """Reject an invented loss or recovery attributed to a checks-only response."""
+    observed = {r.stage: r.reading.value for r in trace.rows if r.state == "observed" and r.reading}
+    return all(
+        observed[stage] == observed[prior]
+        for stage, prior in ((Stage.AUTOMATED, Stage.NORMALIZED), (Stage.REPAIR, Stage.AUTOMATED))
+        if stage in stages and stage in observed and prior in observed
     )

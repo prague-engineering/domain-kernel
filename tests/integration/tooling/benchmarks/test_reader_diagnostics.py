@@ -9,6 +9,7 @@ import pytest
 from pydantic import JsonValue, TypeAdapter
 
 from benchmarks.diagnostics.freight import DIRECT, DRAFT, ISSUED, PARSED, REVIEW, exercise, packet
+from benchmarks.diagnostics.observations import EditMark, inspect_trace, receipts
 from benchmarks.diagnostics.parity import Material, Passage, Question, Role
 from benchmarks.diagnostics.reconstruction import reconstruct
 from benchmarks.diagnostics.recording import Specification
@@ -19,7 +20,7 @@ from benchmarks.procurement_run import DirectDraft
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from benchmarks.diagnostics.freight import Mode
+    from benchmarks.diagnostics.freight import Mode, Result
     from benchmarks.diagnostics.trace import Arm
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
@@ -87,6 +88,21 @@ async def test_two_installed_paths_and_reopened_result(tmp_path: Path) -> None:
         }
         assert all(p.evidence for p in result.terminal.proposals)
         assert all("negative_probes" not in a.request_bytes for a in work.attempts)
+    assert compact.terminal
+    assert direct.terminal
+    proposals = View.from_blind(compact.terminal)
+    controls = View.from_blind(direct.terminal)
+    # Give both arms identical qualifications to isolate the actual quote rendering cue.
+    aligned = controls.model_copy(
+        update={
+            "proposals": tuple(
+                p.model_copy(update={"conditions": q.conditions})
+                for p, q in zip(controls.proposals, proposals.proposals, strict=True)
+            )
+        }
+    )
+    assert not aligned.same_model(proposals)
+    assert aligned.for_grading().same_model(proposals.for_grading())
     phases = {row.stage: row for row in direct.trace.rows}
     assert phases[Stage.AUTOMATED].state == phases[Stage.REPAIR].state == "not applicable"
     assert phases[Stage.REVIEWED].state == "unobserved"
@@ -117,9 +133,14 @@ async def test_observe_first_and_terminal_independently(
     assert loss.exact
     rows = {row.stage: row for row in result.trace.rows}
     assert rows[Stage.RAW].outcome == ("changed" if mode in {"reversed", "conflated"} else "ok")
+    assert rows[Stage.RAW].phase == rows[Stage.NORMALIZED].phase == "first"
+    assert rows[Stage.ADMITTED].phase == rows[Stage.RECONCILED].phase == "terminal"
     assert rows[Stage.REOPENED].outcome == reopened
     assert (rows[Stage.AUTOMATED].state == "failed") == (mode in {"rejected", "bad-review"})
     assert (result.work.terminal == "incomplete") == (mode in {"rejected", "bad-review"})
+
+    if mode in ("targeted", "worsened"):
+        _check_edit_marks(result)
 
     if mode == "conflated":
         first, check = result.work.attempts
@@ -336,3 +357,38 @@ async def test_real_direct_rebuild_exposes_extra_charges_unanchored_claims_and_q
         else:
             assert not neutral.grounded()
     assert len(digests) == len(alterations) + 1
+
+
+def _check_edit_marks(result: Result) -> None:
+    (loss,) = result.trace.defects()
+    before = ("estimate=Freight estimate USD 80", "final=Final freight charge USD 95")
+    swapped = ("estimate=Final freight charge USD 95", "final=Freight estimate USD 80")
+    sends = receipts(result.work)
+    marks = tuple(
+        EditMark(
+            question="charges",
+            observable="charge roles",
+            stage=stage,
+            exchange=sends[stage].exchange(),
+            before=before,
+            proposed=swapped if stage.value == loss.by else before,
+        )
+        for stage in (Stage.AUTOMATED, Stage.REPAIR)
+        if stage in sends
+    )
+    verified = inspect_trace(
+        result.trace, sends=sends, edits=marks, duration_ns=result.work.elapsed_ns
+    )
+    assert verified.losses == (loss,)
+    for altered in (
+        marks[:-1],
+        (*marks[:-1], marks[-1].model_copy(update={"proposed": before})),
+    ):
+        disputed = inspect_trace(
+            result.trace, sends=sends, edits=altered, duration_ns=result.work.elapsed_ns
+        )
+        assert marks[-1].stage in disputed.gaps
+        (bounded,) = disputed.losses
+        assert not bounded.exact
+        assert bounded.by == "reconciled"
+        assert bounded.after == ("automated" if loss.by == "repair" else "normalized")

@@ -71,7 +71,7 @@ def _subject() -> str:
 class Freeze(Artifact):
     """This manifest contains synthetic assignments only and grants no live authority."""
 
-    version: Literal["synthetic.freight.v3"] = "synthetic.freight.v3"
+    version: Literal["synthetic.freight.v4"] = "synthetic.freight.v4"
     subject: Digest
     source: Digest
     parser: Digest

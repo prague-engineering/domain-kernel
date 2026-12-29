@@ -241,6 +241,18 @@ class Attempt(Artifact):
         )
         return fingerprint(json.dumps(values, separators=(",", ":")).encode())
 
+    def empty_edit(self) -> bool:
+        """A successful checks-only return cannot itself change the proposed model."""
+        if self.spec.stage != "schema-compact-repair" or self.status != "returned":
+            return False
+        try:
+            repair = _SpanRepair.model_validate_json(self.raw or "")
+        except ValueError:
+            return False
+        return not (
+            repair.drop or repair.upsert.entries() or repair.label_edits or repair.label_flags
+        )
+
     def structured(self) -> bool:
         """Use the installed reader's structural contracts without rerunning inference."""
         if self.status != "returned" or not self.raw:
@@ -264,7 +276,7 @@ class Attempt(Artifact):
                 case "schema-compact-repair":
                     _ = _SpanRepair.model_validate_json(self.raw)
                 case "procurement_direct":
-                    direct = DirectDraft.model_validate_json(self.raw)
+                    direct = DirectDraft.model_validate_json(self.raw, strict=True)
                     if len(direct.proposals) + len(direct.clarifications) > REVIEW_CAP or len(
                         {p.id for p in direct.proposals}
                     ) != len(direct.proposals):

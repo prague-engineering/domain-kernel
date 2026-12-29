@@ -3,6 +3,7 @@
 import json
 
 from benchmarks.diagnostics.grading import Assessment, Clock, Vote
+from benchmarks.diagnostics.observations import EditMark
 from benchmarks.diagnostics.parity import Material, Passage, Question, Role
 from benchmarks.diagnostics.protocol import Task
 from benchmarks.diagnostics.reconstruction import Reconstruction
@@ -371,7 +372,7 @@ def simulated_submission(
     clock = Clock(
         setup_s=0,
         training_s=0,
-        intervals=(("correction", 0, 3), ("confirmation", 3, 4)),
+        intervals=(("waiting", 0, 1), ("correction", 1, 3), ("confirmation", 3, 4)),
         end="confirmed",
         stop_s=4,
     )
@@ -470,9 +471,25 @@ def observed_witness(study: Study, row: Submission) -> Witness:
     return Witness(
         reconstruction=_reference(task, targeted=targeted, missing=missing),
         links=_links(task, row, missing),
+        edits=tuple(
+            EditMark(
+                question="question",
+                observable=label,
+                stage=Stage.AUTOMATED if a.stage == "whole-graph" else Stage.REPAIR,
+                exchange=a.exchange(),
+                before=() if label == missing else (value,),
+                proposed=() if label == missing else (value,),
+            )
+            for label, value in FACTS.items()
+            for a in _sends(task, targeted=targeted, missing=missing)
+            if a.stage in ("whole-graph", "targeted")
+        ),
         blind_id=row.blind_id,
         plan=study.plan.digest(),
         started_at=4 * row.work.conditions.order,
+        handoff_ns=1_000_000_000,
+        screened_at=23,
+        quotations_match=True,
         stopped_at=4 * row.work.conditions.order + 4,
         effective_limits=row.work.conditions.profile.limits,
         task_and_tools=PIN,

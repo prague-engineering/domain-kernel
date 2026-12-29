@@ -48,7 +48,7 @@ The wheel built for this control had SHA-256
 `25e095a803081fb1a500533c9a67d3cd94924d46c5abe6d8f890892869033786`.
 Requalify changed builds, captures, schemas and prompts before a comparison.
 
-Read `frozen.json` before `series.json` in each `synthetic.freight.v3` capture. The latter preserves every attempt
+Read `frozen.json` before `series.json` in each `synthetic.freight.v4` capture. The latter preserves every attempt
 including raw text, the actual serialized SDK request, elapsed nanoseconds,
 nullable usage and final blind proposal. Generated IDs and clocks vary.
 Keep this directory private. A missing seal means capture did not finish.
@@ -96,7 +96,7 @@ use placeholders for gate testing. Those placeholders confer no coverage.
 
 ## Read the rows and reproduce the controls
 
-The [v2 row contract](../../benchmarks/diagnostics/trace.py) works without
+The [v3 row contract](../../benchmarks/diagnostics/trace.py) works without
 the public evaluation runner. In `rows.json`, join the shared key of each
 trace to each row. The key contains family, variant, source, parser and capture
 digests, question, arm, named profile, run, observable and origin. Each row
@@ -117,8 +117,12 @@ between those observations. No additional damage follows from an unchanged
 automatic check. Direct has no compact binding, SDK admission, reconciliation,
 automatic review or repair. Check the direct proposals against the same
 evidence and consumer tests. No direct SDK model is invented.
-Neither path exposes every intermediate checkpoint. Read earlier v1 rows
-with their recorded revision and inventory. Preserve those original bytes.
+Neither path exposes every intermediate checkpoint. Admission and
+reconciliation always belong to the terminal phase. An adverse repair
+can reverse the two charges while the first draft stays correct.
+Read earlier v1 and v2 rows with their recorded revision and inventory.
+The old v2 phase inherited the first-pass label at both terminal
+checkpoints. Preserve those original bytes and report the limitation.
 
 - **Observed** means a reading exists. An explicit error is **failed**.
 - **Unobserved** means applicable evidence is missing. **Not reached**
@@ -137,8 +141,8 @@ with their recorded revision and inventory. Preserve those original bytes.
 
 The separate [stipulated controls](../../benchmarks/diagnostics/controls.py)
 hold the source, expected roles and condition fixed and vary one checkpoint
-or a declared combination. Their canonical v2 bundle has SHA-256
-`b415fc3fc559183f429b8fd944268acf6fb06923f61f6feceed422283908ef05`.
+or a declared combination. Their canonical v3 bundle has SHA-256
+`5c3b070f3c5672467c538e0e5a1dda428d0b133eedecba04ebe7f09e650674cd`.
 Compare the positive row with the selection, adjacent and gap variants.
 Selection drops a holiday condition. The adjacent case also reverses roles
 at issue. With selection unavailable, attribution spans parse to issue.
@@ -263,7 +267,8 @@ at automated handoff, human confirmation and reopening. Use
 conditions, ordered references, rule details, quotations and clarifications.
 Reconstruction must agree with the entire handoff. Compare the reviewed
 and reopened records by their typed JSON. A Boolean condition and an
-integer condition differ even for true and 1 or false and 0. A missing
+integer condition differ even for true and 1 or false and 0. Validate
+the nested proposal, rule and citation types before conversion. A missing
 model differs from a model with no items.
 
 For every nonempty canonical value in the first answer, handoff, human
@@ -287,7 +292,15 @@ unrepresentable projection. Recheck the authorized snapshot separately
 before reconstruction and preserve original and replayed records apart.
 
 Release only the neutral `Submission.packet()` and authorized reference
-material to each judge. Inspect free text for method disclosures first.
+material to each judge. The packet keeps source, revision and locator.
+It points both judges to the same approved source display in place of
+method-specific quote formatting. Retain the literal quotes privately.
+An independent custodian checks all literal matches at the cited
+locations, records `quotations_match` and screens the packet, including
+free text and citation styles, for method disclosures. Record
+`screened_at` after observation and before any vote. If support is
+uncertain, withhold credit. If a necessary detail reveals the method,
+withhold the packet. Only the blind panel assesses entailment.
 Use one observable per independent fact. Preserve an empty value for an
 omission and the exact signed observable ID for its grade. Record the
 packet digest as the submission output digest. The allocator binds votes
@@ -295,13 +308,39 @@ to the private pre-vote `evidence_digest()` without showing work metadata.
 Supply independent host `Witness` records to reconciliation, including
 the sealed submission, packet, build, task, tools, inputs, negative probes
 and actual start and stop times. Run assignments serially in the sealed
-order. SDK work must fit between those times, even when the observation
-was recorded later. Retain the host originals. A locally
+order. Measure `handoff_ns` from task start to availability of the
+automated answer on the same monotonic clock. SDK work must fit before
+handoff. Source search and inspection can overlap a wait. Omission
+detection, correction and confirmation can start only once the answer
+is available. Leave an unknown handoff null and withhold utility.
+No stage duration can exceed the task duration. Raw and edit times,
+when present, must equal the corresponding send duration. A response
+containing checks alone cannot change an observed model value.
+
+For each successful edit and applicable fact the independent observer
+reads the actual issued draft, applies only the proposed delta and
+records the two canonical values in an
+[EditMark](../../benchmarks/diagnostics/observations.py). Bind the
+question, observable and phase to the full `Attempt.exchange()` digest.
+Keep these marks separate from the human grades and from the submitted
+trace. Do not copy the candidate reading as an independent expectation.
+Check the mark against the preceding checkpoint and observed result.
+A missing, repeated or conflicting mark leaves the effect unverified.
+
+Use `ProfileReport.ranking()` for study attribution. Join the diagnostic
+digest to the original trace and keep the gaps. A disputed change
+cannot count as an exact loss. A subsequent confirmed loss can still
+be bounded across that gap. A raw bundle ranking summarizes its own
+observations only. It cannot verify a study submission or its marks.
+Retain the host originals. A locally
 computed digest alone cannot authenticate a voter, clock or dispatch.
 
 The [grading checks](../../benchmarks/diagnostics/grading.py) require
 independent sealed judgments on consequential cases and an uninvolved
-adjudicator on disagreement. Do not give graders method IDs, other votes
+adjudicator on disagreement. An adjudicator resolves disputed findings
+only. A pending or conflicting resolution withholds the grade. A
+unanimous, witnessed critical finding still vetoes that method.
+Do not give graders method IDs, other votes
 or costs. Keep all judges blind to arm identity through the authorized
 grading window, including any adjudication. Keep clocks through
 confirmation, including waits. Record setup

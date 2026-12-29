@@ -15,6 +15,7 @@ from benchmarks.procurement_data import Record
 type Text = Annotated[str, Field(min_length=1, pattern=r"\S")]
 type Digest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
 type BlindId = Annotated[str, Field(pattern=r"^[a-f0-9]{24}$")]
+type Phase = Literal["source", "first", "review", "repair", "terminal", "human", "reopen"]
 type Arm = Literal["open", "direct"]
 type Origin = Literal["synthetic", "live", "historical", "replayed", "recovered"]
 
@@ -27,7 +28,9 @@ def fingerprint(data: bytes, /) -> str:
 class Artifact(Record):
     """Freeze typed benchmark records. A digest identifies bytes, never authority."""
 
-    model_config: ClassVar[ConfigDict] = ConfigDict(strict=True, allow_inf_nan=False)
+    model_config: ClassVar[ConfigDict] = ConfigDict(
+        strict=True, allow_inf_nan=False, validate_default=True
+    )
 
     def digest(self) -> str:
         """Hash this version's ordered fields."""
@@ -83,7 +86,7 @@ class Row(Artifact):
     """One stage under the shared key. Unavailable measurements stay null."""
 
     stage: Stage
-    phase: Literal["source", "first", "review", "repair", "human", "reopen"]
+    phase: Phase
     state: Literal["observed", "failed", "unobserved", "not reached", "not applicable"]
     reason: Text
     reading: Reading | None
@@ -93,7 +96,7 @@ class Row(Artifact):
 class Inventory(Artifact):
     """Version the stage contract before collecting any readings."""
 
-    version: Literal["diagnostic.inventory.v2"] = "diagnostic.inventory.v2"
+    version: Literal["diagnostic.inventory.v3"] = "diagnostic.inventory.v3"
     required: tuple[Stage, ...] = tuple(Stage)
     direct_absent: tuple[Stage, ...] = (
         Stage.BINDING,
@@ -118,12 +121,14 @@ class Inventory(Artifact):
 INVENTORY = Inventory()
 
 
-def _phase(stage: Stage) -> Literal["source", "first", "review", "repair", "human", "reopen"]:
+def _phase(stage: Stage) -> Phase:
     if stage in (Stage.ORIGINAL, Stage.PARSED):
         return "source"
-    phases: dict[Stage, Literal["review", "repair", "human", "reopen"]] = {
+    phases: dict[Stage, Phase] = {
         Stage.AUTOMATED: "review",
         Stage.REPAIR: "repair",
+        Stage.ADMITTED: "terminal",
+        Stage.RECONCILED: "terminal",
         Stage.REVIEWED: "human",
         Stage.REOPENED: "reopen",
     }
@@ -133,7 +138,7 @@ def _phase(stage: Stage) -> Literal["source", "first", "review", "repair", "huma
 class Trace(Artifact):
     """A complete inventory even when no response arrived."""
 
-    version: Literal["diagnostic.rows.v2"] = "diagnostic.rows.v2"
+    version: Literal["diagnostic.rows.v3"] = "diagnostic.rows.v3"
     key: Key
     expected: tuple[Text, ...]
     inventory: Digest
@@ -184,17 +189,25 @@ class Trace(Artifact):
             json.dumps(self.expected, ensure_ascii=False, separators=(",", ":")).encode()
         )
 
-    def defects(self) -> tuple[Defect, ...]:
+    def defects(self, *, unverified: tuple[Stage, ...] = ()) -> tuple[Defect, ...]:
         """Report changed values once, even when they persist into later stages."""
         active = tuple(row for row in self.rows if row.state != "not applicable")
-        values = tuple((row.stage.value, _damage(row, self.expected)) for row in active)
+        values = tuple(
+            (row.stage.value, None if row.stage in unverified else _damage(row, self.expected))
+            for row in active
+        )
         positions = {row.stage.value: i for i, row in enumerate(active)}
         events = list(losses(stages=values))
         for index, row in enumerate(active):
-            if row.state == "failed":
+            if row.state == "failed" and row.stage not in unverified:
                 # A failed check is a witnessed failure but never a new semantic baseline.
                 prior = next(
-                    (r.stage.value for r in reversed(active[:index]) if r.reading is not None), None
+                    (
+                        r.stage.value
+                        for r in reversed(active[:index])
+                        if r.reading is not None and r.stage not in unverified
+                    ),
+                    None,
                 )
                 events.append((prior, row.stage.value))
         return tuple(
@@ -336,10 +349,16 @@ def _outcome(
     return "changed" if reading.value else "omitted"
 
 
+def rank(witnessed: set[tuple[str, str]]) -> tuple[tuple[str, int], ...]:
+    """Count each affected family once per confirmed stage."""
+    counts = Counter(stage for _, stage in witnessed)
+    return tuple(sorted(counts.items(), key=lambda item: (-item[1], item[0])))
+
+
 class Bundle(Artifact):
     """Sealed handoff for #90, #105 and #106. Rereading has no transport."""
 
-    version: Literal["diagnostic.bundle.v2"] = "diagnostic.bundle.v2"
+    version: Literal["diagnostic.bundle.v3"] = "diagnostic.bundle.v3"
     subject: Digest
     protocol: Digest
     traces: Annotated[tuple[Trace, ...], Field(min_length=1)]
@@ -362,8 +381,7 @@ class Bundle(Artifact):
             for loss in trace.defects()
             if loss.exact
         }
-        counts = Counter(stage for _, stage in witnessed)
-        return tuple(sorted(counts.items(), key=lambda item: (-item[1], item[0])))
+        return rank(witnessed)
 
     @classmethod
     def replay(cls, *, payload: bytes, expected_digest: str) -> Self:

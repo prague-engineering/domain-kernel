@@ -1,14 +1,32 @@
 """Neutral, complete models for independent grading of both proposal formats."""
 
+import json
 from collections import Counter
-from typing import Literal, Self
+from typing import Annotated, Literal, Self
 
-from pydantic import PositiveInt, model_validator
+from pydantic import BeforeValidator, PositiveInt, ValidationInfo, model_validator
 
 from benchmarks.diagnostics.trace import Artifact, Stage, Text
 from benchmarks.procurement_score import Blind, Proposal
 
 type Kind = Literal["concept", "relationship", "rule", "clarification"]
+
+
+def _strict_blind(value: object, info: ValidationInfo) -> Blind:
+    """The harness permits coercion. An imported diagnostic artifact must not."""
+    if info.mode == "json":
+        return Blind.model_validate_json(json.dumps(value), strict=True)
+    return Blind.model_validate(value, strict=True)
+
+
+def _strict_proposal(value: object, info: ValidationInfo) -> Proposal:
+    if info.mode == "json":
+        return Proposal.model_validate_json(json.dumps(value), strict=True)
+    return Proposal.model_validate(value, strict=True)
+
+
+type RecordedBlind = Annotated[Blind, BeforeValidator(_strict_blind)]
+type RecordedProposal = Annotated[Proposal, BeforeValidator(_strict_proposal)]
 
 
 class Link(Artifact):
@@ -102,7 +120,7 @@ def _ordered(items: tuple[Proposal, ...]) -> tuple[Proposal, ...]:
 class View(Artifact):
     """Full proposal content, including all anchors, unresolved matters and extra claims."""
 
-    proposals: tuple[Proposal, ...]
+    proposals: tuple[RecordedProposal, ...]
     clarifications: tuple[Text, ...]
 
     @model_validator(mode="after")
@@ -120,6 +138,30 @@ class View(Artifact):
         return cls(
             proposals=_ordered(original.proposals),
             clarifications=original.clarifications,
+        )
+
+    def for_grading(self) -> Self:
+        """Show stable source references without revealing method-specific quote formats."""
+        return self.model_copy(
+            update={
+                "proposals": tuple(
+                    p.model_copy(
+                        update={
+                            "evidence": tuple(
+                                anchor.model_copy(
+                                    update={
+                                        "quote": "[see cited source]"
+                                        if anchor.quote.strip()
+                                        else ""
+                                    }
+                                )
+                                for anchor in p.evidence
+                            )
+                        }
+                    )
+                    for p in self.proposals
+                )
+            }
         )
 
     def same_model(self, other: Self | None) -> bool:
@@ -147,6 +189,16 @@ class Outputs(Artifact):
     handoff: View | None
     reviewed: View | None
     reopened: View | None
+
+    def for_grading(self) -> Self:
+        """Keep all private anchors intact in the submission and its pre-vote digest."""
+        return self.model_copy(
+            update={
+                "handoff": self.handoff.for_grading() if self.handoff else None,
+                "reviewed": self.reviewed.for_grading() if self.reviewed else None,
+                "reopened": self.reopened.for_grading() if self.reopened else None,
+            }
+        )
 
     def coverage(
         self, *, handoff: Stage, links: tuple[Link, ...], kinds: dict[tuple[str, str], Kind]

@@ -155,3 +155,41 @@ def test_rule_value_type_survives_rebuild_correction_and_reopen(
     assert row.model_copy(update={"outputs": corrected}).changed_by_reviewer()
     reopened = outputs.model_copy(update={"reopened": altered})
     assert not reopened.coverage(handoff=Stage.RECONCILED, links=links, kinds=kinds)
+
+
+@pytest.mark.parametrize("invalid", ['"1"', "true", "1.0"])
+def test_nested_rule_count_must_not_change_json_type(invalid: str) -> None:
+    original = _graph("fixture")
+    view = View.from_blind(original)
+    outputs = Outputs(handoff=view, reviewed=view, reopened=view)
+    proof = Reconstruction(arm="open", exchanges=(), complete=True, terminal=original)
+    study = simulated_study()
+    submitted = simulated_submission(study.plan.tasks[1], 2).model_copy(update={"outputs": outputs})
+    for record in (view, outputs, proof, submitted):
+        baseline = record.model_dump_json()
+        assert type(record).model_validate_json(baseline) == record
+        payload = baseline.replace('"minimum":1', f'"minimum":{invalid}')
+        assert baseline != payload
+        with pytest.raises(ValueError, match="minimum"):
+            _ = type(record).model_validate_json(payload)
+
+
+def test_packet_retains_claims_and_locators_without_disclosing_quote_rendering() -> None:
+    study = simulated_study()
+    row = simulated_submission(study.plan.tasks[0], 1)
+    original = row.outputs.handoff
+    assert original
+    first, second = original.proposals
+    anchor = first.evidence[0].model_copy(update={"quote": '{"cells":["due by Friday"]}'})
+    altered = first.model_copy(update={"evidence": (anchor,)})
+    wrapped = original.model_copy(update={"proposals": (altered, second)})
+    changed = row.model_copy(
+        update={"outputs": row.outputs.model_copy(update={"handoff": wrapped})}
+    )
+    assert changed.evidence_digest() != row.evidence_digest()
+    assert changed.packet() == row.packet()
+    shown = changed.packet().outputs.handoff
+    assert shown
+    assert shown.proposals[0].evidence[0].locator == anchor.locator
+    assert anchor.quote not in shown.proposals[0].evidence[0].quote
+    assert changed.changed_by_reviewer()
