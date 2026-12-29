@@ -148,10 +148,14 @@ dependencies = ["sample>=1,<3"]
     assert 'name = "sample"\nversion = "1"' in (locked / "uv.lock").read_text()
     monkeypatch.setenv("UV_PROJECT", str(locked))
     monkeypatch.setenv("UV_CONSTRAINT", str(locked / "uv.lock"))
+    monkeypatch.setenv("UV_CACHE_DIR", str(locked / "cache"))
+    monkeypatch.setenv("UV_CONCURRENT_DOWNLOADS", "50")
     monkeypatch.setenv("PYTHONPATH", str(ROOT / "src"))
     workspace = tmp_path / "independent"
     workspace.mkdir()
     consumer = IndependentInstaller(workspace=workspace, python=_PYTHON)
+    assert consumer.env["UV_CONCURRENT_DOWNLOADS"] == "4"
+    assert consumer.env["UV_CACHE_DIR"] == str(workspace.resolve() / "cache")
     source = workspace / "example-1.tar.gz"
     _source(source)
     log = tmp_path / "resolver.log"

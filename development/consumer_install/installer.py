@@ -95,6 +95,9 @@ class IndependentInstaller:
             "PATH": os.pathsep.join(paths),
             "TMPDIR": str(self.workspace),
             "UV_CACHE_DIR": str(self.workspace / "cache"),
+            # Four fresh jobs can fetch multi-GB profiles at the same time.
+            # Limit downloads per resolver without sharing any cache entries.
+            "UV_CONCURRENT_DOWNLOADS": "4",
             "LANG": "C.UTF-8",
             "LC_ALL": "C.UTF-8",
             "UV_NO_PROGRESS": "1",
