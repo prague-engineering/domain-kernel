@@ -3,7 +3,7 @@
 # Local audits, tags, schedules, dispatches and all other changes stay strict.
 set -euo pipefail
 
-base=56d28f62f1995508043411180f7a4ad80b3ac0fb
+base=927b1e5b763672c423e451940f772d9338962856
 repository=prague-engineering/domain-kernel
 branch=dependabot/uv/uv-versions-b6a7d8b73d
 advisory=GHSA-rr9w-vmjp-9cg9

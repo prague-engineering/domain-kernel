@@ -20,7 +20,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 _ADVISORY = "GHSA-rr9w-vmjp-9cg9"
-_BASE = "56d28f62f1995508043411180f7a4ad80b3ac0fb"
+_BASE = "927b1e5b763672c423e451940f772d9338962856"
 _REPO = "prague-engineering/domain-kernel"
 _BRANCH = "dependabot/uv/uv-versions-b6a7d8b73d"
 _SHA = "c" * 40
@@ -74,7 +74,13 @@ def test_pillow_disposition(monkeypatch: pytest.MonkeyPatch, case: str) -> None:
         monkeypatch.delenv("GITHUB_ACTIONS")
     if case == "no-permission":
         monkeypatch.delenv("DK_PR164_PILLOW")
+        monkeypatch.setenv("DK78_PR162_PILLOW", _ADVISORY)
         monkeypatch.setenv("DK_PR163_PILLOW", _ADVISORY)
+        monkeypatch.setenv("DK_PR157_PILLOW", _ADVISORY)
+        monkeypatch.setenv("DK76_PR161_PILLOW", _ADVISORY)
+        monkeypatch.setenv("DK107_PILLOW", _ADVISORY)
+        monkeypatch.setenv("DK76_PILLOW", _ADVISORY)
+        monkeypatch.setenv("DK89_PILLOW", _ADVISORY)
 
     version = "12.0.0" if case == "other-version" else "13.0.0"
     item = Selection(
@@ -141,17 +147,17 @@ uv() {
     ("change", "accepted"),
     [
         pytest.param({}, True, id="pr"),
-        pytest.param({"GITHUB_REF": "refs/pull/163/merge"}, False, id="other-pr"),
+        pytest.param({"GITHUB_REF": "refs/pull/162/merge"}, False, id="other-pr"),
         pytest.param({"HEAD_REPOSITORY": "other/repo"}, False, id="fork"),
         pytest.param({"GITHUB_HEAD_REF": "other"}, False, id="other-branch"),
         pytest.param(
-            {"BASE_SHA": "bf884a7bbd9ea766366a7411f71c45321ccd0f35"}, False, id="other-base"
+            {"BASE_SHA": "56d28f62f1995508043411180f7a4ad80b3ac0fb"}, False, id="other-base"
         ),
         pytest.param({"GITHUB_EVENT_NAME": "schedule"}, False, id="schedule"),
         pytest.param({"GITHUB_EVENT_NAME": "workflow_dispatch"}, False, id="manual"),
         pytest.param({**_MERGE, "GITHUB_REF": "refs/tags/v0.1.0a1"}, False, id="tag"),
         pytest.param(_MERGE, True, id="merge"),
-        pytest.param({**_MERGE, "MERGED_PR": "163"}, False, id="other-merge"),
+        pytest.param({**_MERGE, "MERGED_PR": "162"}, False, id="other-merge"),
         pytest.param({**_MERGE, "MERGED_SHA": "d" * 40}, False, id="unconfirmed"),
         pytest.param({**_MERGE, "GITHUB_RUN_ATTEMPT": "2"}, False, id="rerun"),
         pytest.param({"TODAY": "2027-01-07"}, False, id="expired"),

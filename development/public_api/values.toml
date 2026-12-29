@@ -47,6 +47,7 @@
 "AwsDefaultChain" = { provider = "derived Literal['aws_default_chain'] = 'aws_default_chain'" }
 "AwsProfile" = { provider = "derived Literal['aws_profile'] = 'aws_profile'", profile = "NonEmpty" }
 "AwsStatic" = { provider = "derived Literal['aws_static'] = 'aws_static'", access_key_id = "Env", secret_access_key = "Env", session_token = "Env | None = None" }
+"BackupReceipt" = { construction = "keywords", origin = "WorkspaceOrigin", snapshot = "str", manifest = "str" }
 "BatchIngestionResult" = { construction = "keywords", items = "Sequence[IngestionSuccess | IngestionFailure]" }
 "BindingWitness" = { construction = "keywords", evidence = "Evidence", quote = "str" }
 "BlankNode" = { construction = "keywords", id = "str", kind = "derived Literal['blank_node'] = 'blank_node'" }
@@ -283,6 +284,9 @@
 "LocalProcessingReport" = { construction = "keywords", required_assets = "tuple[str, ...]", explanation = "str" }
 "LocalizedDescription" = { construction = "keywords", text = "MeaningText", language = "LanguageTag" }
 "LocalizedLabel" = { construction = "keywords", text = "LabelText", language = "LanguageTag", role = "LabelRole = LabelRole.PREFERRED" }
+"Location" = { construction = "keywords", path = "str", device = "int", inode = "int", absent = "bool = False" }
+"MaintenanceError" = { code = "str", retryable = "bool", recovery_guidance = "str" }
+"MaintenanceWindow" = { construction = "keywords", actor = "str", inspection = "str", exclusive = "bool", quiescent = "bool" }
 "ManagedInferenceGateway" = { construction = "keywords", destination = "InferenceDestination", api_key = "str", access = "InferenceAccess = factory(InferenceAccess)" }
 "ManualCriterion" = { construction = "keywords", kind = "derived Literal['manual_criterion'] = 'manual_criterion'" }
 "MapToDefinition" = { construction = "keywords", definition = "Definition", reason = "str", kind = "derived Literal['map_to_definition'] = 'map_to_definition'" }
@@ -359,6 +363,7 @@
 "PatternAdoption" = { construction = "keywords", reference_pack = "ReferencePackPin", pattern = "Pattern", definitions = "Sequence[DefinitionBinding]" }
 "PatternId" = { construction = "positional", value = "str" }
 "PayloadReference" = { construction = "keywords", project_id = "ProjectId", source_id = "SourceId", revision_id = "SourceRevisionId", category = "DataCategory", location = "str", key = "str", version = "str" }
+"PendingRestore" = { construction = "keywords", backup = "Location", parent = "Location", stage = "Location", destination = "str", instance = "str", creator = "int", receipt = "BackupReceipt" }
 "Person" = { construction = "keywords", id = "PersonId", name = "str", role = "str" }
 "PersonId" = { construction = "positional", value = "str" }
 "PinnedDefinitionReference" = { construction = "keywords", model = "ModelVersion", definition_id = "DefinitionId", definition_revision = "int", kind = "derived Literal['pinned_definition'] = 'pinned_definition'" }
@@ -436,6 +441,8 @@
 "ReasoningResult" = { construction = "keywords", input_hash = "ContentHash", request = "ReasoningRequest", adapter = "OntologyCapabilities", limits = "OntologyLimits", status = "SemanticStatus", consistent = "bool | None", entailed = "bool | None", unsatisfiable = "Sequence[OntologyTermReference]", inferred = "Sequence[OntologyStatement]", issues = "Sequence[Issue]", explanations = "Sequence[str] = ()", fingerprint = "str = ''" }
 "ReasoningSupport" = { construction = "keywords", profile = "ReasoningProfile", regime = "SemanticRegime", task = "ReasoningTask", complete = "bool", restrictions = "Sequence[str] = ()" }
 "ReasoningTask" = { CONSISTENCY = "'consistency'", CLASSIFICATION = "'classification'", ENTAILMENT = "'entailment'" }
+"ReconciliationDecision" = { construction = "keywords", identity = "str", origin = "str", snapshot = "str", work = "WorkBinding", later = "Literal['accounted', 'spent', 'unresolved']", unknown = "Literal['excluded', 'deduplicated', 'unresolved']" }
+"ReconciliationReceipt" = { construction = "keywords", decision = "ReconciliationDecision", version = "int" }
 "RecordClaim" = { construction = "keywords", source_id = "DefinitionReference", target_id = "DefinitionReference", anchor = "TextClaim | CellClaim", source = "TextClaim | CellClaim", target = "TextClaim | CellClaim", join = "IssuedWitnessId | None = None" }
 "ReferenceAlignment" = { construction = "keywords", reference_id = "ReferenceDefinitionId", reference_pack = "ReferencePackPin", relation = "MappingRelation", reason = "str" }
 "ReferenceAssetKind" = { ONTOLOGY = "'ontology'", DEFINITIONS = "'definitions'", PATTERNS = "'patterns'", REFERENCE_PACK = "'reference_pack'" }
@@ -476,6 +483,7 @@
 "RequirementKind" = { CORE = "'core'", EVIDENCE = "'evidence'", REFERENCE_PACK = "'reference_pack'" }
 "ResourceLimitError" = { code = "str", retryable = "bool", diagnostic_code = "resource_limit" }
 "RestoreDefinition" = { construction = "keywords", before = "Definition", reason = "str", proposed_support = "ProposedSupport | None = None", evidence = "tuple[Evidence, ...] = ()", kind = "derived Literal['restore_definition'] = 'restore_definition'" }
+"RestoredHold" = { construction = "keywords", origin = "str", snapshot = "str", destination = "str", version = "int", binding = "WorkBinding | None", receipt = "ReconciliationReceipt | None", reason = "str", applies = "bool" }
 "RetainedContent" = { construction = "keywords", definitions = "tuple[RetainedRevision, ...]", retired_definitions = "tuple[RetainedRevision, ...]", source_alignments = "tuple[SourceAlignment, ...]", reference_dispositions = "tuple[ReferenceDisposition, ...]" }
 "RetainedData" = { construction = "keywords", items = "tuple[RetainedItem, ...]", limitations = "tuple[str, ...]" }
 "RetainedItem" = { construction = "keywords", reference = "PayloadReference", removal_capability = "RemovalCapability", explanation = "str" }
@@ -586,11 +594,17 @@
 "ValueSetMember" = { construction = "keywords", code = "BusinessCode", label = "LabelText", meaning = "MeaningText", ontology_term = "OntologyTermReference | None = None", terminology = "Terminology = Terminology()", unit = "DefinitionReference | None = None" }
 "ValueSetMembership" = { CLOSED = "'closed'", OPEN = "'open'" }
 "ValueSetType" = { construction = "keywords", value_set = "DefinitionReference", kind = "derived Literal['value_set'] = 'value_set'" }
+"VerifiedWorkspace" = { construction = "keywords", config = "ClientConfiguration", hold = "RestoredHold" }
 "VersionExistsError" = { code = "str", retryable = "bool", diagnostic_code = "version_exists" }
 "VisibleQuestion" = { construction = "keywords", id = "QuestionId", text = "str", scope_text = "str", rationale = "str", reviewer = "str", decision_id = "DecisionId" }
 "WitnessGroup" = { construction = "keywords", witnesses = "tuple[EvidenceWitness, ...]", selected = "bool = True" }
 "WitnessRole" = { DIRECT = "'direct'", INFERENCE = "'inference'", QUALIFICATION = "'qualification'" }
 "Word" = { path = "str | Path | None = None", location = "ReaderLocation | None = None", expected_hash = "ContentHash | None = None", format = "derived Literal['word'] = 'word'" }
+"WorkBinding" = { construction = "keywords", destination = "str", actor = "str", intent = "str", authority = "str", revision = "int" }
+"WorkspaceInspection" = { construction = "keywords", database = "DatabaseInspection", origin = "WorkspaceOrigin", token = "str", hold = "RestoredHold | None" }
+"WorkspaceMaintenance" = {  }
+"WorkspaceOrigin" = { construction = "keywords", database = "Location", stores = "tuple[tuple[str, Location], ...]", inventory = "str", identity = "str" }
+"WorkspaceTarget" = { construction = "keywords", generation = "str", schema_version = "str", families = "tuple[tuple[str, int], ...]", wire = "str" }
 "nested.DoclingParser" = { type = "derived Literal['docling'] = 'docling'", artifacts_path = "str | Path | None = None", ocr = "StrictBool = False", asr_model_path = "str | Path | None = None", xbrl_taxonomy_path = "str | Path | None = None" }
 
 # Evaluation case contracts (#88)

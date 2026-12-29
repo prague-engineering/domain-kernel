@@ -69,6 +69,16 @@ class SQLiteEntry:
     @staticmethod
     def _sample(path: Path, /) -> tuple[bool, bool]:
         """Report file presence and whether an initializer may still be writing."""
+        target = path.resolve()
+        if (
+            any(part.startswith(".dk-pending-") for part in target.parts)
+            or (target.parent / ".dk-backup").exists()
+        ):
+            raise DatabaseCompatibilityError(
+                inspection=incompatible(
+                    reason="Verify a fresh restoration before opening this location."
+                )
+            )
         rollback = SQLiteEntry._companions(path)
         try:
             status = path.stat()

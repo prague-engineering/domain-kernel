@@ -78,6 +78,10 @@ async def storage() -> None:
     other = dk.Client(actor="warehouse:author", config=config)
     if (await other.get_project(name=project.name)).id != project.id:
         raise RuntimeError("Project identity changed on reopen")
+    maintenance = dk.WorkspaceMaintenance(config=config, actor="warehouse:author")
+    source = assert_type(await maintenance.inspect(), dk.WorkspaceInspection)
+    if source.hold is not None or source.database.status != "ready":
+        raise RuntimeError("The initialized workspace has unexpected restore metadata.")
     if (await other.inspect_database()).status != "ready" or not path.is_file():
         raise RuntimeError("The initialized location is unavailable")
 
