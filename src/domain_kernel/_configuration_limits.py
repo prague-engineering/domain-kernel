@@ -33,10 +33,11 @@ def _settings(
     values = group.model_dump()
     for name in type(group).model_fields:
         value: object = values.get(name)
+        parser_clock = prefix == "processing" and name == "parse_timeout_seconds"
         if (
             type(value) is not int
             and type(value) is not float
-            and not (prefix == "processing" and name == "parse_timeout_seconds" and value is None)
+            and not (parser_clock and value is None)
         ):
             continue
         path = f"{prefix}.{name}"
@@ -47,7 +48,9 @@ def _settings(
                 state=LimitState.DISABLED if value is None else LimitState.KNOWN,
             ),
         )
+        operation = "ingest_document" if parser_clock else "ingest_sources"
         if prefix == "inference":
+            operation = "extract_proposals"
             constraints += (_HOST,)
             if name == "timeout_seconds":
                 constraints += tuple(
@@ -58,7 +61,7 @@ def _settings(
                 )
         yield LimitRecord(
             path=path,
-            operation="extract_proposals" if prefix == "inference" else "ingest_sources",
+            operation=operation,
             unit=limit_unit(name),
             configured=value,
             origin=source if name in group.model_fields_set else LimitOrigin.DEFAULT,

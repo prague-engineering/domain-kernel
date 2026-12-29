@@ -506,9 +506,14 @@ def document_names(
     if isinstance(source, FileInput):
         path = PurePosixPath(source.resolved_location().path)
         if name is None:
-            name, _ = LookupNamingPolicy.resolve_names(
-                name=None, display_name=path.with_suffix("").as_posix()
-            )
+            try:
+                name, _ = LookupNamingPolicy.resolve_names(
+                    name=None, display_name=path.with_suffix("").as_posix()
+                )
+            except ValueError:
+                raise ValueError(
+                    "Supply an explicit name when the file path cannot form a lookup name."
+                ) from None
         if display_name is None:
             display_name = path.stem
     return LookupNamingPolicy.resolve_names(name=name, display_name=display_name)
@@ -525,7 +530,12 @@ class SourceInput(ConfigurationModel):
 
     @model_validator(mode="after")
     def _names(self) -> Self:
-        _ = document_names(source=self.source, name=self.name, display_name=self.display_name)
+        if isinstance(self.source, FileInput) and self.name is None:
+            # Only the operation knows whether the path or the display label supplies the key.
+            if self.display_name is not None:
+                TextValidation.require_text(value=self.display_name, field="Display name")
+        else:
+            _ = LookupNamingPolicy.resolve_names(name=self.name, display_name=self.display_name)
         return self
 
 

@@ -7,13 +7,14 @@ import os
 import sqlite3
 from contextlib import asynccontextmanager, closing
 from datetime import UTC, datetime, timedelta
-from threading import Event
+from threading import Event, get_ident
 from typing import TYPE_CHECKING
 
 import pytest
 
 import domain_kernel as dk
 from domain_kernel.sources.application import deadlines
+from domain_kernel.sources.application.ports import SourceBuffer
 from domain_kernel.sources.domain import bounds
 from domain_kernel.sources.infrastructure.filesystem_reader import FilesystemSourceReader
 from domain_kernel.sources.infrastructure.mappers.filesystem_entry_mapper import (
@@ -552,8 +553,68 @@ async def test_release_folder_slot_only_after_filesystem_listing_finishes(
     assert not overlap.is_set()
 
 
-async def test_cancelled_file_read_closes_descriptor_before_releasing_slot(
+async def test_acquired_stream_consumption_keeps_the_host_loop_available(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    _ = (inputs / "order.md").write_bytes(b"Order")
+    project = await _client(reader=_Reader(root=tmp_path)).create_project(name="orders")
+    loop_thread = get_ident()
+    reading_threads: list[int] = []
+    read = SourceBuffer.read
+
+    def observe(stream: SourceBuffer, *, size: int = -1) -> bytes:
+        reading_threads.append(get_ident())
+        return read(stream, size=size)
+
+    monkeypatch.setattr(SourceBuffer, "read", observe)
+    document = dk.Document(kind=dk.DocumentFormat.MD, path="order.md")
+    captured = await project.ingest_document(document=document)
+    (citation,) = captured.evidence
+    assert (await project.get_evidence(evidence=citation)).excerpt == "Order"
+    _ = await project.copy_source_original(
+        revision=captured.revision, destination=dk.CopyTo(store="artifacts")
+    )
+    assert len(reading_threads) == len(("acquire", "reopen", "copy"))
+    assert loop_thread not in reading_threads
+
+
+def _delay_read(*, patch: pytest.MonkeyPatch, stage: str) -> tuple[Event, Event, Event]:
+    entered = Event()
+    release = Event()
+    exited = Event()
+    read = SourceBuffer.read
+
+    def hold_buffer(stream: SourceBuffer, *, size: int = -1) -> bytes:
+        entered.set()
+        try:
+            assert release.wait(timeout=15)
+            return read(stream, size=size)
+        finally:
+            exited.set()
+
+    def hold(*, source: BinaryIO, max_bytes: int) -> tuple[bytes, os.stat_result]:
+        before = os.fstat(source.fileno())
+        entered.set()
+        try:
+            assert release.wait(timeout=15)
+            return source.read(min(before.st_size, max_bytes)), before
+        finally:
+            exited.set()
+
+    if stage == "file":
+        patch.setattr(
+            "domain_kernel.sources.infrastructure.filesystem_reader.read_original_file", hold
+        )
+    else:
+        patch.setattr(SourceBuffer, "read", hold_buffer)
+    return entered, release, exited
+
+
+@pytest.mark.parametrize("stage", ["file", "buffer"])
+async def test_cancelled_file_read_closes_descriptor_before_releasing_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str
 ) -> None:
     inputs = tmp_path / "inputs"
     inputs.mkdir()
@@ -570,24 +631,9 @@ async def test_cancelled_file_read_closes_descriptor_before_releasing_slot(
         ),
     )
     project = await client.create_project(name="orders")
-    entered = Event()
-    release = Event()
-    exited = Event()
-
-    def hold(*, source: BinaryIO, max_bytes: int) -> tuple[bytes, os.stat_result]:
-        before = os.fstat(source.fileno())
-        entered.set()
-        try:
-            assert release.wait(timeout=15)
-            return source.read(min(before.st_size, max_bytes)), before
-        finally:
-            exited.set()
-
     document = dk.Document(kind=dk.DocumentFormat.MD, path="order.md")
     with monkeypatch.context() as patch:
-        patch.setattr(
-            "domain_kernel.sources.infrastructure.filesystem_reader.read_original_file", hold
-        )
+        entered, release, exited = _delay_read(patch=patch, stage=stage)
         original = asyncio.create_task(project.ingest_document(document=document))
         try:
             assert await asyncio.to_thread(entered.wait, 5)

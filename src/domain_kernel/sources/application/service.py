@@ -78,7 +78,7 @@ from domain_kernel.sources.application.contracts import (
     Word,
     document_kind,
 )
-from domain_kernel.sources.application.deadlines import supervise
+from domain_kernel.sources.application.deadlines import run_blocking, supervise
 from domain_kernel.sources.application.document_inputs import check_inventory, require_profile
 from domain_kernel.sources.application.document_parsing import (
     DOCUMENT_FINGERPRINT,
@@ -118,7 +118,12 @@ from domain_kernel.sources.application.statements import (
     capture_statement,
     resolve_statement,
 )
-from domain_kernel.sources.domain.bounds import TIMEOUT_PATH, BoundExceededError, read_size
+from domain_kernel.sources.domain.bounds import (
+    TIMEOUT_PATH,
+    BoundExceededError,
+    read_size,
+    supplied_limits,
+)
 from domain_kernel.sources.domain.coverage import CoverageStatus, CoverageUnit
 from domain_kernel.sources.domain.document_formats import DocumentFormat
 from domain_kernel.sources.domain.errors.evidence_unavailable_error import EvidenceUnavailableError
@@ -284,6 +289,29 @@ class SourceRuntime:
                 message="Obtain current permission for the selected source data and operation."
             )
 
+    async def inspect_parser(
+        self,
+        *,
+        parser: FormatParser,
+        descriptor: FileDescriptor,
+        limits: LimitReport,
+        document: bool,
+    ) -> tuple[LimitReport, tuple[str, str]]:
+        """Check active assets before replay or acquisition, outside the parse clock."""
+
+        def inspect() -> tuple[LimitReport, tuple[str, str]]:
+            if document:
+                self.document_worker.require(parser=parser)
+            report = profile_limits(
+                parser=parser if document else None, descriptor=descriptor, limits=limits
+            )
+            return report, _parser_identity(parser=parser)
+
+        # A version lookup can read and hash an entire local asset directory.
+        # Release this slot before the reader independently acquires its own.
+        async with self.gate:
+            return await run_blocking(call=inspect)
+
     async def normalize(
         self, *, job: DocumentJob, content: bytes, report: LimitReport
     ) -> NormalizedFile:
@@ -297,15 +325,12 @@ class SourceRuntime:
             raise error.reported(limits=report) from None
 
     def applicable_limits(self, *, source: SourceDescriptor, limits: LimitReport) -> LimitReport:
-        """Keep reader-specific settings only for the reader that will acquire this item."""
+        """Bind file-specific limits only to work that uses the corresponding route."""
+        if isinstance(source, (Statement, ParsedSource)):
+            return supplied_limits(limits=limits)
         if not self._reader_limits:
             return limits
-        reader = (
-            None
-            if isinstance(source, (Statement, ParsedSource))
-            else source.resolved_location().reader
-        )
-        bound = self._reader_limits.get(reader) if reader is not None else None
+        bound = self._reader_limits.get(source.resolved_location().reader)
         return replace(
             limits,
             records=tuple(
@@ -470,6 +495,23 @@ def _raw_bytes(*, acquired: AcquiredSource, max_bytes: int) -> bytes:
     return content
 
 
+async def _checked_content(
+    *,
+    acquired: AcquiredSource,
+    descriptor: FileDescriptor,
+    limits: ProcessingLimits,
+    document: bool,
+) -> bytes:
+    """Keep the reader's buffer open and its slot occupied until verification finishes."""
+
+    def read() -> bytes:
+        content = _raw_bytes(acquired=acquired, max_bytes=limits.max_source_bytes)
+        _verify_format(source=descriptor, content=content, limits=limits, document=document)
+        return content
+
+    return await run_blocking(call=read)
+
+
 def _verify_format(
     *, source: FileDescriptor, content: bytes, limits: ProcessingLimits, document: bool
 ) -> None:
@@ -529,6 +571,10 @@ def _verify_tar(*, content: bytes, limits: ProcessingLimits) -> None:
 
 _FILE_DESCRIPTOR = TypeAdapter[FileDescriptor](FileDescriptor)
 _PARSER_OPTIONS = TypeAdapter[dict[str, JsonValue]](dict[str, JsonValue])
+
+
+def _parser_identity(*, parser: FormatParser) -> tuple[str, str]:
+    return parser.parser_id, parser.parser_version
 
 
 def _format_fingerprint(*, descriptor: FileDescriptor, implementation: tuple[str, str]) -> str:
@@ -896,14 +942,14 @@ class Sources:
                     raise MissingCapabilityError(
                         message="Configure a local parser for this document format."
                     )
-                self._runtime.document_worker.require(parser=parser)
+                report, implementation = await self._runtime.inspect_parser(
+                    parser=parser, descriptor=descriptor, limits=limits, document=True
+                )
                 request = replace(
                     request,
                     source=descriptor,
-                    document_limits=profile_limits(
-                        parser=parser, descriptor=descriptor, limits=limits
-                    ),
-                    implementation=(parser.parser_id, parser.parser_version),
+                    document_limits=report,
+                    implementation=implementation,
                 )
             return await self._ingest(actor=actor, request=request, aliases=aliases)
         except BoundExceededError as error:
@@ -1425,21 +1471,20 @@ class Sources:
         payload["location"] = {"reader": origin.reader, "path": origin.location}
         descriptor = _FILE_DESCRIPTOR.validate_json(CanonicalJson.encode(value=payload))
         parser = self._runtime.parsers.get(descriptor.format)
-        if parser is None or (parser.parser_id, parser.parser_version) != (
-            processing.parser_id,
-            processing.parser_version,
-        ):
-            raise MissingCapabilityError(
-                message="Configure the parser version recorded by this citation."
-            )
-        revision = evidence.source
-        digest = ContentHash(value=revision.revision_id.value)
+        missing = "Configure the parser version recorded by this citation."
+        if parser is None:
+            raise MissingCapabilityError(message=missing)
         document = processing.fingerprint.startswith(DOCUMENT_FINGERPRINT)
-        report = profile_limits(
-            parser=parser if document else None,
+        report, implementation = await self._runtime.inspect_parser(
+            parser=parser,
             descriptor=descriptor,
             limits=self._runtime.evidence_limits,
+            document=document,
         )
+        if implementation != (processing.parser_id, processing.parser_version):
+            raise MissingCapabilityError(message=missing)
+        revision = evidence.source
+        digest = ContentHash(value=revision.revision_id.value)
         async with AsyncExitStack() as stack:
             _ = stack.enter_context(_report_bounds(limits=report))
             try:
@@ -1453,15 +1498,10 @@ class Sources:
                 if acquired is None:
                     raise
             limits = self._runtime.limits
-            content = _raw_bytes(acquired=acquired, max_bytes=limits.max_source_bytes)
-            _verify_format(
-                source=descriptor,
-                content=content,
-                limits=limits,
-                document=document,
+            content = await _checked_content(
+                acquired=acquired, descriptor=descriptor, limits=limits, document=document
             )
             if document:
-                self._runtime.document_worker.require(parser=parser)
                 normalized = await self._runtime.normalize(
                     job=DocumentJob(
                         parser=parser,
@@ -1470,7 +1510,7 @@ class Sources:
                         revision=revision,
                         origin=acquired.origin,
                         digest=digest,
-                        implementation=(processing.parser_id, processing.parser_version),
+                        implementation=implementation,
                         reparse=True,
                     ),
                     content=content,
@@ -1488,10 +1528,7 @@ class Sources:
                     mode="reparse",
                 ),
             )
-            fingerprint = _format_fingerprint(
-                descriptor=descriptor,
-                implementation=(processing.parser_id, processing.parser_version),
-            )
+            fingerprint = _format_fingerprint(descriptor=descriptor, implementation=implementation)
             if parsed.capture_fingerprint(configuration_fingerprint=fingerprint) != (
                 processing.fingerprint
             ):
@@ -1720,7 +1757,6 @@ class Sources:
             expected=expected,
             expected_entry=request.expected_entry,
         ) as acquired:
-            content = _raw_bytes(acquired=acquired, max_bytes=limits.max_source_bytes)
             if (
                 acquired.origin.reader != location.reader
                 or acquired.origin.location != location.path
@@ -1736,9 +1772,9 @@ class Sources:
                 )
             ):
                 raise SourceRevisionMismatchError
-            _verify_format(
-                source=descriptor,
-                content=content,
+            content = await _checked_content(
+                acquired=acquired,
+                descriptor=descriptor,
                 limits=limits,
                 document=request.document_limits is not None,
             )
@@ -1759,7 +1795,7 @@ class Sources:
             implementation = (
                 ("original-only", "1")
                 if parser is None
-                else (parser.parser_id, parser.parser_version)
+                else await run_blocking(call=lambda: _parser_identity(parser=parser))
             )
             if request.implementation is not None and request.implementation != implementation:
                 raise IdempotencyConflictError
@@ -2131,7 +2167,11 @@ class Sources:
 
     async def _original_bytes(self, *, revision: SourceRevision, digest: ContentHash) -> bytes:
         async with self._open_original(revision=revision, digest=digest) as acquired:
-            return _raw_bytes(acquired=acquired, max_bytes=self._runtime.limits.max_source_bytes)
+            return await run_blocking(
+                call=lambda: _raw_bytes(
+                    acquired=acquired, max_bytes=self._runtime.limits.max_source_bytes
+                )
+            )
 
     async def copy_original(
         self,

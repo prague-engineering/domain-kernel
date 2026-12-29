@@ -137,8 +137,9 @@ class LimitRecord:
             if self.effective is not None
             else f"{self.state.value} (unit {self.unit})"
         )
+        verb = "reports" if self.state is LimitState.INAPPLICABLE else "uses"
         return (
-            f"{self.operation} uses {self.path} "
+            f"{self.operation} {verb} {self.path} "
             f"({self.origin.value}, configured {self.configured}). "
             f"Effective {effective}. Constraints {facts}. "
             f"Controlled by {', '.join(self.controlling)}. {self.next_action}"

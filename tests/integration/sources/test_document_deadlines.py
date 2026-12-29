@@ -12,7 +12,7 @@ from datetime import UTC, datetime
 from multiprocessing.connection import wait
 from multiprocessing.process import BaseProcess
 from pathlib import Path
-from threading import Event
+from threading import Event, get_ident
 from typing import TYPE_CHECKING, final
 
 import pytest
@@ -250,6 +250,55 @@ async def test_worker_group_lives_until_parent_collects_reply(
         assert len(result.successes) == 1
 
 
+@pytest.mark.parametrize("checkpoint", [1, 2])
+async def test_cancelling_parser_identity_waits_for_the_local_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, checkpoint: int
+) -> None:
+    project = await _client(
+        root=tmp_path, processing=dk.InMemoryProcessing(max_concurrent_sources=1)
+    ).create_project(name="orders")
+    file = _input(root=tmp_path)
+    entered = Event()
+    release = Event()
+    loop_thread = get_ident()
+    calls: list[int] = []
+
+    def version(_parser: RecordingParser) -> str:
+        calls.append(get_ident())
+        if len(calls) == checkpoint:
+            entered.set()
+            if calls[-1] != loop_thread:
+                assert release.wait(timeout=15)
+        return "1"
+
+    with monkeypatch.context() as patch:
+        patch.setattr(RecordingParser, "parser_version", property(version))
+        task = asyncio.create_task(project.ingest_document(document=file))
+        other = asyncio.create_task(asyncio.Event().wait())
+        try:
+            assert await asyncio.to_thread(entered.wait, timeout=10)
+            assert loop_thread not in calls
+            _ = other.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                _ = await other
+            assert not task.done()
+            _ = task.cancel()
+            await asyncio.sleep(0)
+            _ = task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+        finally:
+            release.set()
+            _ = other.cancel()
+            _ = await asyncio.gather(task, other, return_exceptions=True)
+        assert task.cancelled()
+    assert len(calls) == checkpoint
+    assert not (tmp_path / "entries").exists()
+    assert not (await project.list_sources()).items
+    retry = await project.ingest_document(document=file)
+    assert retry.intake is not None
+
+
 async def test_cancel_during_spawn_reaps_only_the_owned_worker(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -397,6 +446,7 @@ async def test_two_sequential_documents_get_separate_clocks_after_queue(
 
 async def test_processing_gate_releases_one_slot_and_rechecks_inspected_source(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     processing = dk.InMemoryProcessing(max_concurrent_sources=2)
     project = await _client(root=tmp_path, processing=processing).create_project(name="orders")
@@ -414,6 +464,13 @@ async def test_processing_gate_releases_one_slot_and_rechecks_inspected_source(
         )
     )
     _, _, (right_pid, _) = await _entries(root=tmp_path, count=3)
+    inspected = Event()
+
+    def version(_parser: RecordingParser) -> str:
+        inspected.set()
+        return "1"
+
+    monkeypatch.setattr(RecordingParser, "parser_version", property(version))
     queued = asyncio.create_task(
         project.ingest_document(document=_input(root=tmp_path, name="third.md", data=b"wait"))
     )
@@ -421,10 +478,12 @@ async def test_processing_gate_releases_one_slot_and_rechecks_inspected_source(
         # Both registered workers are still blocked, so no third parser may enter.
         await asyncio.sleep(0.25)
         assert not queued.done()
+        assert not inspected.is_set()
         admitted = 3  # Prior capture and both blocked revisions.
         assert len((tmp_path / "entries").read_text().splitlines()) == admitted
         (tmp_path / f"release-{left_pid}").touch()
         *_, (third_pid, _) = await _entries(root=tmp_path, count=4)
+        assert inspected.is_set()
         assert not right.done()
         _ = await left
         (tmp_path / f"release-{right_pid}").touch()

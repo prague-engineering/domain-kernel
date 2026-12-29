@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import socket
 import sys
@@ -9,6 +10,7 @@ import tempfile
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
+from threading import get_ident
 from typing import TYPE_CHECKING
 
 import pytest
@@ -35,6 +37,7 @@ class _Instrumented:
     journal: Path
     asset: Path
     owner: int
+    loop_thread: int
     installed: bool = False
 
     def _record(self, *, event: str) -> None:
@@ -62,6 +65,8 @@ class _Instrumented:
 
     @property
     def parser_version(self) -> str:
+        if os.getpid() == self.owner and get_ident() == self.loop_thread:
+            self._record(event="blocked-loop")
         self._record(event="host-resolver" if os.getpid() == self.owner else "worker-resolver")
         return self.selected.parser_version
 
@@ -74,6 +79,24 @@ class _Instrumented:
     ) -> Iterator[dk.ParsedText | dk.ParsedTable | dk.CoverageUnit]:
         self._record(event="parser")
         yield from self.selected.parse(content=content, descriptor=descriptor, limits=limits)
+
+
+async def _observe_identity_checks(
+    *, journal: Path, project: dk.Project, source: dk.Document, first: dk.IngestedSource
+) -> list[str]:
+    log = (await asyncio.to_thread(journal.read_text)).splitlines()
+    assert {"parser", "host-resolver", "worker-resolver", "worker-asset"} <= set(log)
+    assert log.count("parser") == 1
+    assert "network" not in log
+    replayed = await project.ingest_document(document=source, idempotency_key="initial")
+    assert replayed == first
+    after_replay = (await asyncio.to_thread(journal.read_text)).splitlines()
+    assert after_replay[len(log) :] == ["host-resolver"]
+    _ = await project.get_evidence(evidence=first.evidence[0])
+    log = (await asyncio.to_thread(journal.read_text)).splitlines()
+    assert "host-resolver" in log[len(after_replay) :]
+    assert "blocked-loop" not in log
+    return log
 
 
 async def test_hybrid_restores_pinned_local_asset_without_fetch_or_substitution(
@@ -93,7 +116,9 @@ async def test_hybrid_restores_pinned_local_asset_without_fetch_or_substitution(
         chunking="hybrid", tokenizer_path=asset, asset_root=approved
     )
     journal = tmp_path / "entries"
-    probed = _Instrumented(selected=selected, journal=journal, asset=asset, owner=os.getpid())
+    probed = _Instrumented(
+        selected=selected, journal=journal, asset=asset, owner=os.getpid(), loop_thread=get_ident()
+    )
     host_calls: list[str] = []
 
     def deny(*_args: object, **_kwargs: object) -> None:
@@ -113,13 +138,12 @@ async def test_hybrid_restores_pinned_local_asset_without_fetch_or_substitution(
     )
     project = await client.create_project(name="orders")
     source = dk.Document(kind=dk.DocumentFormat.MD, path="orders.md")
-    first = await project.ingest_document(document=source)
+    first = await project.ingest_document(document=source, idempotency_key="initial")
     assert first.intake is not None
     assert "/hybrid-v1/o200k_base/" in first.intake.processing.parser_version
-    log = journal.read_text().splitlines()
-    assert {"parser", "host-resolver", "worker-resolver", "worker-asset"} <= set(log)
-    assert log.count("parser") == 1
-    assert "network" not in log
+    log = await _observe_identity_checks(
+        journal=journal, project=project, source=source, first=first
+    )
     asset.unlink()
     inspected = await project.get_source(source_id=first.source_id)
     key = "recover"
@@ -141,7 +165,7 @@ async def test_hybrid_restores_pinned_local_asset_without_fetch_or_substitution(
     )
     assert restored.evidence == first.evidence
     current = journal.read_text().splitlines()
-    expected = 2
-    assert current.count("parser") == expected
+    assert current.count("parser") == log.count("parser") + 1
+    assert "blocked-loop" not in current
     assert "network" not in current
     assert not host_calls

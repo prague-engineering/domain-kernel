@@ -33,9 +33,12 @@ def test_parse_limit_preserves_default_and_python_origin(seconds: int | None) ->
     path = "processing.parse_timeout_seconds"
     default = dk.Client().inspect_configuration().limits[path]
     assert (default.configured, default.origin) == (300, dk.LimitOrigin.DEFAULT)
+    assert default.operation == "ingest_document"
     config = dk.ClientConfiguration(processing=dk.InMemoryProcessing(parse_timeout_seconds=seconds))
     report = dk.Client(config=config).inspect_configuration().limits
     timer = report[path]
+    assert timer.operation == "ingest_document"
+    assert "ingest_sources" not in timer.explanation
     assert timer.origin is dk.LimitOrigin.PYTHON
     assert timer.configured == timer.effective == seconds
     assert timer.unit == "seconds"
@@ -59,6 +62,7 @@ def test_toml_parse_timeout(tmp_path: Path, literal: str) -> None:
     record = (
         dk.Client(config=path).inspect_configuration().limits["processing.parse_timeout_seconds"]
     )
+    assert record.operation == "ingest_document"
     assert record.origin is dk.LimitOrigin.TOML
     assert record.configured == int(literal)
 

@@ -44,6 +44,18 @@ def _restrictions(*, kind: DocumentFormat | None) -> Iterator[tuple[str, int, st
         yield "format.max_field_characters", CSV_FIELD_CHARACTERS, "characters"
 
 
+def supplied_limits(*, limits: LimitReport) -> LimitReport:
+    """Keep the configured timer visible when a host payload needs no reader or parser."""
+    inactive = LimitConstraint(path=TIMEOUT_PATH, value=None, state=LimitState.INAPPLICABLE)
+    return LimitReport(
+        records=tuple(
+            replace(item, constraints=(inactive,)) if item.path == TIMEOUT_PATH else item
+            for item in limits
+            if not item.path.startswith("reader.")
+        )
+    )
+
+
 def applied_limits(
     *,
     limits: LimitReport,

@@ -12,6 +12,7 @@ import pytest
 
 import domain_kernel as dk
 from domain_kernel.configuration import FilesystemReader, Retention
+from domain_kernel.sources.application import deadlines
 from tests.support.document_parser import TextParser
 from tests.support.evidence_reader import OfflineResolver
 
@@ -101,6 +102,13 @@ async def test_authored_identity_survives_revision_and_restart(
     assert first.intake is not None
     (item,) = first.evidence
     assert first.intake.processing == item.processing
+    timer = first.intake.limits["processing.parse_timeout_seconds"]
+    assert project.inspect_document_limits(document=document)[timer.path] == timer
+    assert timer.configured == _DEFAULT_TIMEOUT
+    assert timer.state is dk.LimitState.INAPPLICABLE
+    assert timer.effective is None
+    assert "does not enforce" in timer.explanation
+    assert "increase" not in timer.explanation.lower()
     assert first.intake.coverage == (
         dk.CoverageUnit(locator=item.locator, status=dk.CoverageStatus.PROCESSED),
     )
@@ -136,6 +144,73 @@ async def test_authored_identity_survives_revision_and_restart(
 
 def _markdown(*, path: str) -> dk.Document:
     return dk.Document(path=path, kind=dk.DocumentFormat.MD)
+
+
+@pytest.mark.parametrize("filename", ["2026.md", "订单.md"], ids=["numeric", "unicode"])
+async def test_legacy_batch_uses_display_name_when_path_needs_a_key(
+    tmp_path: Path, filename: str
+) -> None:
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    _ = (inputs / filename).write_text(_ORDER)
+    project = await _client(root=tmp_path).create_project(name="orders")
+    file = _markdown(path=filename)
+    item = dk.SourceInput(source=file, display_name="Annual order")
+    legacy = await project.ingest_sources(sources=[item])
+    (success,) = legacy.successes
+    reopened = await _client(root=tmp_path).get_project(name="orders")
+    source = await reopened.get_source(name="annual-order")
+    assert source.id == success.ingested_source.source_id
+    assert source.display_name == "Annual order"
+    with pytest.raises(ValueError, match="explicit name when the file path"):
+        _ = await reopened.ingest_documents(documents=[item])
+    chosen = dk.SourceInput(source=file, display_name="Annual order", name="year-2026")
+    batch = await reopened.ingest_documents(documents=[chosen])
+    (resolved,) = batch.successes
+    assert resolved.input.name == "year-2026"
+    assert resolved.input.display_name == "Annual order"
+
+
+@pytest.mark.parametrize("seconds", [_DEFAULT_TIMEOUT, None])
+async def test_only_document_operations_advertise_the_parser_clock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, seconds: int | None
+) -> None:
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    _ = (inputs / "order.md").write_text(_ORDER)
+    file = _markdown(path="order.md")
+    client = _client(root=tmp_path, timeout=seconds)
+    project = await client.create_project(name="orders")
+    setting = "processing.parse_timeout_seconds"
+    timer = project.source_limits[setting]
+    assert timer == client.inspect_configuration().limits[setting]
+    assert setting not in {r.path for r in dk.inspect_limits(operation=project.ingest_sources)}
+    for operation in (
+        project.ingest_document,
+        project.ingest_document_revision,
+        project.ingest_documents,
+        project.get_evidence,
+    ):
+        inspected = dk.inspect_limits(operation=operation)[setting]
+        assert inspected == replace(timer, operation=operation.__name__)
+        assert operation.__name__ in inspected.explanation
+    ticks = iter((0, 300_001_000_000))
+    monkeypatch.setattr(deadlines, "monotonic_ns", lambda: next(ticks))
+    legacy = await project.ingest_sources(sources=[dk.SourceInput(source=file, name="legacy")])
+    (result,) = legacy.successes
+    assert result.ingested_source.intake is None
+    if seconds is None:
+        receipt = await project.ingest_document(document=file)
+        assert receipt.intake is not None
+        assert receipt.intake.limits[setting] == timer
+        assert timer.state is dk.LimitState.DISABLED
+        assert next(ticks) == 0
+    else:
+        with pytest.raises(dk.ResourceLimitError) as caught:
+            _ = await project.ingest_document(document=file)
+        assert caught.value.limit == timer
+    assert project.inspect_document_limits(document=file)[setting] == timer
+    assert "ingest_sources" not in timer.explanation
 
 
 @pytest.mark.parametrize("slots", [None, 1])

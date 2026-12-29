@@ -186,8 +186,11 @@ its own workers before retrying.
 
 ### Recover from a timeout
 
-The SDK starts one monotonic clock per document after the processing slot
-is available. A document gets 300 seconds by default. Completion exactly
+Use `ingest_document`, `ingest_document_revision` or `ingest_documents`
+for a supervised file parser. The older source methods do not enforce this
+deadline. Waiting for a slot and checking local parser assets happen before
+submission. The SDK starts one monotonic clock at submission and counts
+normalization. A file gets 300 seconds by default. Completion exactly
 at the deadline succeeds. A positive integer changes the allowance. For
 example, TOML supports the following override.
 

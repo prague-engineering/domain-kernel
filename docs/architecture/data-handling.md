@@ -76,10 +76,13 @@ configured ceiling. Invalid keywords or a foreign callable are refused.
   gets at most 350. A later eligible consolidation in the same run gets a
   fresh budget. Neither a durable stage clock nor a run clock exists.
   The independent [document parser clock](sources-and-evidence.md#inclusive-resource-controls)
-  defaults to 300 seconds per document. Only an explicit Python
+  defaults to 300 seconds per file. Configuration and project reports
+  identify `ingest_document` as its default operation. Inspect the bound
+  revision or batch method for that operation's limits. Only an explicit Python
   `processing.parse_timeout_seconds=None` disables the SDK parser timer.
   A declared parser ceiling still controls. An undisclosed host limit
-  remains unknown. Listing retains its separate 60-second default.
+  remains unknown. Listing retains its separate 60-second default. The
+  legacy source methods do not supervise the document parsing deadline.
 - `dk.inspect_limits(operation=model.iter_review_cases, page_size=25)`
   inspects a bound iterator. `dk.inspect_limits(operation=project.ingest_sources,
   max_files=4)` uses that project's ceilings. Detached operations such as

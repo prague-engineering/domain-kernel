@@ -34,7 +34,13 @@ Processing fingerprints remain separate from source identity. Parsing the same d
 
 Sources follow the shared [naming conventions](workspace-and-configuration.md#project-and-model-names).
 
-The SDK generates a permanent `SourceId` and a stable lookup name from the supplied display name, unless an explicit name is provided. Supplying `name` alone is also supported.
+The SDK generates a permanent `SourceId`. For `ingest_source` and an
+explicit `SourceInput` in `ingest_sources`, the SDK derives a stable lookup
+name from the supplied display name unless an explicit name is provided.
+Supplying `name` alone is also supported. For example, a file named
+`2026.md` with `display_name="Annual order"` gets the lookup name
+`annual-order`. The [document methods](#document-intake) derive a file's
+lookup name from its path. Supply `name="year-2026"` for this numeric stem.
 
 Source names are unique within the project's source catalog, independently of model names. Display names may repeat.
 
@@ -201,6 +207,13 @@ applicable parser and format ceilings. Successful document receipts carry
 known, including on an individual batch failure. Reading `explanation`
 uses the detached facts and requires no access to the original.
 
+The configuration and project reports identify the parsing clock with
+`ingest_document`. Each document operation reports its own name. The
+deadline also covers a reparse of a document citation by `get_evidence`.
+A retained excerpt, statement or supplied capture needs no file parser.
+For statements and supplied captures the receipt preserves the configured
+duration and origin and marks this deadline `INAPPLICABLE`.
+
 | Setting under `processing` | Default | Charged work |
 |---|---:|---|
 | `max_source_bytes` | 64 MiB | Original file or canonical supplied input |
@@ -244,6 +257,12 @@ allowance can refuse a read without changing the saved receipt.
 If the page cap still admits the selection, changing only the representation
 of an omitted tail preserves the citation. Reusing an acquisition key still
 requires the original policy.
+
+Parser identity checks can read local assets. They share the processing
+limit and run outside the event loop, including on an exact retry. The SDK
+checks the version before opening a file and again after acquisition.
+The parsing clock starts at submission to the worker. Cancellation waits
+for an active asset check to release its slot.
 
 The [worker](../../src/domain_kernel/sources/infrastructure/parser_process.py)
 owns one terminable parser process and temporary directory. The worker
@@ -465,7 +484,10 @@ print(f"Ingested: {len(batch.successes)}")
 print(f"Failed: {len(batch.failures)}")
 ```
 
-The operation inherits the configured source-processing and file-selection limits.
+The operation inherits the configured size, concurrency and file-selection
+limits. A legacy parser receives the configured processing settings, but
+`ingest_sources` does not enforce a per-file parsing deadline. Use
+`ingest_documents` for supervised parsing and timeout recovery.
 
 Successful revisions remain available even when other independently selected sources fail.
 
