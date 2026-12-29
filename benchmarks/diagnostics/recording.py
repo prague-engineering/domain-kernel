@@ -9,6 +9,7 @@ from pydantic import BaseModel, JsonValue, NonNegativeInt, PositiveInt, TypeAdap
 
 from benchmarks.diagnostics.protocol import Limits, Profile
 from benchmarks.diagnostics.trace import Arm, Artifact, Digest, Text, fingerprint
+from benchmarks.procurement_run import DirectDraft
 from domain_kernel import ModelGateway, ModelRequest, ModelResponse
 from domain_kernel.discovery.application.errors.truncated_response_error import (
     TruncatedResponseError,
@@ -16,6 +17,9 @@ from domain_kernel.discovery.application.errors.truncated_response_error import 
 from domain_kernel.discovery.application.protocols.schema_discovery_gateway import (
     SchemaDiscoveryGateway,
 )
+from domain_kernel.discovery.application.schemas.compact.orientation import _Orientation
+from domain_kernel.discovery.application.schemas.compact.span_draft import _SpanDraft
+from domain_kernel.discovery.application.schemas.compact.span_repair import _SpanRepair
 
 if TYPE_CHECKING:
     from domain_kernel.discovery.application.results.truncated_response import TruncatedResponse
@@ -37,7 +41,8 @@ def _stable_source(source: JsonValue) -> None:
                     _ = fields.pop(key, None)
 
 
-def _normalize_inputs(inputs: JsonValue) -> None:
+def normalize_inputs(inputs: JsonValue) -> None:
+    """Remove volatile source identifiers from detached groups before comparison."""
     if isinstance(inputs, list):
         for part in inputs:
             citations = part.get("evidence") if isinstance(part, dict) else None
@@ -70,7 +75,7 @@ def _template(payload: str) -> str:
             revision = fields.get("revision") if isinstance(fields, dict) else None
             if isinstance(revision, dict):
                 _stable_source(revision.get("fields"))
-    _normalize_inputs(data.get("inputs"))
+    normalize_inputs(data.get("inputs"))
     return fingerprint(json.dumps([data, frame], sort_keys=True, allow_nan=False).encode())
 
 
@@ -86,6 +91,8 @@ class _Envelope(BaseModel):
     inputs: tuple[_Group, ...]
     max_output_tokens: PositiveInt | None = None
     context_json: str | None
+    timeout_seconds: float | None = None
+    discovery_output_bytes: PositiveInt | None = None
 
 
 class Specification(Artifact):
@@ -150,6 +157,26 @@ class Attempt(Artifact):
             and (self.status != "returned" or (bool(self.raw) and self.model == expected_model))
             and (self.model is None or self.model == expected_model)
         )
+
+    def structured(self) -> bool:
+        """Use the installed reader's structural contracts without rerunning inference."""
+        if self.status != "returned" or not self.raw:
+            return False
+        try:
+            match self.spec.stage:
+                case "schema-compact-orientation":
+                    _ = _Orientation.model_validate_json(self.raw)
+                case "schema-compact-draft":
+                    _ = _SpanDraft.model_validate_json(self.raw)
+                case "schema-compact-repair":
+                    _ = _SpanRepair.model_validate_json(self.raw)
+                case "procurement_direct":
+                    _ = DirectDraft.model_validate_json(self.raw)
+                case _:
+                    _ = _OBJECT.validate_json(self.raw)
+        except ValueError:
+            return False
+        return True
 
     @property
     def identity(self) -> str:
@@ -263,21 +290,14 @@ class Work(Artifact):
             total += value
         return total
 
-    def audit(
+    def binding_issues(
         self, *, expected: Conditions, stages: tuple[Specification, ...], extraction_only: bool
     ) -> tuple[str, ...]:
-        """Retain all reasons that preclude a comparison, independently of semantic quality."""
+        """Check the assignment, stage sequence and the independently tracked transport."""
         issues: list[str] = []
         omit: set[str] = set() if extraction_only else {"retrieval"}
         if self.conditions.model_dump(exclude=omit) != expected.model_dump(exclude=omit):
             issues.append("unmatched conditions")
-        limits = expected.profile.limits
-        if self.context_tokens is None:
-            issues.append("unknown context")
-        elif self.context_tokens > limits.context_tokens or self.terminal == "ineligible":
-            issues.append("ineligible window")
-        if self.terminal != "complete" or not self.attempts:
-            issues.append("incomplete assignment")
         if tuple(send.identity for send in self.attempts) != self.transport_identities:
             issues.append("unreconciled transport")
         if any(
@@ -288,12 +308,44 @@ class Work(Artifact):
             issues.append("changed request or model")
         if not self.ordered(stages):
             issues.append("missing or reordered attempt")
+        return tuple(issues)
+
+    def consumption_issues(self, expected: Conditions) -> tuple[str, ...]:
+        """Retain incomplete results and resource limits separately from identity."""
+        issues: list[str] = []
+        limits = expected.profile.limits
+        if self.context_tokens is None:
+            issues.append("unknown context")
+        elif self.context_tokens > limits.context_tokens or self.terminal == "ineligible":
+            issues.append("ineligible window")
+        if self.terminal != "complete" or not self.attempts or not self.finished_stages():
+            issues.append("incomplete assignment")
         if sum(send.elapsed_ns for send in self.attempts) > self.elapsed_ns:
             issues.append("inconsistent elapsed time")
         if not self._opportunity(limits):
             issues.append("unverified or conflicting per-send allowance")
         issues.extend(self._resources(expected))
         return tuple(issues)
+
+    def audit(
+        self, *, expected: Conditions, stages: tuple[Specification, ...], extraction_only: bool
+    ) -> tuple[str, ...]:
+        """Reconcile both identity and consumption for a single task."""
+        return self.binding_issues(
+            expected=expected, stages=stages, extraction_only=extraction_only
+        ) + self.consumption_issues(expected)
+
+    def final_attempts(self) -> tuple[Attempt, ...]:
+        """Keep retries within a logical pass, even for a shared provider schema."""
+        return tuple(
+            send
+            for i, send in enumerate(self.attempts)
+            if i + 1 == len(self.attempts) or self.attempts[i + 1].stage != send.stage
+        )
+
+    def finished_stages(self) -> bool:
+        """Only the final attempt in each pass can establish a usable structured response."""
+        return bool(self.attempts) and all(send.structured() for send in self.final_attempts())
 
     def _opportunity(self, limits: Limits) -> bool:
         """Reconcile actual transport caps, SDK requests and usage independently."""
@@ -308,6 +360,12 @@ class Work(Artifact):
                 return False
             if (
                 bound != limits.per_send_output
+                or request.timeout_seconds is None
+                or not request.timeout_seconds >= limits.deadline_s
+                or (
+                    request.discovery_output_bytes is not None
+                    and request.discovery_output_bytes < limits.output_bytes
+                )
                 or (request.max_output_tokens is not None and request.max_output_tokens < bound)
                 or (send.input_tokens is not None and send.input_tokens > limits.per_send_input)
                 or (send.output_tokens is not None and send.output_tokens > bound)

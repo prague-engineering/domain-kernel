@@ -39,8 +39,8 @@ class Fixture(Artifact):
     access: Labels
     recorded_at: PositiveInt
     rights: Text
-    rights_verified: Literal[True]
-    ancestry_verified: Literal[True]
+    rights_verified: bool
+    ancestry_verified: bool
     custodian: Text
     author: Text
     categories: tuple[Category, ...]
@@ -52,7 +52,14 @@ class Fixture(Artifact):
     expectations: Digest
     negative_probes: Digest
     split: Literal["development"]
-    exposed: Literal[True]
+    exposed: bool
+
+    @model_validator(mode="after")
+    def check_affirmations(self) -> Self:
+        """Strict bool fields reject numeric substitutes before validating consent."""
+        if not (self.rights_verified and self.ancestry_verified and self.exposed):
+            raise ValueError("Missing permission, lineage or exposure record")
+        return self
 
 
 class Register(Artifact):

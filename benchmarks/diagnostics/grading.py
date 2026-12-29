@@ -62,17 +62,29 @@ class Clock(Artifact):
         """Elapsed time includes waits."""
         return self.stop_s - active_seconds(self.intervals)
 
+    @property
+    def correction_seconds(self) -> int:
+        """Count actual edit time separately from all other active work."""
+        return sum(
+            end - start for activity, start, end in self.intervals if activity == "correction"
+        )
+
+    @property
+    def correction_count(self) -> int:
+        """Adjacent recorded intervals form one continuous editing episode."""
+        return sum(
+            activity == "correction" and (i == 0 or self.intervals[i - 1][0] != "correction")
+            for i, (activity, _, _) in enumerate(self.intervals)
+        )
+
     def within(self, rule: Rule) -> bool:
         """Apply inclusive limits for each task, including manual work."""
-        corrections = [
-            end - start for activity, start, end in self.intervals if activity == "correction"
-        ]
         return (
             self.end == "confirmed"
             and self.stop_s <= rule.elapsed_s
             and active_seconds(self.intervals) <= rule.active_s
-            and sum(corrections) <= rule.correction_s
-            and len(corrections) <= rule.max_corrections
+            and self.correction_seconds <= rule.correction_s
+            and self.correction_count <= rule.max_corrections
         )
 
 

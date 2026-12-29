@@ -2,7 +2,7 @@
 
 import json
 from dataclasses import dataclass
-from typing import Self
+from typing import Literal, Self
 
 from pydantic import PositiveInt
 
@@ -16,16 +16,18 @@ from benchmarks.diagnostics.grading import (
     active_seconds,
     paired_interval,
 )
+from benchmarks.diagnostics.parity import Material
 from benchmarks.diagnostics.protocol import (
     Approval,
     Authority,
     Fixture,
+    Limits,
     Protocol,
     Register,
     Rule,
     Task,
 )
-from benchmarks.diagnostics.recording import Conditions, Specification, Work
+from benchmarks.diagnostics.recording import Attempt, Conditions, Specification, Work
 from benchmarks.diagnostics.trace import (
     Arm,
     Artifact,
@@ -54,18 +56,18 @@ class Method(Artifact):
 
     def has_required(self, work: Work) -> bool:
         """Require a response for each protected stage, in the assigned order."""
-        observed = tuple(
-            dict.fromkeys(
-                send.spec.stage for send in work.attempts if send.status == "returned" and send.raw
-            )
+        stages = tuple(send.stage for send in work.final_attempts())
+        return (
+            work.finished_stages()
+            and tuple(stage for stage in stages if stage in self.required) == self.required
         )
-        return tuple(stage for stage in observed if stage in self.required) == self.required
 
 
 class Methods(Artifact):
     """Signed stage and input roster, shared across profiles."""
 
     items: tuple[Method, ...]
+    materials: tuple[Material, ...]
 
 
 class Answer(Artifact):
@@ -118,6 +120,30 @@ class Submission(Artifact):
             blind_id=self.blind_id, answers=tuple(Answer.from_trace(t) for t in self.traces)
         )
 
+    def measurement_issues(self, conditions: Conditions) -> tuple[str, ...]:
+        """Retain incomplete consumption and missing semantic or clock evidence."""
+        reasons = list(self.work.consumption_issues(conditions))
+        if any(
+            row.state not in ("observed", "not applicable")
+            for trace in self.traces
+            for row in trace.rows
+        ):
+            reasons.append("incomplete observations")
+        if self.changed_by_reviewer() and not (self.clock and self.clock.correction_seconds):
+            reasons.append("missing correction time")
+        if self.clock is None or self.clock.completion_s is None:
+            reasons.append("unfinished clock")
+        return tuple(reasons)
+
+    def changed_by_reviewer(self) -> bool:
+        """A witnessed change from automated handoff to confirmed review requires edit time."""
+        return any(
+            answer.handoff is not None
+            and answer.reviewed is not None
+            and answer.handoff != answer.reviewed
+            for answer in self.packet().answers
+        )
+
     def verify_assessment(self, grade: Assessment, rule: Rule) -> None:
         """Missing required answers must agree with the confirmed, signed labels."""
         answers = self.packet().answers
@@ -159,6 +185,7 @@ class Witness(Artifact):
     build: Digest
     inputs: Digest
     negative_probes: Digest
+    effective_limits: Limits
     started_at: PositiveInt
     stopped_at: PositiveInt
     task_and_tools: Digest
@@ -176,6 +203,7 @@ class Witness(Artifact):
             and self.subject == plan.subject
             and self.build == plan.build
             and self.inputs == item.inputs
+            and self.effective_limits == submission.work.conditions.profile.limits
             and self.task_and_tools == plan.task_and_tools
             and self.packet == submission.output_digest == submission.packet().digest()
             and self.stopped_at == stop
@@ -186,8 +214,7 @@ class Witness(Artifact):
             <= stop
             <= submission.observed_at
             < authority.expires_at
-            and submission.work.elapsed_ns
-            <= (submission.observed_at - self.started_at) * 1_000_000_000
+            and submission.work.elapsed_ns <= (stop - self.started_at) * 1_000_000_000
         )
 
 
@@ -249,6 +276,8 @@ class Criteria(Artifact):
 class ProfileReport(Artifact):
     """One named profile only. No selection, threshold tuning or cross-profile pooling."""
 
+    origin: Literal["synthetic", "live"]
+    protocol: Digest
     profile: Text
     compact: Summary
     direct: Summary
@@ -302,6 +331,8 @@ class ProfileReport(Artifact):
         return cls(
             limitations=tuple(limitations),
             criteria=criteria,
+            origin=plan.mode,
+            protocol=plan.digest(),
             profile=profile,
             compact=compact,
             direct=direct,
@@ -329,6 +360,18 @@ class Study:
             approvals=self.approvals,
             reproducing=reproducing,
         )
+        originals = {item.variant: item for item in self.register.entries}
+        sources = {item.variant: item for item in self.methods.materials}
+        if (
+            originals.keys() != sources.keys()
+            or len(sources) != len(self.methods.materials)
+            or any(
+                sources[key].digest() != item.inputs
+                or sources[key].question_pin() != item.questions
+                for key, item in originals.items()
+            )
+        ):
+            raise ValueError("Missing or altered common inputs")
         pins = {
             entry.variant: (entry.expectations, entry.negative_probes)
             for entry in self.register.entries
@@ -346,7 +389,9 @@ class Study:
                 or len(set(item.stages)) != len(item.stages)
                 or len(set(item.required)) != len(item.required)
                 or not item.required
-                or not set(item.required) <= {stage.stage for stage in item.stages}
+                or not {_provider(stage) for stage in item.required}
+                <= {stage.stage for stage in item.stages}
+                or {q for q, _, _ in item.probes} != {q.id for q in sources[item.variant].questions}
                 for item in self.methods.items
             )
         ):
@@ -371,6 +416,7 @@ class Study:
             task.blind_id for task in self.plan.tasks
         }:
             raise ValueError("Unexpected or duplicate submission")
+        conflicts = self._out_of_order(verified)
         return tuple(
             ProfileReport.from_rows(
                 profile=profile.name,
@@ -379,7 +425,11 @@ class Study:
                     (
                         task,
                         self._finding(
-                            task, index, by_id.get(task.blind_id), verified.get(task.blind_id)
+                            task,
+                            index,
+                            by_id.get(task.blind_id),
+                            verified.get(task.blind_id),
+                            ordered=task.blind_id not in conflicts,
                         ),
                     )
                     for index, task in enumerate(self.plan.tasks, 1)
@@ -389,8 +439,26 @@ class Study:
             for profile in self.plan.profiles
         )
 
+    def _out_of_order(self, verified: dict[str, Witness]) -> set[str]:
+        """One serial assignment at a time in the signed order, within and across profiles."""
+        sequence = [
+            verified[task.blind_id] for task in self.plan.tasks if task.blind_id in verified
+        ]
+        conflicts: set[str] = set()
+        for i, current in enumerate(sequence):
+            for prior in sequence[:i]:
+                if current.started_at < prior.stopped_at:
+                    conflicts.update((current.blind_id, prior.blind_id))
+        return conflicts
+
     def _finding(
-        self, task: Task, index: int, submission: Submission | None, receipt: Witness | None
+        self,
+        task: Task,
+        index: int,
+        submission: Submission | None,
+        receipt: Witness | None,
+        *,
+        ordered: bool,
     ) -> Finding:
         item = next(row for row in self.register.entries if row.variant == task.variant)
         if submission is None:
@@ -420,7 +488,7 @@ class Study:
         )
         work = submission.work
         reasons = list(
-            work.audit(
+            work.binding_issues(
                 expected=conditions,
                 stages=method.stages,
                 extraction_only=self.plan.scope == "extraction-only",
@@ -437,12 +505,46 @@ class Study:
         )
         if not verified:
             reasons.append("unverified subject, timing or submission")
-        if self.plan.mode == "live" and not self._live_path(submission):
+        material = next(m for m in self.methods.materials if m.variant == task.variant)
+        if not material.matches(work, extraction_only=self.plan.scope == "extraction-only"):
+            reasons.append("effective request differs from common inputs")
+        if not self._installed_path(submission):
             reasons.append("missing installed path or unmatched repair")
+        if not self._observed(task, item, method, submission):
+            reasons.append("unrelated observations")
+        attributable = not reasons
+        if not ordered:
+            reasons.append("out of order or overlapping assignments")
+        reasons.extend(submission.measurement_issues(conditions))
+        grade = None
+        if attributable:
+            try:
+                grade = self._grade(task, item, submission)
+            except ValueError:
+                reasons.append("unresolved judgment")
+        return Finding(
+            delivery=Delivery(
+                blind_id=task.blind_id,
+                family=item.family,
+                grade=grade,
+                clock=submission.clock,
+                complete=not reasons,
+                failed=work.terminal in {"failed", "incomplete", "ineligible"}
+                or (bool(work.attempts) and not work.finished_stages())
+                or (
+                    submission.clock is not None
+                    and submission.clock.end in {"abandoned", "timeout", "failed"}
+                ),
+                cost_micro_usd=work.cost_micro_usd,
+            ),
+            limitations=tuple(reasons),
+        )
+
+    def _observed(self, task: Task, item: Fixture, method: Method, submission: Submission) -> bool:
         witnessed = tuple(
             (t.key.question, t.key.observable, t.expected_digest()) for t in submission.traces
         )
-        if witnessed != method.probes or any(
+        return witnessed == method.probes and not any(
             (
                 t.key.origin,
                 t.key.run,
@@ -465,10 +567,10 @@ class Study:
                 item.parser,
                 item.capture,
             )
-            or any(row.state not in ("observed", "not applicable") for row in t.rows)
             for t in submission.traces
-        ):
-            reasons.append("incomplete or unrelated observations")
+        )
+
+    def _grade(self, task: Task, item: Fixture, submission: Submission) -> Assessment:
         panel = Panel(
             blind_id=task.blind_id,
             output_digest=submission.evidence_digest(),
@@ -477,49 +579,66 @@ class Study:
             consequential=True,
             ambiguous=False,
         )
-        try:
-            submission.check_seals(self.authority.expires_at)
-            grade = panel.resolve(
-                initial=submission.initial,
-                resolution=submission.resolution,
-                after=submission.observed_at,
-            )
-            submission.verify_assessment(grade, self.plan.rule)
-            if not verified:
-                grade = None
-        except ValueError:
-            reasons.append("unresolved judgment")
-            grade = None
-        if submission.clock is None or submission.clock.completion_s is None:
-            reasons.append("unfinished clock")
-        return Finding(
-            delivery=Delivery(
-                blind_id=task.blind_id,
-                family=item.family,
-                grade=grade,
-                clock=submission.clock,
-                complete=not reasons,
-                failed=work.terminal in {"failed", "incomplete", "ineligible"}
-                or (
-                    submission.clock is not None
-                    and submission.clock.end in {"abandoned", "timeout", "failed"}
-                ),
-                cost_micro_usd=work.cost_micro_usd,
-            ),
-            limitations=tuple(reasons),
+        submission.check_seals(self.authority.expires_at)
+        grade = panel.resolve(
+            initial=submission.initial,
+            resolution=submission.resolution,
+            after=submission.observed_at,
         )
+        submission.verify_assessment(grade, self.plan.rule)
+        return grade
 
     @staticmethod
-    def _live_path(submission: Submission) -> bool:
+    def _installed_path(submission: Submission) -> bool:
         """Verify the actual SDK path, including conditional discovery work."""
-        attempts = submission.work.attempts
-        if submission.work.arm == "direct":
-            return len(attempts) == 1 and attempts[0].stage == "procurement_direct"
-        stages = tuple(dict.fromkeys(a.stage for a in attempts))
-        if stages[:1] == ("schema-compact-orientation",):
-            stages = stages[1:]
-        targeted = stages[-1:] == ("targeted",)
-        required = ("schema-compact-draft", "whole-graph")
-        if stages not in (required, (*required, "targeted")):
+        work = submission.work
+        if work.terminal != "complete" or not work.finished_stages():
             return False
-        return all(t.grounded_gap is targeted for t in submission.traces)
+        attempts = work.final_attempts()
+        if any(_provider(a.stage) != a.spec.stage for a in attempts):
+            return False
+        stages = tuple(a.stage for a in attempts)
+        if work.arm == "direct":
+            if (
+                stages != ("procurement_direct",)
+                or len(work.attempts) != 1
+                or any(t.grounded_gap is not None for t in submission.traces)
+            ):
+                return False
+        else:
+            if stages[:1] == ("schema-compact-orientation",):
+                stages = stages[1:]
+            targeted = stages[-1:] == ("targeted",)
+            required = ("schema-compact-draft", "whole-graph")
+            if stages not in (required, (*required, "targeted")):
+                return False
+            if any(t.grounded_gap is not targeted for t in submission.traces):
+                return False
+        return _receipts_match(submission)
+
+
+def _provider(stage: str) -> str:
+    return "schema-compact-repair" if stage in ("whole-graph", "targeted") else stage
+
+
+def _receipts_match(submission: Submission) -> bool:
+    """Bind the first draft and each applicable edit to its own SDK send."""
+    work = submission.work
+    logical = {
+        "schema-compact-draft": Stage.RAW,
+        "procurement_direct": Stage.RAW,
+        "whole-graph": Stage.AUTOMATED,
+        "targeted": Stage.REPAIR,
+    }
+    receipts: dict[Stage, Attempt] = {}
+    for send in work.attempts:
+        if send.stage in logical:
+            _ = receipts.setdefault(logical[send.stage], send)
+    return all(
+        row.reading is not None
+        and row.reading.receipt == receipts[row.stage].identity
+        and (row.state == "failed" or receipts[row.stage].structured())
+        for trace in submission.traces
+        for row in trace.rows
+        if row.stage in receipts
+    )

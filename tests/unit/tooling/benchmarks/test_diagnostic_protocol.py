@@ -1,5 +1,7 @@
 """Synthetic preflight decisions with independent recorded chronology."""
 
+import json
+
 import pytest
 from pydantic import ValidationError
 
@@ -135,3 +137,15 @@ def test_arm_identity_must_not_appear_on_ballots() -> None:
         study.model_copy(
             update={"tasks": (first.model_copy(update={"blind_id": "direct-mock-hosted"}), *others)}
         ).verify_tasks(register())
+
+
+@pytest.mark.parametrize("flag", ["rights_verified", "ancestry_verified", "exposed"])
+def test_require_explicit_boolean_affirmations_in_register(flag: str) -> None:
+    original = register().entries[0]
+    assert Fixture.model_validate_json(original.model_dump_json()) == original
+    with pytest.raises(ValidationError):
+        _ = Fixture.model_validate_json(original.model_dump_json(exclude={flag}))
+    for value in (1, 0, "true", False, None):
+        payload = json.dumps({**original.model_dump(mode="json"), flag: value})
+        with pytest.raises(ValidationError):
+            _ = Fixture.model_validate_json(payload)

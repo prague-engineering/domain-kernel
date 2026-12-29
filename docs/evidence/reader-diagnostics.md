@@ -119,8 +119,10 @@ Neither path exposes every intermediate checkpoint.
   false branch condition. An unknown condition leaves a gap.
 - Follow the first transition away from the expected value. Keep later
   changes even after a recovery. Track newly missing and unexpected facts
-  separately. Restoring a subset alone adds no defect. With a gap, report the last observed
-  boundary and first known change. Rank exact changes by distinct affected
+  separately. Restoring a subset alone adds no defect. Count a failed
+  check as a failure. Carry the last interpretable value across that
+  failure. If a new difference appears after the gap, report the last
+  observed boundary and first known change. Rank exact changes by distinct affected
   families, breaking ties by stage name. A gap cannot confirm a cause.
 
 The separate [stipulated controls](../../benchmarks/diagnostics/controls.py)
@@ -162,6 +164,17 @@ evidence, schema meaning, model, decoding, order and limits, including
 selection. Extraction-only comparisons also require identical retrieval.
 Refuse over-window work without truncation. Preserve every failed assignment.
 
+Freeze one [input map](../../benchmarks/diagnostics/parity.py) per
+variant before the arm templates. Bind its digest to the register's
+`inputs` and its ordered question digest to `questions`. For each passage
+independently verify the parsed text and the SDK span rendering against
+the same citation metadata. Record both text digests and the digest of
+the normalized input group without the text. Match purpose, date, roles,
+source owners, question IDs and text. Check the original ordered groups
+for direct and orientation. Only end-to-end orientation may narrow the
+draft window. Match each review to that window. This check covers the
+single-question packets used here. Withhold an unsupported projection.
+
 Verify the actual SDK envelope at each send. The stage template covers
 the fixed fields, ordered text, source roles, citation locators and limits.
 It excludes run-specific IDs and acquisition times, attempt numbers and
@@ -169,7 +182,16 @@ the changing draft and gap records in the corresponding review requests.
 Preserve those fields in the complete envelope and independent arrival
 record. Record the provider's effective output allowance separately for
 each attempt. Withhold an unmatched or missing receipt. A small response
-does not establish the size of the allowed window.
+does not establish the size of the allowed window. Check deadline and
+byte opportunity against both SDK caps and independent host limits.
+
+Declare required logical passes in order. Compact needs
+`schema-compact-draft` and `whole-graph`, preceded by
+`schema-compact-orientation` when required by the input. A grounded gap
+adds `targeted`. The two edits share a provider schema and each needs its
+own returned response. Direct needs one `procurement_direct` send. Bind
+raw and edit readings to their SDK attempt identities. Preserve failures
+and missing receipts even if the terminal summary claims success.
 
 Release only the neutral `Submission.packet()` and authorized reference
 material to each judge. Inspect free text for method disclosures first.
@@ -179,14 +201,19 @@ packet digest as the submission output digest. The allocator binds votes
 to the private pre-vote `evidence_digest()` without showing work metadata.
 Supply independent host `Witness` records to reconciliation, including
 the sealed submission, packet, build, task, tools, inputs, negative probes
-and actual start and stop times. Retain the host originals. A locally
+and actual start and stop times. Run assignments serially in the sealed
+order. SDK work must fit between those times, even when the observation
+was recorded later. Retain the host originals. A locally
 computed digest alone cannot authenticate a voter, clock or dispatch.
 
 The [grading checks](../../benchmarks/diagnostics/grading.py) require
 independent sealed judgments on consequential cases and an uninvolved
 adjudicator on disagreement. Do not give graders method IDs, other votes
 or costs. Keep clocks through confirmation, including waits. Record setup
-and training separately. A critical omission at automated handoff still
+and training separately. Count contiguous correction intervals as one
+episode. An observed human change requires measured correction time.
+Withhold a grade for unrelated work. A separately verified veto survives
+missing costs. A critical omission at automated handoff still
 vetoes that method in the profile after a successful human correction.
 Record direct minus compact for paired family utility and mean resource
 differences per assignment. Keep the veto, minimum usefulness, resource

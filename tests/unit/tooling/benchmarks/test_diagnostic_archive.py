@@ -74,7 +74,22 @@ def test_changed_bytes_and_replacement_are_refused(tmp_path: Path) -> None:
 
 def test_separate_series_without_offline_recovery(tmp_path: Path) -> None:
     path = Path("docs/evidence/discovery-v23-scorecard.json")
-    original, fix = Scorecard.read(path).runs.values()
+    score = Scorecard.read(path)
+    original, fix = score.runs.values()
+    rendered = score.model_dump_json()
+    case = next(iter(original.cases.values()))
+    for mapping in (
+        score.runs,
+        score.recipe,
+        original.cases,
+        case.calls,
+        case.exact,
+        case.final.fixtures,
+    ):
+        assert not hasattr(mapping, "clear")
+        assert not hasattr(mapping, "__setitem__")
+    assert Scorecard.model_validate_json(rendered) == score
+    assert score.model_dump_json() == rendered
     assert tuple(len(c.initial.matched) for c in original.cases.values()) == (
         7,
         6,

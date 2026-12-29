@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, Self
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Annotated, Literal, Self
 
-from pydantic import PositiveInt, model_validator
+from pydantic import AfterValidator, PlainSerializer, PositiveInt, model_validator
 
 from benchmarks.diagnostics.trace import Artifact, Digest, Text, fingerprint
 from domain_kernel.discovery.application.errors.replay_unavailable_error import (
@@ -153,6 +155,13 @@ def verified(root: Path, *, manifest: Manifest, authorized_digest: str | None) -
     return Verified(root=root, manifest=manifest, identities=identities, _data=data)
 
 
+type _FrozenMap[T] = Annotated[
+    Mapping[str, T],
+    AfterValidator(MappingProxyType),
+    PlainSerializer(dict, return_type=dict[str, T]),
+]
+
+
 class Coverage(Artifact):
     """Historical single-assessor key. Clarifications have their own convention."""
 
@@ -160,7 +169,7 @@ class Coverage(Artifact):
     missed: tuple[str, ...]
     clarifications_matched: tuple[str, ...]
     clarifications_missed: tuple[str, ...]
-    fixtures: dict[str, bool]
+    fixtures: _FrozenMap[bool]
 
 
 class Case(Artifact):
@@ -170,8 +179,8 @@ class Case(Artifact):
     status: Text
     initial: Coverage
     final: Coverage
-    exact: dict[str, int]
-    calls: dict[str, int]
+    exact: _FrozenMap[int]
+    calls: _FrozenMap[int]
     metered_tokens: int
     unmetered_calls: int
     projected_draft_bytes: int
@@ -187,7 +196,7 @@ class Series(Artifact):
     pdf_checks: tuple[int, int] | None
     provider_calls: int
     metered_tokens: int
-    cases: dict[str, Case]
+    cases: _FrozenMap[Case]
 
     @model_validator(mode="after")
     def reconcile(self) -> Self:
@@ -225,8 +234,8 @@ class Scorecard(Artifact):
 
     workflow: Literal["schema-discovery-v23"]
     grading: Text
-    recipe: dict[str, str | int]
-    runs: dict[str, Series]
+    recipe: _FrozenMap[str | int]
+    runs: _FrozenMap[Series]
 
     @classmethod
     def read(cls, path: Path) -> Self:

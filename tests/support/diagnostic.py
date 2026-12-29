@@ -182,6 +182,7 @@ def request_payload(stage: str) -> str:
         {
             "request_id": stage,
             "provider_stage": stage,
+            "timeout_seconds": 600.0,
             "context_json": json.dumps({"attempt": 1, "purpose": "check charges"}),
             "response_schema_json": "{}",
             "instructions": "keep charges distinct",

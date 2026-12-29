@@ -31,7 +31,7 @@ def _work() -> Work:
         stage="selection",
         elapsed_ns=1,
         status="returned",
-        raw="raw",
+        raw="{}",
         model="model/a",
         provider_receipt="one",
         input_tokens=16384,
@@ -186,3 +186,11 @@ def test_a_small_return_does_not_prove_matching_provider_limits() -> None:
         assert "unverified or conflicting per-send allowance" in _audit(
             work.model_copy(update={"effective_output_limits": effective})
         )
+
+
+def test_truncated_last_pass_has_no_completed_assignment() -> None:
+    original = _work()
+    first, second = original.attempts
+    for status in ("truncated", "failed"):
+        last = second.model_copy(update={"status": status, "raw": "{"})
+        assert _audit(original.model_copy(update={"attempts": (first, last)}))

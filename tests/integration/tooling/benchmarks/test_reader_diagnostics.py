@@ -6,7 +6,8 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from benchmarks.diagnostics.freight import DIRECT, DRAFT, REVIEW, exercise
+from benchmarks.diagnostics.freight import DIRECT, DRAFT, ISSUED, PARSED, REVIEW, exercise
+from benchmarks.diagnostics.parity import Material, Passage, Question, Role
 from benchmarks.diagnostics.trace import Stage
 
 if TYPE_CHECKING:
@@ -28,8 +29,33 @@ async def test_two_installed_paths_and_reopened_result(tmp_path: Path) -> None:
         compact.work.conditions.questions
         == "0baa374de23f8e990c273bfdd05cfe1bc460cc7def239626dd1fd14fba297de2"
     )
+    material = Material(
+        variant="positive",
+        purpose="Track freight billing.",
+        as_of="2026-01-01",
+        questions=(Question(id="charges", text="Which freight amounts must remain distinct?"),),
+        roles=(
+            Role(
+                role="observed_practice",
+                publisher="warehouse",
+                effective_from=None,
+                effective_until=None,
+                supersedes=None,
+            ),
+        ),
+        passages=(
+            Passage(
+                parsed=PARSED,
+                issued=ISSUED,
+                citations="ded6702ff2e48ff7202d57003cd69547141c35daeee1ecb7a252aa6fd4cc4a98",
+            ),
+        ),
+    )
+    assert material.question_pin() == compact.work.conditions.questions
     for result in (compact, direct):
         work = result.work
+        assert material.matches(work, extraction_only=True)
+        assert work.finished_stages()
         assert work.terminal == "complete"
         assert work.total_tokens(output=False) == 0
         assert work.total_tokens(output=True) is None
@@ -92,6 +118,7 @@ async def test_failed_first_answer_is_not_lost(tmp_path: Path, arm: Arm) -> None
     result = await exercise(workspace=tmp_path / arm, arm=arm, mode="malformed")
     work = result.work
     assert work.terminal != "complete"
+    assert not work.finished_stages()
     assert [a.sdk_attempt for a in work.attempts] == ([1, 2, 3, 4] if arm == "open" else [None])
     assert len({a.identity for a in work.attempts}) == len(work.attempts)
     assert work.attempts[0].raw == '{"concepts":'
@@ -110,6 +137,8 @@ async def test_recovered_draft_keeps_first_failure_and_later_review(tmp_path: Pa
     workspace = tmp_path / "recovered"
     result = await exercise(workspace=workspace, arm="open", mode="recovered")
     assert result.work.terminal == "complete"
+    assert result.work.finished_stages()
+    assert not result.work.attempts[0].structured()
     assert [a.sdk_attempt for a in result.work.attempts] == [1, 2, 1]
     stages = {row.stage: row for row in result.trace.rows}
     assert stages[Stage.RAW].state == "failed"

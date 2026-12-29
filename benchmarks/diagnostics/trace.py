@@ -185,13 +185,21 @@ class Trace(Artifact):
         active = tuple(row for row in self.rows if row.state != "not applicable")
         values = tuple((row.stage.value, _damage(row, self.expected)) for row in active)
         positions = {row.stage.value: i for i, row in enumerate(active)}
+        events = list(losses(stages=values))
+        for index, row in enumerate(active):
+            if row.state == "failed":
+                # A failed check is a witnessed failure but never a new semantic baseline.
+                prior = next(
+                    (r.stage.value for r in reversed(active[:index]) if r.reading is not None), None
+                )
+                events.append((prior, row.stage.value))
         return tuple(
             Defect(
                 after=left,
                 by=right,
                 exact=left is not None and positions[right] == positions[left] + 1,
             )
-            for left, right in losses(stages=values)
+            for left, right in sorted(events, key=lambda event: positions[event[1]])
         )
 
 
@@ -205,10 +213,8 @@ class Defect(Artifact):
 
 def _damage(row: Row, expected: tuple[str, ...]) -> tuple[str, ...] | None:
     """Track individual missing and added facts, even during partial recovery."""
-    if row.reading is None:
+    if row.reading is None or row.reading.failure:
         return None
-    if row.reading.failure:
-        return ("failure " + row.reading.failure,)
     wanted = Counter(expected)
     actual = Counter(row.reading.value)
     lost = tuple("missing " + item for item in (wanted - actual).elements())

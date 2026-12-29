@@ -195,3 +195,15 @@ def test_measure_resource_increases_and_require_the_full_band() -> None:
     assert not result.meaningful
     assert Criteria.compare(rows=rows, rule=signed, interval=(-0.05, 0.05)).equivalent
     assert Criteria.compare(rows=rows, rule=signed, interval=(0.10, 0.20)).meaningful
+
+
+def test_adjacent_edits_count_as_one_episode() -> None:
+    clock = Clock(
+        setup_s=0,
+        training_s=0,
+        intervals=(("correction", 0, 10), ("correction", 10, 20), ("confirmation", 20, 21)),
+        end="confirmed",
+        stop_s=21,
+    )
+    assert clock.within(rule().model_copy(update={"max_corrections": 1}))
+    assert not clock.within(rule().model_copy(update={"max_corrections": 0}))

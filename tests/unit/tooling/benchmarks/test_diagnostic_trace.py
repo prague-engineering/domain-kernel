@@ -84,3 +84,19 @@ def test_partial_recovery_is_not_new_damage_but_a_relapse_is() -> None:
         _ = Trace.model_validate_json(
             recovered.model_copy(update={"grounded_gap": None}).model_dump_json()
         )
+
+
+def test_failure_cannot_create_a_second_semantic_loss_or_prove_a_cause() -> None:
+    prior = EXPECTED[1:]
+    same = control(
+        variant="persistent",
+        changes={Stage.RAW: prior, Stage.CITED: prior},
+        failure=Stage.NORMALIZED,
+    )
+    assert [loss.by for loss in same.defects()] == ["raw", "normalized"]
+    later = control(
+        variant="later",
+        changes={Stage.RAW: prior, Stage.CITED: EXPECTED[2:]},
+        failure=Stage.NORMALIZED,
+    )
+    assert later.defects()[-1] == Defect(after="raw", by="cited", exact=False)
