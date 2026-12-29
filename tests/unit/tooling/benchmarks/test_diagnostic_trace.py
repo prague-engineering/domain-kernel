@@ -100,3 +100,56 @@ def test_failure_cannot_create_a_second_semantic_loss_or_prove_a_cause() -> None
         failure=Stage.CITED,
     )
     assert later.defects()[-1] == Defect(after="raw", by="binding", exact=False)
+
+
+def test_reversed_surviving_roles_are_independent_of_an_omission() -> None:
+    original = EXPECTED[:2]
+    reversed_pair = tuple(reversed(original))
+    trace = control(
+        variant="mixed",
+        changes={
+            Stage.SELECTED: original,
+            Stage.ISSUED: reversed_pair,
+            Stage.RAW: (*reversed_pair, *EXPECTED[2:]),
+        },
+    )
+    assert trace.defects() == (
+        Defect(after="parsed", by="selected", exact=True),
+        Defect(after="selected", by="issued", exact=True),
+    )
+    hidden = control(
+        variant="mixed-gap",
+        changes={
+            Stage.SELECTED: original,
+            Stage.ISSUED: None,
+            Stage.RAW: (*reversed_pair, "new"),
+        },
+    )
+    assert hidden.defects()[-1] == Defect(after="selected", by="raw", exact=False)
+
+
+def test_new_reversals_are_recorded_even_during_partial_recovery() -> None:
+    a, b, c, *rest = EXPECTED
+    trace = control(
+        variant="two-orderings",
+        changes={
+            Stage.SELECTED: (b, a, c, *rest),
+            Stage.ISSUED: (c, b, a, *rest),
+            Stage.RAW: (c, a, b, *rest),
+            Stage.CITED: (a, c, b, *rest),
+        },
+    )
+    assert [loss.by for loss in trace.defects()] == ["selected", "issued"]
+
+
+def test_an_extra_duplicate_does_not_invent_an_order_change() -> None:
+    first, second, *rest = EXPECTED
+    row = control(
+        variant="double",
+        changes={
+            Stage.SELECTED: (first, first, second, *rest),
+            Stage.ISSUED: (first, second, first, *rest),
+            Stage.RAW: (second, first, first, *rest),
+        },
+    )
+    assert [loss.by for loss in row.defects()] == ["selected", "raw"]

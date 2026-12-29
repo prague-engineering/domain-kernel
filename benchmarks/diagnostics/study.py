@@ -16,7 +16,7 @@ from benchmarks.diagnostics.grading import (
     active_seconds,
     paired_interval,
 )
-from benchmarks.diagnostics.parity import Material
+from benchmarks.diagnostics.parity import Material, repair_questions
 from benchmarks.diagnostics.protocol import (
     Approval,
     Authority,
@@ -227,6 +227,20 @@ class Witness(Artifact):
             <= self.stopped_at
             <= submission.observed_at
             < authority.expires_at
+        )
+
+    def contradicts(self, submission: Submission) -> bool:
+        """A simultaneous positive mark cannot confirm absence at the same checkpoint."""
+        marked = {(link.question, link.observable, link.stage) for link in self.links}
+        handoff = Stage.RECONCILED if submission.work.arm == "open" else Stage.NORMALIZED
+        return any(
+            row.stage in (handoff, Stage.REVIEWED, Stage.REOPENED)
+            and row.state == "observed"
+            and row.reading
+            and not row.reading.value
+            and (t.key.question, t.key.observable, row.stage) in marked
+            for t in submission.traces
+            for row in t.rows
         )
 
     def covers(self, submission: Submission, method: Method) -> bool:
@@ -574,9 +588,9 @@ class Study:
             reasons.append("unverified or uncovered model output")
         reasons.extend(self._limitations(submission, receipt, conditions, ordered=ordered))
         grade = None
-        if attributable:
+        if attributable and receipt:
             try:
-                grade = self._grade(task, item, submission, covered=covered)
+                grade = self._grade(task, item, submission, receipt, covered=covered)
             except ValueError:
                 reasons.append("unresolved judgment")
         return Finding(
@@ -645,7 +659,7 @@ class Study:
     ) -> tuple[str, ...]:
         """Retain incomplete runs without losing independently witnessed harm."""
         issues = list(submission.measurement_issues(conditions))
-        if not self._installed_path(submission):
+        if not recorded_path(work=submission.work, traces=submission.traces):
             issues.append("missing installed path or unmatched repair")
         if receipt:
             issues.extend(receipt.measurement_issues(submission))
@@ -654,8 +668,10 @@ class Study:
         return tuple(issues)
 
     def _grade(
-        self, task: Task, item: Fixture, submission: Submission, *, covered: bool
+        self, task: Task, item: Fixture, submission: Submission, receipt: Witness, *, covered: bool
     ) -> Assessment | None:
+        if receipt.contradicts(submission):
+            raise ValueError("Conflicting observation and witness")
         panel = Panel(
             blind_id=task.blind_id,
             output_digest=submission.evidence_digest(),
@@ -673,47 +689,50 @@ class Study:
         submission.verify_assessment(grade, self.plan.rule)
         return grade if covered or grade.veto(self.plan.rule) else None
 
-    @staticmethod
-    def _installed_path(submission: Submission) -> bool:
-        """Verify the actual SDK path, including conditional discovery work."""
-        work = submission.work
-        attempts = work.final_attempts()
-        if any(_provider(a.stage) != a.spec.stage for a in attempts):
+
+def recorded_path(*, work: Work, traces: tuple[Trace, ...]) -> bool:
+    """Check receipt identities and branch applicability for the supplied traces."""
+    attempts = work.final_attempts()
+    if any(_provider(a.stage) != a.spec.stage for a in attempts):
+        return False
+    stages = tuple(a.stage for a in attempts)
+    if work.arm == "direct":
+        if (
+            stages != ("procurement_direct",)
+            or len(work.attempts) != 1
+            or any(t.grounded_gap is not None for t in traces)
+        ):
             return False
-        stages = tuple(a.stage for a in attempts)
-        if work.arm == "direct":
-            if (
-                stages != ("procurement_direct",)
-                or len(work.attempts) != 1
-                or any(t.grounded_gap is not None for t in submission.traces)
-            ):
-                return False
-        else:
-            if stages[:1] == ("schema-compact-orientation",):
-                stages = stages[1:]
-            targeted = stages[-1:] == ("targeted",)
-            required = ("schema-compact-draft", "whole-graph")
-            if stages not in (required, (*required, "targeted")):
-                return False
-            for trace in submission.traces:
-                failed = any(
-                    row.stage == Stage.AUTOMATED and row.state == "failed" for row in trace.rows
-                )
-                if failed:
-                    if targeted or trace.grounded_gap is not None:
-                        return False
-                elif trace.grounded_gap is not targeted:
-                    return False
-        return _receipts_match(submission)
+    else:
+        if stages[:1] == ("schema-compact-orientation",):
+            stages = stages[1:]
+        required = ("schema-compact-draft", "whole-graph")
+        if stages not in (required, (*required, "targeted")):
+            return False
+        try:
+            edited: frozenset[str] = (
+                repair_questions(attempts[-1]) if stages[-1] == "targeted" else frozenset()
+            )
+        except ValueError:
+            return False
+        if not all(_applies(t, edited) for t in traces):
+            return False
+    return _receipts_match(work, traces)
+
+
+def _applies(trace: Trace, edited: frozenset[str]) -> bool:
+    targeted = trace.key.question in edited
+    if any(row.stage == Stage.AUTOMATED and row.state == "failed" for row in trace.rows):
+        return not targeted and trace.grounded_gap is None
+    return trace.grounded_gap is targeted
 
 
 def _provider(stage: str) -> str:
     return "schema-compact-repair" if stage in ("whole-graph", "targeted") else stage
 
 
-def _receipts_match(submission: Submission) -> bool:
+def _receipts_match(work: Work, traces: tuple[Trace, ...]) -> bool:
     """Bind the first draft and each applicable edit to its own SDK send."""
-    work = submission.work
     logical = {
         "schema-compact-draft": Stage.RAW,
         "procurement_direct": Stage.RAW,
@@ -728,7 +747,7 @@ def _receipts_match(submission: Submission) -> bool:
         row.reading is not None
         and row.reading.receipt == receipts[row.stage].identity
         and (row.state == "failed" or receipts[row.stage].structured())
-        for trace in submission.traces
+        for trace in traces
         for row in trace.rows
-        if row.stage in receipts
+        if row.stage in receipts and row.state != "not applicable"
     )

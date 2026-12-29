@@ -137,7 +137,13 @@ def scripted_attempt(
             {"facet_id": 1, "question_id": "question", "text": "When is the amount due?"}
         ]
     if stage == "targeted":
-        context["grounded_gaps"] = [{"question_id": "question"}]
+        context["grounded_gaps"] = [
+            {
+                "question_id": "question",
+                "facet": "When is the amount due?",
+                "status": "missing_model",
+            }
+        ]
     if stage == DRAFT:
         context["original_passages"] = [1]
     payload = json.dumps(

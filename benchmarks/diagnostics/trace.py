@@ -215,6 +215,35 @@ class Defect(Artifact):
     exact: bool
 
 
+def _inversions(expected: tuple[str, ...], observed: tuple[str, ...]) -> tuple[str, ...]:
+    """Track only reversed pairs that cannot be explained by omissions or extras."""
+    if observed == expected:
+        return ()
+    slots: dict[str, list[int]] = {}
+    for i, word in enumerate(expected):
+        slots.setdefault(word, []).append(i)
+    counts = Counter(observed)
+    seen: Counter[str] = Counter()
+    before: list[int] = []
+    inversions: list[str] = []
+    for word in observed:
+        if word not in slots:
+            continue
+        positions = slots[word]
+        # With duplicates, use the latest possible match here and the
+        # earliest guaranteed match in the prefix. Never guess which copy fell out.
+        delta = counts[word] - len(positions)
+        latest = seen[word] + max(-delta, 0)
+        if latest < len(positions):
+            end = positions[latest]
+            inversions.extend(f"reversed {start} {end}" for start in before if start > end)
+        earliest = seen[word] - max(delta, 0)
+        if earliest >= 0:
+            before.append(positions[earliest])
+        seen[word] += 1
+    return tuple(inversions)
+
+
 def _damage(row: Row, expected: tuple[str, ...]) -> tuple[str, ...] | None:
     """Track individual missing and added facts, even during partial recovery."""
     if row.reading is None or row.reading.failure:
@@ -223,9 +252,7 @@ def _damage(row: Row, expected: tuple[str, ...]) -> tuple[str, ...] | None:
     actual = Counter(row.reading.value)
     lost = tuple("missing " + item for item in (wanted - actual).elements())
     extra = tuple("unexpected " + item for item in (actual - wanted).elements())
-    if not lost and not extra and row.reading.value != expected:
-        return ("changed order " + repr(row.reading.value),)
-    return lost + extra
+    return lost + extra + _inversions(expected, row.reading.value)
 
 
 def losses(

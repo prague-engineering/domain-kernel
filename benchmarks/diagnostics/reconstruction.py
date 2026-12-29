@@ -93,6 +93,9 @@ class Reconstruction(Artifact):
             if row.stage in answers and row.state == "observed" and row.reading
             for value in row.reading.value
         )
+        raw_positions = {(m.kind, m.position) for m in links if m.stage == Stage.RAW}
+        if raw_positions != answers[Stage.RAW].keys():
+            return False
         return tuple(
             (m.question, m.observable, m.stage, m.value) for m in links
         ) == requested and all(

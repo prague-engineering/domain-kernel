@@ -6,7 +6,7 @@ import pytest
 from pydantic import JsonValue, TypeAdapter
 
 from benchmarks.diagnostics.recording import Specification
-from benchmarks.diagnostics.study import Methods, Study, Submission
+from benchmarks.diagnostics.study import Methods, Study, Submission, Witness
 from benchmarks.diagnostics.trace import INVENTORY, Stage, Trace
 from benchmarks.diagnostics.views import View
 from benchmarks.procurement_run import DirectDraft
@@ -829,3 +829,69 @@ def test_a_hidden_unsigned_or_unsupported_proposal_cannot_collect_a_positive_gra
         assert failed.direct.vetoed == (row.blind_id,)
         assert failed.direct.minimum_met is False
         assert not failed.direct.usable
+
+
+def _missing_value(trace: Trace, checkpoint: Stage) -> Trace:
+    return Trace.collect(
+        key=trace.key,
+        expected=trace.expected,
+        grounded_gap=trace.grounded_gap,
+        readings={
+            r.stage: r.reading.model_copy(update={"value": ()})
+            if r.stage == checkpoint
+            else r.reading
+            for r in trace.rows
+            if r.reading
+        },
+    )
+
+
+@pytest.mark.parametrize("index", [0, 1])
+def test_an_empty_observation_cannot_hide_actual_first_answers(index: int) -> None:
+    study = simulated_study()
+    original = simulated_submission(study.plan.tasks[index], index + 1)
+    traces = tuple(_missing_value(t, Stage.RAW) for t in original.traces)
+    row = Submission.model_validate_json(
+        _regrade(original.model_copy(update={"traces": traces})).model_dump_json()
+    )
+    witness = Witness.model_validate_json(observed_witness(study, row).model_dump_json())
+    result = study.reconcile((row,), witnesses=(witness,))[0]
+    arm = result.direct if index else result.compact
+    assert not arm.usable
+    assert arm.minimum_met is None
+    assert "unverified or uncovered model output" in result.findings[index].limitations
+
+
+@pytest.mark.parametrize("index", [0, 1])
+def test_positive_mark_for_the_same_fact_conflicts_with_a_claimed_omission(index: int) -> None:
+    study = simulated_study()
+    original = simulated_submission(study.plan.tasks[index], index + 1)
+    record = observed_witness(study, original)
+    handoff = Stage.NORMALIZED if index else Stage.RECONCILED
+    first, other = original.traces
+    assert any(
+        link.stage == handoff and link.observable == first.key.observable for link in record.links
+    )
+    votes = tuple(
+        v.model_copy(
+            update={
+                "assessment": v.assessment.model_copy(update={"omitted": (first.key.observable,)})
+            }
+        )
+        for v in original.initial
+    )
+    row = _regrade(
+        original.model_copy(
+            update={"traces": (_missing_value(first, handoff), other), "initial": votes}
+        )
+    )
+    witness = record.model_copy(update={"submission": row.digest(), "packet": row.output_digest})
+    report = study.reconcile(
+        (Submission.model_validate_json(row.model_dump_json()),),
+        witnesses=(Witness.model_validate_json(witness.model_dump_json()),),
+    )[0]
+    arm = report.direct if index else report.compact
+    assert not arm.usable
+    assert not arm.vetoed
+    assert arm.minimum_met is None
+    assert "unresolved judgment" in report.findings[index].limitations

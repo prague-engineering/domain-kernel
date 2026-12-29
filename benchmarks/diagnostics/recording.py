@@ -66,8 +66,23 @@ def _selected(data: dict[str, JsonValue], frame: dict[str, JsonValue], *, static
     }:
         raise ValueError("Only a compact downstream template can use a selected window")
     _ = data.pop("inputs", None)
+    if frame.get("review_pass") == "targeted":
+        _ = frame.pop("question_targets", None)
+        _ = frame.pop("question_scope", None)
     for key in ("question_plan", "vocabulary", "original_passages"):
         _ = frame.pop(key, None)
+
+
+def _context_sources(sources: JsonValue) -> None:
+    """Compare both sides of a supersession by stable revision and origin."""
+    if isinstance(sources, list):
+        for source in sources:
+            fields = source.get("fields") if isinstance(source, dict) else None
+            if isinstance(fields, dict):
+                for key in ("revision", "supersedes"):
+                    revision = fields.get(key)
+                    if isinstance(revision, dict):
+                        _stable_source(revision.get("fields"))
 
 
 def request_digest(payload: str, *, static: bool, selected_window: bool = False) -> str:
@@ -87,13 +102,7 @@ def request_digest(payload: str, *, static: bool, selected_window: bool = False)
             frame["read_only"] = []
         if frame.get("review_pass") == "targeted":
             _ = frame.pop("grounded_gaps", None)
-    sources = frame.get("source_context")
-    if isinstance(sources, list):
-        for source in sources:
-            fields = source.get("fields") if isinstance(source, dict) else None
-            revision = fields.get("revision") if isinstance(fields, dict) else None
-            if isinstance(revision, dict):
-                _stable_source(revision.get("fields"))
+    _context_sources(frame.get("source_context"))
     normalize_inputs(data.get("inputs"))
     return fingerprint(json.dumps([data, frame], sort_keys=True, allow_nan=False).encode())
 

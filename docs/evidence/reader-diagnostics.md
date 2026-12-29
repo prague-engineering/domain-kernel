@@ -126,7 +126,10 @@ with their recorded revision and inventory. Preserve those original bytes.
   false branch condition. An unknown condition leaves a gap.
 - Follow the first transition away from the expected value. Keep later
   changes even after a recovery. Track newly missing and unexpected facts
-  separately. Restoring a subset alone adds no defect. Count a failed
+  separately from reversals of surviving roles. Retain the identity of
+  each reversed pair across unrelated omissions and recoveries. With
+  repeated values count only demonstrated reversals. Restoring a subset
+  alone adds no defect. Count a failed
   check as a failure. Carry the last interpretable value across that
   failure. If a new difference appears after the gap, report the last
   observed boundary and first known change. Rank exact changes by distinct affected
@@ -178,7 +181,12 @@ variant before the arm templates. Bind its digest to the register's
 independently verify the parsed text and the SDK span rendering against
 the same citation metadata. Record both text digests and the digest of
 the normalized input group without the text. Match purpose, date, roles,
-source owners, question IDs and text. Check the original ordered groups
+source owners, question IDs and text. For multiple sources bind each
+`Role.source` to the packet's source name and `Role.revision` to its
+full lowercase SHA-256 digest. Check effective dates and both sides of
+supersession against the exact captured revisions. The direct request
+identifies the older source by name. Compact carries its revision record.
+Check the original ordered groups
 for direct and orientation. Only end-to-end orientation may narrow the
 draft window. Match the first review to that window. For a targeted
 repair in an end-to-end comparison, the installed SDK can select a new
@@ -199,7 +207,8 @@ scope and settings while leaving the plan, vocabulary, original passage
 numbers and selected groups to the approved SDK and material checks.
 Use exact groups for orientation, direct and fixed retrieval. Never use
 a variable template for extraction-only claims. Preserve the complete
-envelope and independent arrival record even for changing fields. For each returned or truncated response, retain the SHA-256
+envelope and independent arrival record even for changing fields.
+For each returned or truncated response, retain the SHA-256
 of the reported endpoint's exact UTF-8 bytes separately from the authorized
 endpoint. Record a separate transport endpoint digest for each observed
 attempt. Match both records to the signed profile. Withhold a comparison
@@ -213,7 +222,11 @@ byte opportunity against both SDK caps and independent host limits.
 Declare required logical passes in order. Compact needs
 `schema-compact-draft` and `whole-graph`, preceded by
 `schema-compact-orientation` when required by the input. A grounded gap
-adds `targeted`. The two edits share a provider schema and each needs its
+adds `targeted`. Keep the initial question set and IDs. A targeted
+pass includes only the original positions and texts of the missing
+questions, in order. Verify that subset against the recorded gaps and
+independent replay. Only those questions receive a repair observation.
+The two edits share a provider schema and each needs its
 own returned response. Direct needs one `procurement_direct` send. Bind
 raw and edit readings to their SDK attempt identities. Preserve failures
 and missing receipts even if the terminal summary claims success.
@@ -249,8 +262,12 @@ trace, stage and value order. Record the kind, one-based position and
 full literal meaning or clarification. For raw direct answers use proposal
 order. For raw compact answers count concepts then relationships. At the
 other checkpoints use the neutral proposal order. Number clarifications
-separately. An empty answer has no link. Every delivered item needs a
-corresponding mark and every claim needs anchors. Withhold credit when
+separately. Normalize concept IDs before comparing ordered relationships,
+then normalize rule references. Withhold an ambiguous reference. An
+empty answer has no link. A contrary mark for the same fact at that
+checkpoint leaves the judgment unresolved. Require coverage in both
+directions, including the first response. Every delivered item needs
+a corresponding mark and every claim needs anchors. Withhold credit when
 coverage is incomplete. Keep attributable signed harm, including a
 verified omission when a different observable is missing.
 These checks verify presence and identity.

@@ -73,3 +73,30 @@ def test_unresolved_or_duplicate_graph_references_are_never_grounded() -> None:
         _ = View.from_blind(graph.model_copy(update={"proposals": (bill, bill)}))
     with pytest.raises(ValueError, match="Non-neutral"):
         _ = View(proposals=graph.proposals, clarifications=())
+
+
+def test_reciprocal_relationships_and_rule_limits_break_ties_independently_of_runner_ids() -> None:
+    primary = _graph("input")
+    bill, levy, edge, rule = primary.proposals
+    assert rule.rule
+    inverse = edge.model_copy(
+        update={"id": "inverse", "source": edge.target, "target": edge.source}
+    )
+    alternate = rule.model_copy(
+        update={"id": "new", "rule": rule.rule.model_copy(update={"maximum": 2})}
+    )
+    combined = primary.model_copy(
+        update={"proposals": (bill, levy, edge, inverse, rule, alternate)}
+    )
+    reversed_order = combined.model_copy(update={"proposals": tuple(reversed(combined.proposals))})
+    first = View.from_blind(combined)
+    assert first.grounded()
+    assert first == View.from_blind(reversed_order)
+    assert first.digest() != View.from_blind(primary).digest()
+
+
+def test_indistinguishable_link_targets_require_independent_resolution() -> None:
+    base = _graph("input")
+    duplicate = base.proposals[0].model_copy(update={"id": "alternate"})
+    with pytest.raises(ValueError, match="Indistinguishable"):
+        _ = View.from_blind(base.model_copy(update={"proposals": (*base.proposals, duplicate)}))

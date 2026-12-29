@@ -1,5 +1,6 @@
 """Neutral, complete models for independent grading of both proposal formats."""
 
+from collections import Counter
 from typing import Literal, Self
 
 from pydantic import PositiveInt, model_validator
@@ -39,7 +40,6 @@ def _neutral(item: Proposal, names: dict[str, str]) -> Proposal:
         )
     return item.model_copy(
         update={
-            "id": names[item.id],
             "source": local(item.source),
             "target": local(item.target),
             "rule": rule,
@@ -76,6 +76,29 @@ def _grounded(item: Proposal, kinds: dict[str, str]) -> bool:
     )
 
 
+def _ordered(items: tuple[Proposal, ...]) -> tuple[Proposal, ...]:
+    """Resolve references in dependency order before comparing otherwise identical items."""
+    originals = {p.id for p in items}
+    if len(originals) != len(items) or any(not name.strip() for name in originals):
+        raise ValueError("Missing or repeated proposal identity")
+    referenced = {ref for p in items for ref in (p.source, p.target)}
+    for item in items:
+        if item.rule:
+            referenced.update((item.rule.focus, item.rule.relationship, item.rule.applicable_class))
+    names: dict[str, str] = {}
+    result: list[Proposal] = []
+    for kind in ("concept", "relationship", "rule"):
+        group = [_neutral(p, names) for p in items if p.kind == kind]
+        keys = {p.id: p.model_dump_json(exclude={"id"}) for p in group}
+        copies = Counter(keys.values())
+        for p in sorted(group, key=lambda p: keys[p.id]):
+            if copies[keys[p.id]] > 1 and p.id in referenced:
+                raise ValueError("Indistinguishable reference targets")
+            names[p.id] = f"p{len(result) + 1}"
+            result.append(p.model_copy(update={"id": names[p.id]}))
+    return tuple(result)
+
+
 class View(Artifact):
     """Full proposal content, including all anchors, unresolved matters and extra claims."""
 
@@ -94,15 +117,8 @@ class View(Artifact):
         """Keep every output. Reference pack mappings are outside this comparison."""
         if original.mappings:
             raise ValueError("Cannot omit mappings from blind comparison")
-        items = sorted(
-            original.proposals,
-            key=lambda p: p.model_dump_json(exclude={"id", "source", "target", "rule"}),
-        )
-        names = {p.id: f"p{i}" for i, p in enumerate(items, 1)}
-        if len(names) != len(items) or any(not name.strip() for name in names):
-            raise ValueError("Missing or repeated proposal identity")
         return cls(
-            proposals=tuple(_neutral(p, names) for p in items),
+            proposals=_ordered(original.proposals),
             clarifications=original.clarifications,
         )
 
@@ -132,6 +148,8 @@ class Outputs(Artifact):
         self, *, handoff: Stage, links: tuple[Link, ...], kinds: dict[tuple[str, str], Kind]
     ) -> bool:
         """Require complete review of every proposal, rule and clarification for credit."""
+        if any(kinds.get((link.question, link.observable)) != link.kind for link in links):
+            return False
         for stage, view in (
             (handoff, self.handoff),
             (Stage.REVIEWED, self.reviewed),
@@ -141,7 +159,5 @@ class Outputs(Artifact):
                 return False
             selected = [link for link in links if link.stage == stage]
             if {(link.kind, link.position) for link in selected} != view.targets().keys():
-                return False
-            if any(kinds.get((link.question, link.observable)) != link.kind for link in selected):
                 return False
         return self.reviewed == self.reopened
