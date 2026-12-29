@@ -145,14 +145,16 @@ class Panel(Artifact):
         required = 2 if self.consequential or self.ambiguous else 1
         if not self.authors or len(initial) != required:
             raise ValueError("Incomplete independent grades")
+        last_seal = max(v.sealed_at for v in initial)
+        final_seal = max(last_seal, resolution.sealed_at) if resolution else last_seal
+        if any(v.arm_access_at is not None and v.arm_access_at <= final_seal for v in initial):
+            raise ValueError("Require independent blind review through the last seal")
         involved = {author.strip().casefold() for author in self.authors}
         for vote in initial:
             if vote.sealed_at <= after:
                 raise ValueError("Preexisting judgment")
             self._verify(vote, involved)
-            if vote.peer_access_at is not None and vote.peer_access_at <= max(
-                v.sealed_at for v in initial
-            ):
+            if vote.peer_access_at is not None and vote.peer_access_at <= last_seal:
                 raise ValueError("Prior access to a peer grade")
         first = initial[0].assessment
         if all(v.assessment == first for v in initial):
@@ -164,9 +166,7 @@ class Panel(Artifact):
         self._verify(resolution, involved)
         if (
             resolution.peer_access_at is None
-            or not max(v.sealed_at for v in initial)
-            < resolution.peer_access_at
-            <= resolution.sealed_at
+            or not last_seal < resolution.peer_access_at <= resolution.sealed_at
         ):
             raise ValueError("Adjudicate after independent sealing")
         return resolution.assessment

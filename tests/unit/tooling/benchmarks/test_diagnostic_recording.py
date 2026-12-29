@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 from benchmarks.diagnostics.recording import Attempt, Conditions, Specification, Work
+from benchmarks.diagnostics.trace import fingerprint
 from tests.support.diagnostic import PIN, plan, request_payload
 
 OTHER = "2" * 64
@@ -33,6 +34,7 @@ def _work() -> Work:
         status="returned",
         raw="{}",
         model="model/a",
+        endpoint_digest=fingerprint(EXPECTED.profile.endpoint.encode()),
         provider_receipt="one",
         input_tokens=16384,
         output_tokens=0,
@@ -53,6 +55,7 @@ def _work() -> Work:
         conditions=EXPECTED,
         attempts=(selection, draft),
         transport_identities=(selection.identity, draft.identity),
+        transport_endpoints=(fingerprint(EXPECTED.profile.endpoint.encode()),) * 2,
         effective_output_limits=(8192, 8192),
         cost_micro_usd=0,
         context_tokens=32768,
@@ -194,3 +197,28 @@ def test_truncated_last_pass_has_no_completed_assignment() -> None:
     for status in ("truncated", "failed"):
         last = second.model_copy(update={"status": status, "raw": "{"})
         assert _audit(original.model_copy(update={"attempts": (first, last)}))
+
+
+@pytest.mark.parametrize("position", [0, 1])
+@pytest.mark.parametrize("status", ["returned", "truncated"])
+def test_any_reported_endpoint_conflict_invalidates_matching_profile_metadata(
+    position: int, status: str
+) -> None:
+    work = _work()
+    for endpoint, expected in (
+        (fingerprint(b"other route"), "different provider endpoint"),
+        (None, "unreported provider endpoint"),
+    ):
+        calls = list(work.attempts)
+        calls[position] = calls[position].model_copy(
+            update={"endpoint_digest": endpoint, "status": status}
+        )
+        assert expected in _audit(work.model_copy(update={"attempts": tuple(calls)}))
+
+
+def test_independent_route_evidence_must_cover_every_attempt() -> None:
+    work = _work()
+    expected = fingerprint(EXPECTED.profile.endpoint.encode())
+    for observed in (None, (), (expected,), (expected, OTHER)):
+        changed = work.model_copy(update={"transport_endpoints": observed})
+        assert "unreconciled transport endpoint" in _audit(changed)

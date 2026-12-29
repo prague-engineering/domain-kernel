@@ -47,6 +47,8 @@ ASSIGNED: tuple[tuple[Arm, Mode], ...] = (
     ("open", "dropped"),
     ("open", "partial"),
     ("open", "conflated"),
+    ("open", "unissued"),
+    ("open", "off-topic"),
     ("open", "recovered"),
     ("open", "malformed"),
     ("direct", "malformed"),
@@ -69,7 +71,7 @@ def _subject() -> str:
 class Freeze(Artifact):
     """This manifest contains synthetic assignments only and grants no live authority."""
 
-    version: Literal["synthetic.freight.v2"] = "synthetic.freight.v2"
+    version: Literal["synthetic.freight.v3"] = "synthetic.freight.v3"
     subject: Digest
     source: Digest
     parser: Digest
@@ -102,6 +104,8 @@ class Capture(Artifact):
             expected = (DRAFT, REVIEW, TARGETED) if work.arm == "open" else (DIRECT,)
             if (
                 work.transport_identities != tuple(a.identity for a in work.attempts)
+                or work.transport_endpoints != (fingerprint(b"in-process"),) * len(work.attempts)
+                or any(send.endpoint_digest != fingerprint(b"in-process") for send in work.attempts)
                 or work.conditions.profile.digest() != self.manifest.profile
                 or work.conditions.evidence != self.manifest.source
                 or (work.attempts and work.conditions.questions != self.manifest.questions)

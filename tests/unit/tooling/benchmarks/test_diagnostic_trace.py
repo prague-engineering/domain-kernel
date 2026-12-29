@@ -7,7 +7,7 @@ import pytest
 from benchmarks.diagnostics.controls import EXPECTED, control, controls
 from benchmarks.diagnostics.trace import Bundle, Defect, Stage, Trace, losses
 
-PIN = "89a38ef3518be56a891434c74791d736b41647a739d3c699ea6bee6e3a822d87"
+PIN = "b415fc3fc559183f429b8fd944268acf6fb06923f61f6feceed422283908ef05"
 
 
 def test_missing_selection_bounds_loss_and_keeps_adjacent_damage() -> None:
@@ -77,9 +77,9 @@ def test_missing_first_pass_cannot_be_exempted() -> None:
 def test_partial_recovery_is_not_new_damage_but_a_relapse_is() -> None:
     recovered = control(
         variant="partial",
-        changes={Stage.RAW: (), Stage.NORMALIZED: EXPECTED[1:], Stage.CITED: EXPECTED[2:]},
+        changes={Stage.RAW: (), Stage.CITED: EXPECTED[1:], Stage.BINDING: EXPECTED[2:]},
     )
-    assert [defect.by for defect in recovered.defects()] == ["raw", "cited"]
+    assert [defect.by for defect in recovered.defects()] == ["raw", "binding"]
     with pytest.raises(ValueError, match="grounded gap"):
         _ = Trace.model_validate_json(
             recovered.model_copy(update={"grounded_gap": None}).model_dump_json()
@@ -90,13 +90,13 @@ def test_failure_cannot_create_a_second_semantic_loss_or_prove_a_cause() -> None
     prior = EXPECTED[1:]
     same = control(
         variant="persistent",
-        changes={Stage.RAW: prior, Stage.CITED: prior},
-        failure=Stage.NORMALIZED,
+        changes={Stage.RAW: prior, Stage.BINDING: prior},
+        failure=Stage.CITED,
     )
-    assert [loss.by for loss in same.defects()] == ["raw", "normalized"]
+    assert [loss.by for loss in same.defects()] == ["raw", "cited"]
     later = control(
         variant="later",
-        changes={Stage.RAW: prior, Stage.CITED: EXPECTED[2:]},
-        failure=Stage.NORMALIZED,
+        changes={Stage.RAW: prior, Stage.BINDING: EXPECTED[2:]},
+        failure=Stage.CITED,
     )
-    assert later.defects()[-1] == Defect(after="raw", by="cited", exact=False)
+    assert later.defects()[-1] == Defect(after="raw", by="binding", exact=False)

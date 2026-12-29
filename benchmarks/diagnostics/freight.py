@@ -45,6 +45,8 @@ type Mode = Literal[
     "dropped",
     "partial",
     "conflated",
+    "unissued",
+    "off-topic",
     "recovered",
 ]
 PAGE = b"quote,invoice\nFreight estimate USD 80,Final freight charge USD 95\n"
@@ -152,12 +154,21 @@ def _concepts(*, reverse: bool) -> list[dict[str, object]]:
     ]
 
 
+def _case_concepts(mode: Mode) -> list[dict[str, object]]:
+    concepts = _concepts(reverse=mode == "reversed")
+    if mode == "conflated":
+        return concepts[:1]
+    if mode == "unissued":
+        concepts[0]["witnesses"] = ["E1.99"]
+    elif mode == "off-topic":
+        concepts[0]["question_ids"] = ["other"]
+    return concepts
+
+
 def _reply(stage: str, mode: Mode, *, targeted: bool = False) -> str:
     if mode == "malformed":
         return '{"concepts":'
-    concepts = _concepts(reverse=mode == "reversed")
-    if mode == "conflated":
-        concepts = concepts[:1]
+    concepts = _case_concepts(mode)
     if stage == DRAFT.stage:
         return json.dumps(
             {"concepts": concepts, "relationships": [], "questions": [], "unresolved_facets": []}
@@ -194,7 +205,7 @@ def _reply(stage: str, mode: Mode, *, targeted: bool = False) -> str:
         "condition_slots": [],
     }
     remaining = ["estimate", "final"]
-    if mode == "dropped":
+    if mode in ("dropped", "unissued", "off-topic"):
         remaining = ["final"]
     elif mode == "conflated":
         remaining = ["estimate"]
@@ -248,6 +259,7 @@ class Script(ModelGateway):
                 request.provider_stage or "", mode, targeted=frame.phase == "targeted"
             ),
             model_id="script/v1",
+            provider_endpoint=PROFILE.endpoint,
             input_tokens=0,
             output_tokens=None,
         )
@@ -526,6 +538,7 @@ async def exercise(*, workspace: Path, arm: Arm, mode: Mode, order: int | None =
         transport_identities=tuple(
             f"{n}/{fingerprint(envelope(r).encode())}" for n, r in enumerate(script.arrivals, 1)
         ),
+        transport_endpoints=tuple(fingerprint(b"in-process") for _ in script.arrivals),
         effective_output_limits=None,
         cost_micro_usd=0,
         context_tokens=None,

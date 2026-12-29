@@ -42,8 +42,9 @@ class Stage(StrEnum):
     SELECTED = "selected"
     ISSUED = "issued"
     RAW = "raw"
-    NORMALIZED = "normalized"
     CITED = "cited"
+    BINDING = "binding"
+    NORMALIZED = "normalized"
     AUTOMATED = "automated"
     REPAIR = "repair"
     ADMITTED = "admitted"
@@ -92,9 +93,10 @@ class Row(Artifact):
 class Inventory(Artifact):
     """Version the stage contract before collecting any readings."""
 
-    version: Literal["diagnostic.inventory.v1"] = "diagnostic.inventory.v1"
+    version: Literal["diagnostic.inventory.v2"] = "diagnostic.inventory.v2"
     required: tuple[Stage, ...] = tuple(Stage)
     direct_absent: tuple[Stage, ...] = (
+        Stage.BINDING,
         Stage.ADMITTED,
         Stage.RECONCILED,
         Stage.AUTOMATED,
@@ -105,7 +107,9 @@ class Inventory(Artifact):
     def absence(self, *, arm: Arm, stage: Stage, gap: bool | None) -> str | None:
         """Only known branch decisions can remove applicable work."""
         if arm == "direct" and stage in self.direct_absent:
-            return "Direct proposal only, no SDK admission, mapping or automatic edits"
+            return (
+                "Direct proposal only, no span binding, SDK admission, mapping or automatic edits"
+            )
         if stage == Stage.REPAIR and gap is False:
             return "No grounded gap in observed automated review"
         return None
@@ -129,7 +133,7 @@ def _phase(stage: Stage) -> Literal["source", "first", "review", "repair", "huma
 class Trace(Artifact):
     """A complete inventory even when no response arrived."""
 
-    version: Literal["diagnostic.rows.v1"] = "diagnostic.rows.v1"
+    version: Literal["diagnostic.rows.v2"] = "diagnostic.rows.v2"
     key: Key
     expected: tuple[Text, ...]
     inventory: Digest
@@ -308,7 +312,7 @@ def _outcome(
 class Bundle(Artifact):
     """Sealed handoff for #90, #105 and #106. Rereading has no transport."""
 
-    version: Literal["diagnostic.bundle.v1"] = "diagnostic.bundle.v1"
+    version: Literal["diagnostic.bundle.v2"] = "diagnostic.bundle.v2"
     subject: Digest
     protocol: Digest
     traces: Annotated[tuple[Trace, ...], Field(min_length=1)]

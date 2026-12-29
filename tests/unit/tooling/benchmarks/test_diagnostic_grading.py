@@ -105,6 +105,9 @@ def test_qualified_blind_grading_and_adjudication() -> None:
         ):
             with pytest.raises(ValueError, match=r"independent|adjudication"):
                 _ = strict.resolve(initial=(first, second), resolution=resolution)
+        exposed = first.model_copy(update={"arm_access_at": 3})
+        with pytest.raises(ValueError, match="independent"):
+            _ = strict.resolve(initial=(exposed, second), resolution=final)
         assert strict.resolve(initial=(first, second), resolution=final) == CRITICAL
         assert first.assessment == ORDINARY
 
@@ -178,6 +181,8 @@ def test_measure_resource_increases_and_require_the_full_band() -> None:
         (
             task,
             Finding(
+                terminal="complete",
+                reason="observed",
                 delivery=Delivery(
                     blind_id=task.blind_id,
                     family="test",

@@ -28,7 +28,7 @@ from benchmarks.diagnostics.protocol import (
     Task,
 )
 from benchmarks.diagnostics.reconstruction import Link, Reconstruction
-from benchmarks.diagnostics.recording import Attempt, Conditions, Specification, Work
+from benchmarks.diagnostics.recording import Attempt, Conditions, Specification, Terminal, Work
 from benchmarks.diagnostics.trace import (
     Arm,
     Artifact,
@@ -167,6 +167,8 @@ class Submission(Artifact):
     def check_seals(self, expires_at: int) -> None:
         """Reject a judgment made after the session closed."""
         votes = (*self.initial, self.resolution) if self.resolution else self.initial
+        if any(v.arm_access_at is not None and v.arm_access_at < expires_at for v in votes):
+            raise ValueError("Arm identity exposed during study")
         if any(v.sealed_at >= expires_at for v in votes):
             raise ValueError("Judgment outside authorized window")
 
@@ -238,6 +240,8 @@ class Finding(Artifact):
     """Retain the reason for every withheld comparison and the delivery denominator."""
 
     delivery: Delivery
+    terminal: Terminal | None
+    reason: Text
     limitations: tuple[Text, ...]
 
 
@@ -487,6 +491,8 @@ class Study:
                     clock=None,
                     cost_micro_usd=None,
                 ),
+                terminal=None,
+                reason="assignment missing",
                 limitations=("assignment missing",),
             )
         method = next(
@@ -525,11 +531,13 @@ class Study:
         material = next(m for m in self.methods.materials if m.variant == task.variant)
         if not material.matches(work, extraction_only=self.plan.scope == "extraction-only"):
             reasons.append("effective request differs from common inputs")
-        if not self._installed_path(submission):
-            reasons.append("missing installed path or unmatched repair")
         if not self._observed(task, item, method, submission):
             reasons.append("unrelated observations")
+        # A missing stage reading cannot undo a separately witnessed handoff.
+        # The independent rebuild already checked the actual sequence of exchanges.
         attributable = not reasons
+        if not self._installed_path(submission):
+            reasons.append("missing installed path or unmatched repair")
         reasons.extend(receipt.measurement_issues(submission) if receipt else ())
         if not ordered:
             reasons.append("out of order or overlapping assignments")
@@ -555,6 +563,8 @@ class Study:
                 ),
                 cost_micro_usd=work.cost_micro_usd,
             ),
+            terminal=work.terminal,
+            reason=work.reason,
             limitations=tuple(reasons),
         )
 

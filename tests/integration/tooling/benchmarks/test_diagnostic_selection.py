@@ -13,7 +13,11 @@ from benchmarks.diagnostics.freight import PAGE, PROFILE, Script, packet
 from benchmarks.diagnostics.recording import Recorder, Specification
 from benchmarks.diagnostics.trace import fingerprint
 from benchmarks.procurement_run import run_packet
-from domain_kernel import ModelRequest, ModelResponse
+from domain_kernel import ModelGateway, ModelRequest, ModelResponse
+from domain_kernel.discovery.application.errors.truncated_response_error import (
+    TruncatedResponseError,
+)
+from domain_kernel.discovery.application.results.truncated_response import TruncatedResponse
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -55,6 +59,21 @@ class _Orientation(Script):
         )
 
 
+class _Interrupted(ModelGateway):
+    @override
+    async def generate(self, *, request: ModelRequest) -> ModelResponse:
+        raise TruncatedResponseError(
+            response=TruncatedResponse(
+                fragment="{",
+                model_id=PROFILE.model,
+                provider_request_id=request.request_id,
+                provider_endpoint="synthetic-alternate",
+                input_tokens=8,
+                output_tokens=1,
+            )
+        )
+
+
 async def test_long_table_selection_and_conflicting_instructions(tmp_path: Path) -> None:
     assert fingerprint(LONG) == SOURCE
     root = tmp_path / "inputs"
@@ -85,6 +104,15 @@ async def test_long_table_selection_and_conflicting_instructions(tmp_path: Path)
         assert not orientation.model_copy(update={"raw": changed}).structured()
     assert tuple(send.spec.digest() for send in recorder.attempts) == STAGES
     overview, draft, review = script.arrivals
+    assert recorder.attempts[0].endpoint_digest is None
+    assert recorder.attempts[1].endpoint_digest == fingerprint(b"in-process")
+    separate = Recorder(transport=_Interrupted())
+    with pytest.raises(TruncatedResponseError):
+        _ = await separate.generate(request=overview)
+    (truncated,) = separate.attempts
+    assert truncated.status == "truncated"
+    assert truncated.endpoint_digest == fingerprint(b"synthetic-alternate")
+    assert "synthetic-alternate" not in truncated.model_dump_json()
     assert [len(r.inputs) for r in script.arrivals] == [19, 2, 2]
     assert [sum(len(i.text.encode()) for i in r.inputs) for r in script.arrivals] == [
         63895,

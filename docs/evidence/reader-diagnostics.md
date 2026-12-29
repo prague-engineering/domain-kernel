@@ -48,7 +48,7 @@ The wheel built for this control had SHA-256
 `25e095a803081fb1a500533c9a67d3cd94924d46c5abe6d8f890892869033786`.
 Requalify changed builds, captures, schemas and prompts before a comparison.
 
-Read `frozen.json` before `series.json` in each `synthetic.freight.v2` capture. The latter preserves every attempt
+Read `frozen.json` before `series.json` in each `synthetic.freight.v3` capture. The latter preserves every attempt
 including raw text, the actual serialized SDK request, elapsed nanoseconds,
 nullable usage and final blind proposal. Generated IDs and clocks vary.
 Keep this directory private. A missing seal means capture did not finish.
@@ -64,6 +64,8 @@ an absent submission as missing. Rerunning creates a new series.
 | Targeted repair | A grounded missing link triggers a third send. The whole-graph pass preserves both roles. The targeted edit reverses them and SQLite retains the change. |
 | Partial and dropped | An upsert of the final concept leaves the estimate intact. An explicit drop removes the estimate at review. |
 | Conflated | The scripted draft reduces the two concepts to one. The first loss appears at raw output. |
+| Unissued witness | The first answer retains both meanings. The estimate cites an unissued span. Only the final charge reaches the automatic check and survives reopening. |
+| Off-topic question | The estimate cites the right span and names a question outside the assigned scope. It is missing in the draft shown to review. A no-op review adds no second loss. |
 | Malformed review | Invalid JSON after a good draft is a failed check. The saved proposal remains inspectable. |
 | Recovered draft | The first raw response fails. A retry supplies both roles and review confirms them. |
 | Rejected check | An absent example with an unissued witness leaves review incomplete. The original correct proposals remain visible. A missing example with issued witnesses can use the SDK fallback. |
@@ -94,7 +96,7 @@ use placeholders for gate testing. Those placeholders confer no coverage.
 
 ## Read the rows and reproduce the controls
 
-The [v1 row contract](../../benchmarks/diagnostics/trace.py) works without
+The [v2 row contract](../../benchmarks/diagnostics/trace.py) works without
 the public evaluation runner. In `rows.json`, join the shared key of each
 trace to each row. The key contains family, variant, source, parser and capture
 digests, question, arm, named profile, run, observable and origin. Each row
@@ -105,13 +107,18 @@ Keep original provenance when reading a saved series. Record the reread
 as a separate replay with zero sends.
 
 The inventory orders source, parse, selection, issue, raw answer,
-normalization, citations, automatic review, targeted repair, admission,
-reconciliation, human review and reopening. The compact workflow can edit
-its draft before final projection. The visible draft in the check request
-provides a normalization observation. The direct arm lacks SDK admission,
-reconciliation and automatic review or repair. Check its proposals against
-the same evidence and consumer tests. No direct SDK model is invented.
-Neither path exposes every intermediate checkpoint.
+raw citation checks, span binding, normalization, automatic review, targeted
+repair, final admission, reconciliation, human review and reopening.
+The first citation observation checks issued witnesses on the original raw
+response. Compact binding and connectivity filtering precede the normalized
+draft shown to review. Their internal result is unobserved in this fixture.
+A valid citation followed by a missing fact in that draft bounds the loss
+between those observations. No additional damage follows from an unchanged
+automatic check. Direct has no compact binding, SDK admission, reconciliation,
+automatic review or repair. Check the direct proposals against the same
+evidence and consumer tests. No direct SDK model is invented.
+Neither path exposes every intermediate checkpoint. Read earlier v1 rows
+with their recorded revision and inventory. Preserve those original bytes.
 
 - **Observed** means a reading exists. An explicit error is **failed**.
 - **Unobserved** means applicable evidence is missing. **Not reached**
@@ -127,8 +134,8 @@ Neither path exposes every intermediate checkpoint.
 
 The separate [stipulated controls](../../benchmarks/diagnostics/controls.py)
 hold the source, expected roles and condition fixed and vary one checkpoint
-or a declared combination. Their canonical v1 bundle has SHA-256
-`89a38ef3518be56a891434c74791d736b41647a739d3c699ea6bee6e3a822d87`.
+or a declared combination. Their canonical v2 bundle has SHA-256
+`b415fc3fc559183f429b8fd944268acf6fb06923f61f6feceed422283908ef05`.
 Compare the positive row with the selection, adjacent and gap variants.
 Selection drops a holiday condition. The adjacent case also reverses roles
 at issue. With selection unavailable, attribution spans parse to issue.
@@ -180,7 +187,13 @@ the fixed fields, ordered text, source roles, citation locators and limits.
 It excludes run-specific IDs and acquisition times, attempt numbers and
 the changing draft and gap records in the corresponding review requests.
 Preserve those fields in the complete envelope and independent arrival
-record. Record the provider's effective output allowance separately for
+record. For each returned or truncated response, retain the SHA-256
+of the reported endpoint's exact UTF-8 bytes separately from the authorized
+endpoint. Record a separate transport endpoint digest for each observed
+attempt. Match both records to the signed profile. Withhold a comparison
+on conflict or unavailable confirmation.
+Never put credentials or sensitive parameters in a route identifier.
+Record the provider's effective output allowance separately for
 each attempt. Withhold an unmatched or missing receipt. A small response
 does not establish the size of the allowed window. Check deadline and
 byte opportunity against both SDK caps and independent host limits.
@@ -238,11 +251,14 @@ computed digest alone cannot authenticate a voter, clock or dispatch.
 The [grading checks](../../benchmarks/diagnostics/grading.py) require
 independent sealed judgments on consequential cases and an uninvolved
 adjudicator on disagreement. Do not give graders method IDs, other votes
-or costs. Keep clocks through confirmation, including waits. Record setup
+or costs. Keep all judges blind to arm identity through the authorized
+grading window, including any adjudication. Keep clocks through
+confirmation, including waits. Record setup
 and training separately. Count contiguous correction intervals as one
 episode. An observed human change requires measured correction time.
 Withhold a grade for unrelated work. A separately verified veto survives
-missing costs, incomplete delivery and missing effort measurements.
+missing costs, incomplete delivery, missing effort measurements and missing
+readings at other checkpoints.
 A critical omission at automated handoff still vetoes that method in
 the profile after a successful human correction. A new reviewed or
 reopened discrepancy makes a family unusable. Apply the separately
@@ -251,6 +267,9 @@ limits automatic omission vetoes to handoff. Preserve independently
 confirmed critical errors at any checkpoint. A changed canonical
 review or reopened value cannot silently earn credit for the expected
 answer. A semantic equivalent requires an independent canonical mark.
+Keep the original terminal state and a safe, non-sensitive cause in the
+private finding. A refused window remains ineligible when the precise
+token count is unknown. A missing submission has no observed terminal.
 Record direct minus compact for paired family utility and mean resource
 differences per assignment. Keep the veto, minimum usefulness, resource
 checks, practical margins and whole-interval equivalence checks separate.

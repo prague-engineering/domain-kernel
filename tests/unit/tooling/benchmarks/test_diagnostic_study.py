@@ -7,7 +7,7 @@ from pydantic import JsonValue, TypeAdapter
 
 from benchmarks.diagnostics.recording import Specification
 from benchmarks.diagnostics.study import Methods, Study, Submission
-from benchmarks.diagnostics.trace import Stage, Trace
+from benchmarks.diagnostics.trace import INVENTORY, Stage, Trace
 from benchmarks.procurement_run import DirectDraft
 from benchmarks.procurement_score import Blind
 from domain_kernel.discovery.application.schemas.compact.span_draft import _SpanDraft
@@ -643,3 +643,89 @@ def test_a_failed_edit_can_still_leave_a_confirmed_critical_omission() -> None:
     assert report.compact.vetoed == (row.blind_id,)
     assert report.compact.minimum_met is False
     assert report.criteria is None
+
+
+@pytest.mark.parametrize(
+    ("index", "checkpoint"),
+    [(0, stage) for stage in Stage]
+    + [(1, stage) for stage in Stage if stage not in INVENTORY.direct_absent],
+)
+def test_losing_another_observation_never_clears_a_verified_handoff_veto(
+    index: int, checkpoint: Stage
+) -> None:
+    study = simulated_study()
+    task = study.plan.tasks[index]
+    targeted = task.arm == "open" and checkpoint == Stage.REPAIR
+    original = simulated_submission(task, index + 1, missing="holiday exception", targeted=targeted)
+    first, other = original.traces
+    handoff = Stage.RECONCILED if task.arm == "open" else Stage.NORMALIZED
+    row = next(r for r in first.rows if r.stage == checkpoint)
+    assert row.state == "observed"
+    reduced = Trace.collect(
+        key=first.key,
+        expected=first.expected,
+        grounded_gap=None if checkpoint == Stage.AUTOMATED else first.grounded_gap,
+        readings={r.stage: r.reading for r in first.rows if r.reading and r.stage != checkpoint},
+    )
+    changed = _regrade(original.model_copy(update={"traces": (reduced, other)}))
+    submission = Submission.model_validate_json(changed.model_dump_json())
+    host = observed_witness(study, submission)
+    result = study.reconcile((submission,), witnesses=(host,))[0]
+    arm = result.direct if task.arm == "direct" else result.compact
+    assert arm.missing == (submission.blind_id,)
+    assert not arm.usable
+    assert result.criteria is None
+    if checkpoint == handoff:
+        assert not arm.vetoed
+        assert arm.minimum_met is None
+    else:
+        assert arm.vetoed == (submission.blind_id,)
+        assert arm.minimum_met is False
+
+
+def test_a_refused_window_and_a_parser_failure_survive_the_ledger_join() -> None:
+    study = simulated_study()
+    original = simulated_submission(study.plan.tasks[1], 2)
+    reports: list[str] = []
+    for terminal, reason in (
+        ("ineligible", "window refused before dispatch"),
+        ("failed", "input could not be parsed"),
+        ("blocked", "release unavailable"),
+    ):
+        stopped = original.work.model_copy(
+            update={
+                "attempts": (),
+                "transport_identities": (),
+                "transport_endpoints": (),
+                "effective_output_limits": (),
+                "context_tokens": None,
+                "terminal": terminal,
+                "reason": reason,
+            }
+        )
+        row = original.model_copy(
+            update={"work": stopped, "clock": None, "traces": (), "initial": ()}
+        )
+        report = study.reconcile((row,))[0]
+        assert report.direct.missing == (row.blind_id,)
+        assert not report.direct.usable
+        assert report.criteria is None
+        finding = report.findings[1]
+        assert finding.terminal == terminal
+        assert finding.reason == reason
+        assert "unknown context" in finding.limitations
+        assert ("ineligible window" in finding.limitations) == (terminal == "ineligible")
+        assert report.findings[0].terminal is None
+        reports.append(finding.model_dump_json())
+    assert len(set(reports)) == len(reports)
+
+
+def test_arm_access_during_the_grading_window_invalidates_an_earlier_seal() -> None:
+    study = simulated_study()
+    original = simulated_submission(study.plan.tasks[0], 1)
+    first, other = original.initial
+    exposed = first.model_copy(update={"arm_access_at": first.sealed_at + 1})
+    fresh = original.model_copy(update={"initial": (exposed, other)})
+    result = study.reconcile((fresh,), witnesses=(observed_witness(study, fresh),))[0]
+    assert not result.compact.usable
+    assert "unresolved judgment" in result.findings[0].limitations

@@ -138,6 +138,7 @@ class Attempt(Artifact):
     status: Literal["returned", "truncated", "failed"]
     raw: str | None
     model: Text | None
+    endpoint_digest: Digest | None
     provider_receipt: Text | None
     input_tokens: NonNegativeInt | None
     output_tokens: NonNegativeInt | None
@@ -169,6 +170,7 @@ class Attempt(Artifact):
             request_digest(self.request_bytes, static=False),
             self.status,
             self.model,
+            self.endpoint_digest,
             self.raw,
         )
         return fingerprint(json.dumps(values, separators=(",", ":")).encode())
@@ -285,6 +287,9 @@ class Recorder(ModelGateway):
                     status=status,
                     raw=raw,
                     model=response.model_id if response else None,
+                    endpoint_digest=fingerprint(response.provider_endpoint.encode())
+                    if response and response.provider_endpoint
+                    else None,
                     provider_receipt=response.provider_request_id if response else None,
                     input_tokens=response.input_tokens if response else None,
                     output_tokens=response.output_tokens if response else None,
@@ -310,6 +315,9 @@ class _Replayed(Protocol):
     def matches(self, work: "Work") -> bool: ...
 
 
+type Terminal = Literal["complete", "incomplete", "failed", "blocked", "ineligible"]
+
+
 class Work(Artifact):
     """Record all transport activity including selection. Unknown is never measured zero."""
 
@@ -317,11 +325,12 @@ class Work(Artifact):
     conditions: Conditions
     attempts: tuple[Attempt, ...]
     transport_identities: tuple[Text, ...] | None
+    transport_endpoints: tuple[Digest, ...] | None
     effective_output_limits: tuple[PositiveInt, ...] | None
     cost_micro_usd: NonNegativeInt | None
     context_tokens: NonNegativeInt | None
     elapsed_ns: NonNegativeInt
-    terminal: Literal["complete", "incomplete", "failed", "blocked", "ineligible"]
+    terminal: Terminal
     reason: Text
     hidden_provider_activity: Literal["unknown"] = "unknown"
 
@@ -348,7 +357,10 @@ class Work(Artifact):
         omit: set[str] = set() if extraction_only else {"retrieval"}
         if self.conditions.model_dump(exclude=omit) != expected.model_dump(exclude=omit):
             issues.append("unmatched conditions")
-        if tuple(send.identity for send in self.attempts) != self.transport_identities:
+        if (
+            self.transport_identities is not None
+            and tuple(send.identity for send in self.attempts) != self.transport_identities
+        ):
             issues.append("unreconciled transport")
         if any(
             send.spec not in stages
@@ -356,6 +368,15 @@ class Work(Artifact):
             for i, send in enumerate(self.attempts, 1)
         ):
             issues.append("changed request or model")
+        endpoint = fingerprint(expected.profile.endpoint.encode())
+        routes = (endpoint,) * len(self.attempts)
+        if self.transport_endpoints is not None and self.transport_endpoints != routes:
+            issues.append("unreconciled transport endpoint")
+        if any(
+            send.endpoint_digest is not None and send.endpoint_digest != endpoint
+            for send in self.attempts
+        ):
+            issues.append("different provider endpoint")
         if not self.ordered(stages):
             issues.append("missing or reordered attempt")
         if any(
@@ -368,9 +389,17 @@ class Work(Artifact):
         """Retain incomplete results and resource limits separately from identity."""
         issues: list[str] = []
         limits = expected.profile.limits
+        if self.transport_identities is None:
+            issues.append("unreconciled transport")
+        if self.transport_endpoints is None:
+            issues.append("unreconciled transport endpoint")
+        if any(send.status != "failed" and send.endpoint_digest is None for send in self.attempts):
+            issues.append("unreported provider endpoint")
         if self.context_tokens is None:
             issues.append("unknown context")
-        elif self.context_tokens > limits.context_tokens or self.terminal == "ineligible":
+        if self.terminal == "ineligible" or (
+            self.context_tokens is not None and self.context_tokens > limits.context_tokens
+        ):
             issues.append("ineligible window")
         if self.terminal != "complete" or not self.attempts or not self.finished_stages():
             issues.append("incomplete assignment")

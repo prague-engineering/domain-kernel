@@ -169,6 +169,7 @@ def scripted_attempt(
         status="returned",
         raw=raw,
         model="model/a",
+        endpoint_digest=fingerprint(b"example.invalid"),
         provider_receipt=stage,
         input_tokens=0,
         output_tokens=0,
@@ -176,13 +177,16 @@ def scripted_attempt(
 
 
 def _sends(task: Task, *, targeted: bool, missing: str | None = None) -> tuple[Attempt, ...]:
-    if task.arm == "direct":
-        return (scripted_attempt(DIRECT, 1, missing=missing),)
-    ordinary = (
-        scripted_attempt(DRAFT, 1, missing=missing),
-        scripted_attempt("whole-graph", 2, missing=missing, gap=targeted),
+    endpoint = next(p.endpoint for p in plan().profiles if p.name == task.profile)
+    stages = (DIRECT,) if task.arm == "direct" else (DRAFT, "whole-graph")
+    if task.arm == "open" and targeted:
+        stages = (*stages, "targeted")
+    return tuple(
+        scripted_attempt(
+            stage, i, missing=missing, gap=targeted and stage == "whole-graph"
+        ).model_copy(update={"endpoint_digest": fingerprint(endpoint.encode())})
+        for i, stage in enumerate(stages, 1)
     )
-    return (*ordinary, scripted_attempt("targeted", 3, missing=missing)) if targeted else ordinary
 
 
 def _trace(
@@ -208,7 +212,7 @@ def _trace(
     absent: tuple[Stage, ...] = (
         (Stage.REPAIR,)
         if task.arm == "open"
-        else (Stage.ADMITTED, Stage.RECONCILED, Stage.AUTOMATED, Stage.REPAIR)
+        else (Stage.BINDING, Stage.ADMITTED, Stage.RECONCILED, Stage.AUTOMATED, Stage.REPAIR)
     )
     sends = _sends(task, targeted=targeted, missing=missing)
     receipts = {
@@ -230,8 +234,9 @@ def _trace(
     if missing == observable:
         for checkpoint in (
             Stage.RAW,
-            Stage.NORMALIZED,
             Stage.CITED,
+            Stage.BINDING,
+            Stage.NORMALIZED,
             Stage.AUTOMATED,
             Stage.REPAIR,
             Stage.ADMITTED,
@@ -325,6 +330,7 @@ def simulated_submission(
         conditions=observed,
         attempts=sends,
         transport_identities=tuple(send.identity for send in sends),
+        transport_endpoints=tuple(fingerprint(profile.endpoint.encode()) for _ in sends),
         effective_output_limits=(8192,) * len(sends),
         cost_micro_usd=0,
         context_tokens=42,

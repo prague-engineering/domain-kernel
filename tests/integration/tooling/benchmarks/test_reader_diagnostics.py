@@ -261,3 +261,30 @@ async def test_rebuild_applies_the_unchanged_direct_limits(tmp_path: Path) -> No
                     workspace=tmp_path / name,
                     work=work,
                 )
+
+
+@pytest.mark.parametrize("mode", ["unissued", "off-topic"])
+async def test_filtering_before_review_never_counts_as_an_edit(tmp_path: Path, mode: Mode) -> None:
+    result = await exercise(workspace=tmp_path / mode, arm="open", mode=mode)
+    first, review = result.work.attempts
+    assert first.raw is not None
+    assert ("E1.99" if mode == "unissued" else "other") in first.raw
+    assert review.stage == "whole-graph"
+    assert review.raw
+    edits = TypeAdapter(dict[str, JsonValue]).validate_json(review.raw)
+    assert edits["drop"] == []
+    assert edits["upsert"] == {"concepts": [], "relationships": [], "questions": []}
+    phases = {row.stage: row for row in result.trace.rows}
+    assert phases[Stage.RAW].outcome == "ok"
+    assert phases[Stage.BINDING].state == "unobserved"
+    for stage in (Stage.NORMALIZED, Stage.AUTOMATED, Stage.RECONCILED, Stage.REOPENED):
+        reading = phases[stage].reading
+        assert reading
+        assert reading.value == ("final=Final freight charge USD 95",)
+    defects = result.trace.defects()
+    assert len(defects) == 1
+    loss = defects[0]
+    if mode == "unissued":
+        assert (loss.after, loss.by, loss.exact) == ("raw", "cited", True)
+    else:
+        assert (loss.after, loss.by, loss.exact) == ("cited", "normalized", False)
