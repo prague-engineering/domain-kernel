@@ -161,10 +161,39 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  # One writer per Python version. Only uv's locked wheel cache is shared.
+  # Fresh installation, audit, tag and manual runs never consume this cache.
+  document_cache:
+    if: github.event_name != 'schedule'
+    name: Locked document downloads (Python ${{ matrix.python }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.13', '3.14']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        id: uv
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: ${{ matrix.python }}
+          enable-cache: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+          cache-dependency-glob: uv.lock
+          cache-suffix: documents-${{ env.UV_VERSION }}
+          prune-cache: false
+          save-cache: true
+      - name: Fetch locked document wheels without installing the project
+        if: (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && steps.uv.outputs.cache-hit != 'true'
+        run: uv sync --locked --no-install-project --no-default-groups --no-build --extra documents
+
   quality:
     if: always() && github.event_name != 'schedule'
     name: Quality (Python ${{ matrix.python }})
-    needs: [candidate, locked, sdk, sdk_report, independent, security]
+    needs: [candidate, document_cache, locked, sdk, sdk_report, independent, security]
     env:
       DK_PR163_PILLOW: ${{ needs.security.outputs.pillow }}
     runs-on: ubuntu-latest
@@ -201,6 +230,7 @@ jobs:
         if: always()
         run: |
           test '${{ needs.candidate.result }}' = success
+          test '${{ needs.document_cache.result }}' = success
           test '${{ needs.independent.result }}' = success
           test '${{ needs.locked.result }}' = success
           test '${{ needs.sdk.result }}' = success
@@ -210,7 +240,7 @@ jobs:
   sdk:
     if: github.event_name != 'schedule'
     name: SDK ${{ matrix.group }} (Python ${{ matrix.python }})
-    needs: candidate
+    needs: [candidate, document_cache]
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
@@ -234,14 +264,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - &sdk-uv
+      - &document-uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: ${{ env.UV_VERSION }}
-          python-version: ${{ matrix.python }}
-          # Keep uv's cache local to the job. Even pruned archives exceeded 3 GB
-          # per job and restored more slowly than a fresh locked install.
-          enable-cache: false
+          python-version: ${{ matrix.python || '3.13' }}
+          enable-cache: >-
+            ${{ (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
+            && (!matrix.group || matrix.group == 'integration' || matrix.group == 'discovery') }}
+          cache-dependency-glob: uv.lock
+          cache-suffix: documents-${{ env.UV_VERSION }}
+          prune-cache: false
+          save-cache: false
       - name: Install locked extras for this test group
         shell: bash
         env:
@@ -303,7 +337,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - *sdk-uv
+      - *document-uv
       - &sdk-environment
         name: Install the locked SDK test environment
         run: >-
@@ -376,7 +410,7 @@ jobs:
   locked:
     if: github.event_name != 'schedule'
     name: Locked quality (Python ${{ matrix.python }})
-    needs: candidate
+    needs: [candidate, document_cache]
     runs-on: ubuntu-latest
     # Verify distributions independently while SDK groups run on the same candidate.
     timeout-minutes: 90
@@ -389,7 +423,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - *sdk-uv
+      - *document-uv
       - name: Verify committed and synchronized lockfile
         run: |
           git ls-files --error-unmatch uv.lock
@@ -484,6 +518,7 @@ jobs:
 
   notebook:
     if: github.event_name != 'schedule'
+    needs: document_cache
     name: Notebook preview
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -505,11 +540,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          version: ${{ env.UV_VERSION }}
-          python-version: '3.13'
-          enable-cache: false
+      - *document-uv
       - name: Install locked notebook development tooling
         run: uv sync --locked --group notebook --extra documents --extra ontology --extra linkml --extra s3 --extra sharepoint --extra postgres
       - name: Check pairing, capability coverage, source pins and saved outputs
@@ -615,6 +646,7 @@ jobs:
 
   docs:
     if: github.event_name != 'schedule'
+    needs: document_cache
     name: Documentation quality
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -636,11 +668,7 @@ jobs:
         with:
           version: ${{ env.PNPM_VERSION }}
           run_install: false
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          version: ${{ env.UV_VERSION }}
-          python-version: '3.13'
-          enable-cache: false
+      - *document-uv
       - run: pnpm install --frozen-lockfile
       - run: pnpm --filter @domain-kernel/docs exec playwright install --with-deps chromium
       - run: pnpm check:docs

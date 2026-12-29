@@ -93,17 +93,47 @@ def test_ci_caches_only_pinned_inputs() -> None:
         ("notebook", "${{ runner.temp }}/manufacturing"): "manufacturing-acquisition.json",
         ("notebook", "${{ runner.temp }}/robot-1.9.11.jar"): "env.ROBOT_SHA256",
     }
+    downloads = {"document_cache", "sdk", "sdk_report", "locked", "notebook", "docs"}
+    events = (
+        "github.event_name == 'pull_request' || "
+        "(github.event_name == 'push' && github.ref == 'refs/heads/main')"
+    )
+    readers = "(!matrix.group || matrix.group == 'integration' || matrix.group == 'discovery')"
     for job, spec in workflow.jobs.items():
         for step in spec.steps:
             if str(step.get("uses")).startswith("astral-sh/setup-uv@"):
                 options = TypeAdapter(dict[str, object]).validate_python(step["with"])
-                assert options.get("enable-cache") is False, job
+                if job not in downloads:
+                    assert options.get("enable-cache") is False, job
+                    continue
+                downloads.remove(job)
+                writer = job == "document_cache"
+                condition = events if writer else f"({events}) && {readers}"
+                assert options == {
+                    "version": "${{ env.UV_VERSION }}",
+                    "python-version": "${{ matrix.python }}"
+                    if writer
+                    else "${{ matrix.python || '3.13' }}",
+                    "enable-cache": "${{ " + condition + " }}",
+                    "cache-dependency-glob": "uv.lock",
+                    "cache-suffix": "documents-${{ env.UV_VERSION }}",
+                    "prune-cache": False,
+                    "save-cache": writer,
+                }, job
             if str(step.get("uses")).startswith("actions/cache@"):
                 assert step["uses"] == pin
                 inputs = TypeAdapter(dict[str, str]).validate_python(step["with"])
                 assert inputs.keys() == {"key", "path"}
                 assert expected.pop((job, inputs["path"])) in inputs["key"]
     assert not expected
+    assert not downloads
+    warm = workflow.jobs["document_cache"].steps[-1]
+    assert warm["if"] == f"({events}) && steps.uv.outputs.cache-hit != 'true'"
+    assert (
+        warm["run"]
+        == "uv sync --locked --no-install-project --no-default-groups --no-build --extra documents"
+    )
+    assert workflow.jobs["notebook"].needs == workflow.jobs["docs"].needs == "document_cache"
 
 
 def test_required_quality_checks_reject_any_incomplete_sdk_job() -> None:
@@ -111,19 +141,27 @@ def test_required_quality_checks_reject_any_incomplete_sdk_job() -> None:
         yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
     )
     jobs = workflow.jobs
-    for name in ("sdk", "sdk_report", "locked", "quality"):
+    for name in ("document_cache", "sdk", "sdk_report", "locked", "quality"):
         strategy = jobs[name].strategy
         assert strategy is not None
         assert strategy.matrix.python == PYTHONS
         if name == "sdk":
             assert strategy.matrix.group == GROUPS
 
-    assert jobs["sdk"].needs == jobs["locked"].needs == "candidate"
+    assert jobs["sdk"].needs == jobs["locked"].needs == ["candidate", "document_cache"]
     assert jobs["sdk_report"].needs == "sdk"
     quality = jobs["quality"]
     needs = quality.needs
     assert isinstance(needs, list)
-    assert set(needs) == {"candidate", "sdk", "sdk_report", "locked", "independent", "security"}
+    assert set(needs) == {
+        "candidate",
+        "document_cache",
+        "sdk",
+        "sdk_report",
+        "locked",
+        "independent",
+        "security",
+    }
     gate = quality.steps[-1]
     assert gate["if"] == "always()"
     script = str(gate["run"])

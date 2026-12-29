@@ -182,6 +182,11 @@ other integration tests, and the complete pre-commit unit selection. Local hooks
 run the unit suite. CI runs that selection once with coverage while the locked package
 jobs run the remaining Python hooks and verify distributions.
 
+On pull requests and pushes to main, one job per Python version prepares the
+locked document wheels. Jobs that need them restore the uv cache and still run
+their own locked installs. Independent consumer installations, dependency audits,
+tag builds and manual runs do not use that cache.
+
 Retry a failed SDK group from its GitHub Actions job to rerun that group and its
 dependents. The coverage jobs compare every recorded pytest ID against a fresh
 collection for the same revision and interpreter. Missing groups, duplicate tests,
