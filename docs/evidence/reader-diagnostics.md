@@ -1,0 +1,189 @@
+# Find the first change in a reader's answer
+
+A quote estimates USD 80 for freight. The invoice charges USD 95. In the
+[synthetic page](../../benchmarks/diagnostics/freight.py), these are cells A2
+and B2 of one record. The compact path issues them as E1.1 and E1.2. The
+direct request receives both values in the parsed table. A review case is a
+proposal. Reopening one does not imply a person approved it.
+
+This is maintainer tooling for [#104](https://github.com/prague-engineering/domain-kernel/issues/104).
+All distributed responses and intermediate perturbations are **synthetic**.
+The matched live comparison is **blocked** pending signed criteria,
+custodian clearance, named profiles, session ceilings, independent grading
+and reproduction authority. No result here ranks the two methods.
+
+## Run the installed reader offline
+
+Prepare a private checkout with Python 3.13 and the locked dependencies.
+From the repository root, use a new directory for each capture. Prepare the
+wheel and environment before denying network access. The commands assume a
+POSIX shell and a checkout with the same SDK content as the pin below.
+
+```sh
+uv build --no-sources --wheel --out-dir local/wheels
+UV_PROJECT_ENVIRONMENT=local/installed uv sync --locked --no-install-project --extra documents --extra ontology
+uv pip install --no-deps --python local/installed/bin/python local/wheels/*.whl
+local/installed/bin/python -c 'import domain_kernel; print(domain_kernel.__file__)'
+local/installed/bin/python -B -m benchmarks.diagnostics capture local/freight
+```
+
+Record the printed SHA-256 separately. For a saved capture supply that
+digest as `PIN`. On macOS apply the host network restriction shown here.
+On other hosts run in a network-disabled container or VM with a read-only
+input mount. Do not use a model gateway or start another capture to reread.
+
+```sh
+/usr/bin/sandbox-exec -p '(version 1)(allow default)(deny network*)' \
+  local/installed/bin/python -B -m benchmarks.diagnostics replay local/freight "$PIN"
+local/installed/bin/python -B -m benchmarks.diagnostics scorecard
+```
+
+The [capture command](../../benchmarks/diagnostics/__main__.py) checks a
+digest of the installed SDK before and after the cases. For each file in
+path order it hashes the UTF-8 relative path, a zero byte and the binary
+SHA-256 of the file. It excludes Python cache directories. The aggregate
+SHA-256 at integrated base `8428a58f2ea85988798d412645ae9f08fd40432f` is
+`b1cffc7e89fc8742137374c22503bdd406c4a83cbd7e4de0bc5c54dbed082c03`.
+The wheel built for this control had SHA-256
+`25e095a803081fb1a500533c9a67d3cd94924d46c5abe6d8f890892869033786`.
+Requalify changed builds, captures, schemas and prompts before a comparison.
+
+Read `frozen.json` before `series.json`. The latter preserves every attempt
+including raw text, the actual serialized SDK request, elapsed nanoseconds,
+nullable usage and final blind proposal. Generated IDs and clocks vary.
+Keep this directory private. A missing seal means capture did not finish.
+Keep the partial directory and its original assignments. The ledger records
+an absent submission as missing. Rerunning creates a new series.
+
+| Installed control | First observation and independent check |
+| --- | --- |
+| Positive | The compact draft and whole-graph check complete. A fresh SQLite client sees both concepts. The direct structured proposal also preserves both. |
+| Reversed | The input still contains both original roles. The scripted raw answer assigns 95 to the estimate and 80 to the final amount. Both reversed meanings survive reopening. |
+| Worsened | The first answer is correct. The whole-graph edit reverses both meanings. Reopening confirms the damage. |
+| Rejected check | An absent example with an unissued witness leaves review incomplete. The original correct proposals remain visible. A missing example with issued witnesses can use the SDK fallback. |
+| Malformed | The same incomplete JSON produces four compact attempts and one direct attempt. The first response remains visible. Downstream work that stopped is marked not reached. |
+
+The [integration tests](../../tests/integration/tooling/benchmarks/test_reader_diagnostics.py)
+check the actual [paired harness](../../benchmarks/procurement_run.py).
+They count scripted transport arrivals separately from SDK requests.
+No observation establishes an HTTP request, provider-side retry count or
+live cost. Zero scripted charges and zero reported input tokens are
+distinct from unknown output tokens and unknown provider context usage.
+
+## Read the rows and reproduce the controls
+
+The [v1 row contract](../../benchmarks/diagnostics/trace.py) works without
+the public evaluation runner. In `rows.json`, join the shared key of each
+trace to each row. The key contains family, variant, source, parser and capture
+digests, question, arm, named profile, run, observable and origin. Each row
+adds phase, stage, state, reason, outcome and the observed value, witness,
+receipt and duration if available. A null receipt or time is unavailable.
+An empty observed value against a required answer is an omission.
+Keep original provenance when reading a saved series. Record the reread
+as a separate replay with zero sends.
+
+The inventory orders source, parse, selection, issue, raw answer,
+normalization, citations, automatic review, targeted repair, admission,
+reconciliation, human review and reopening. The compact workflow can edit
+its draft before final projection. The visible draft in the check request
+provides a normalization observation. The direct arm lacks SDK admission,
+reconciliation and automatic review or repair. Check its proposals against
+the same evidence and consumer tests. No direct SDK model is invented.
+Neither path exposes every intermediate checkpoint.
+
+- **Observed** means a reading exists. An explicit error is **failed**.
+- **Unobserved** means applicable evidence is missing. **Not reached**
+  follows a stop. **Not applicable** requires a frozen absence or a known
+  false branch condition. An unknown condition leaves a gap.
+- Follow the first transition away from the expected value. Keep later
+  changes even after a recovery. With a gap, report the last observed
+  boundary and first known change. Rank exact changes by distinct affected
+  families, breaking ties by stage name. A gap cannot confirm a cause.
+
+The separate [stipulated controls](../../benchmarks/diagnostics/controls.py)
+hold the source, expected roles and condition fixed and vary one checkpoint
+or a declared combination. Their canonical v1 bundle has SHA-256
+`89a38ef3518be56a891434c74791d736b41647a739d3c699ea6bee6e3a822d87`.
+Compare the positive row with the selection, adjacent and gap variants.
+Selection drops a holiday condition. The adjacent case also reverses roles
+at issue. With selection unavailable, attribution spans parse to issue.
+These examples test attribution independently of the installed reader.
+For #90, #105 and #106 preserve both digests, the unmodified rows, reasons,
+defect counts and the distinction between recorded and stipulated inputs.
+All variants share one exposed family. No independent regression slot follows.
+
+## Check a proposed study
+
+Apply the [benchmark methodology](discovery-benchmark-methodology.md).
+Use [Protocol and Register](../../benchmarks/diagnostics/protocol.py) under
+the custodian's current revision lock. A host must authenticate people,
+permissions and times independently. Digest equality cannot establish
+who signed. Require rights, common ancestry and access logs, separate
+independent keys and negative probes. Send only `Register.redacted()`
+and its custodian-approved revision to #91. Keep exposed mortgage,
+missing-example and related control families in development. Exclude
+validation and protected inputs.
+
+Use [Study.preflight](../../benchmarks/diagnostics/study.py) before use and
+`Study.reconcile` for the resulting private ledger. The caller supplies
+trusted approval receipts and the complete named task roster. The host
+must separately enforce M06 access and M11 dispatch, time and spend limits.
+This auditor cannot grant authority or stop a third-party transport.
+Preserve live, synthetic, historical, replayed and recovered records separately.
+Match evidence, schema meaning, model, decoding, order and limits, including
+selection. Extraction-only comparisons also require identical retrieval.
+Refuse over-window work without truncation. Preserve every failed assignment.
+
+The [grading checks](../../benchmarks/diagnostics/grading.py) require
+independent sealed judgments on consequential cases and an uninvolved
+adjudicator on disagreement. Do not give graders method IDs, other votes
+or costs. Keep clocks through confirmation, including waits. Record setup
+and training separately. A critical omission at automated handoff still
+vetoes that method in the profile after a successful human correction.
+Incomplete observations or insufficient precision withhold the comparison.
+
+## Check the historical reader
+
+In a fresh private directory export only the pinned SDK from trusted Git
+history. Use the same host network restriction for verifier and child.
+The new [miniature](../../benchmarks/diagnostics/miniature.py) does not
+execute a bundle script. It checks the complete Git export and imports
+the old local response decoder in a separate interpreter.
+
+```sh
+mkdir -m 700 local/pin
+git archive 794dd04b3a5a84cf22a63cea87a53168c6c925dc src/domain_kernel | tar -xf - -C local/pin
+/usr/bin/sandbox-exec -p '(version 1)(allow default)(deny network*)' \
+  local/installed/bin/python -B -m benchmarks.diagnostics.miniature
+```
+
+The [manifest verifier](../../benchmarks/diagnostics/archive.py) checks
+the whole isolated inventory and owner-only permissions before opening
+any payload. It rejects links and rechecks file identity before releasing
+the same digest-verified bytes. Absent archive means unavailable. Missing
+or renamed members and group access allow zero payload opens. A changed
+digest or replacement allows no decoder call. The valid miniature opens
+two payloads and decodes two replies. Observe network attempts independently
+of these checks. The miniature exercises response decoding only.
+
+The [public scorecard](discovery-v23-scorecard.json) and
+[original account](discovery-v23.md) retain their original bytes.
+Both first and terminal results give the same provisional single-assessor
+coverage within each series. Only four original packets had PDF checks.
+
+| Series | Rows | Reviews finished | Meanings | PDF checks | Calls | Tokens |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Original | 12 | 3 | 46/60 | 5/17 | 27 | 891,632 |
+| Example fix | 3 | 3 | 10/10 | Unmeasured | 6 | 86,787 |
+
+Private reproduction is **unavailable and unreproduced**. Historical O3
+reports 139 manifest entries, five offline reply checks and 65 reopened
+cases on 173 pages. These are separate recovery observations. With distinct
+permission, have the custodian inventory and hash all 139 isolated copies,
+verify exact bytes before semantic access, replay each saved reply with the
+pinned reader and compare reopened cases and pages independently. Keep
+results and reviewer sign-off separate from both measured series. Never
+execute code supplied with the payloads. The
+[schema-14 incompatibility](dk1-004-workspace-compatibility.md) and
+[removal of legacy decoding](https://github.com/prague-engineering/domain-kernel/commit/e04e37de7bca95ffb07a3b857c205eb85d006215)
+remain historical evidence. The supported SDK retains wire 2.0.

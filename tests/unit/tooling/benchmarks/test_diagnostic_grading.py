@@ -1,0 +1,146 @@
+"""Independent expected task times and harm classifications."""
+
+import pytest
+
+from benchmarks.diagnostics.grading import (
+    Assessment,
+    Clock,
+    Delivery,
+    Interval,
+    Panel,
+    Summary,
+    Vote,
+    active_seconds,
+    paired_interval,
+)
+from tests.support.diagnostic import PIN, rule
+
+INTERVALS: tuple[Interval, ...] = (
+    ("search", 0, 180),
+    ("waiting", 180, 360),
+    ("correction", 360, 540),
+    ("confirmation", 540, 600),
+)
+CONFIRMED = Clock(setup_s=80, training_s=90, intervals=INTERVALS, end="confirmed", stop_s=600)
+ORDINARY = Assessment(
+    omitted=("optional note",),
+    critical=(),
+    integrity_regression=False,
+    unsupported_consequential=False,
+    reviewed_gaps=(),
+    failed_probes=(),
+    unsupported=(),
+)
+CRITICAL = ORDINARY.model_copy(update={"omitted": ("holiday exception",)})
+
+
+def test_clocks() -> None:
+    assert active_seconds(INTERVALS) == 7 * 60
+    assert (CONFIRMED.completion_s, CONFIRMED.waiting_s) == (600, 180)
+    assert CONFIRMED.within(rule())
+    for end in ("abandoned", "timeout", "failed", "censored"):
+        clock = Clock(
+            setup_s=0, training_s=0, intervals=(("inspection", 0, 240),), end=end, stop_s=240
+        )
+        assert not clock.within(rule())
+        assert clock.completion_s is None
+        assert clock.stop_s == 4 * 60
+    for start in (179, 181):
+        with pytest.raises(ValueError, match="overlap"):
+            _ = active_seconds((("search", 0, 180), ("waiting", start, 360)))
+    with pytest.raises(ValueError, match="confirmation"):
+        _ = Clock(setup_s=0, training_s=0, intervals=(), end="confirmed", stop_s=0)
+
+
+def test_qualified_blind_grading_and_adjudication() -> None:
+    panel = Panel(
+        blind_id="X",
+        output_digest=PIN,
+        authors=("author",),
+        qualified=("A", "B", "C", "author", " a "),
+        ambiguous=False,
+        consequential=False,
+    )
+    first = Vote(
+        reviewer="A",
+        blind_id="X",
+        output_digest=PIN,
+        sealed_at=2,
+        arm_access_at=None,
+        peer_access_at=None,
+        assessment=ORDINARY,
+        rationale="Only a note",
+    )
+    second = first.model_copy(update={"reviewer": "B", "assessment": CRITICAL})
+    assert panel.resolve(initial=(first,)) == ORDINARY
+    for change in (
+        {"reviewer": "author"},
+        {"blind_id": "Y"},
+        {"reviewer": "unqualified"},
+        {"arm_access_at": 1},
+        {"peer_access_at": 2},
+    ):
+        with pytest.raises(ValueError, match=r"independent|Prior access"):
+            _ = panel.resolve(initial=(first.model_copy(update=change),))
+    for strict in (
+        panel.model_copy(update={"ambiguous": True}),
+        panel.model_copy(update={"consequential": True}),
+    ):
+        final = second.model_copy(
+            update={
+                "reviewer": "C",
+                "sealed_at": 4,
+                "peer_access_at": 3,
+                "rationale": "Exception absent at handoff",
+            }
+        )
+        with pytest.raises(ValueError, match="Incomplete"):
+            _ = strict.resolve(initial=(first,))
+        for resolution in (
+            None,
+            first,
+            final.model_copy(update={"reviewer": " a "}),
+            final.model_copy(update={"peer_access_at": 1}),
+        ):
+            with pytest.raises(ValueError, match=r"independent|adjudication"):
+                _ = strict.resolve(initial=(first, second), resolution=resolution)
+        assert strict.resolve(initial=(first, second), resolution=final) == CRITICAL
+        assert first.assessment == ORDINARY
+
+
+def test_both_arms_veto_even_after_fast_successful_correction() -> None:
+    for arm in ("open", "direct"):
+        corrected = Delivery(
+            blind_id=arm,
+            family="holiday",
+            grade=CRITICAL,
+            clock=CONFIRMED,
+            complete=True,
+            cost_micro_usd=0,
+        )
+        assigned = {arm: "holiday"}
+        veto = Summary.measure(rule=rule(), assigned=assigned, results=(corrected,))
+        assert veto.minimum_met is False
+        assert veto.vetoed == (arm,)
+        ordinary = corrected.model_copy(update={"grade": ORDINARY})
+        assert Summary.measure(rule=rule(), assigned=assigned, results=(ordinary,)).minimum_met
+        for field in ("cost_micro_usd", "clock", "grade"):
+            incomplete = ordinary.model_copy(update={field: None})
+            assert (
+                Summary.measure(rule=rule(), assigned=assigned, results=(incomplete,)).minimum_met
+                is None
+            )
+        incomplete = Summary.measure(
+            rule=rule(),
+            assigned={**assigned, "failure": "other", "variant": "holiday"},
+            results=(ordinary,),
+        )
+        assert (incomplete.assigned, incomplete.usable, incomplete.missing) == (
+            2,
+            (),
+            ("failure", "variant"),
+        )
+    assert paired_interval(differences=(0,) * 6, rule=rule()) is None
+    precise = paired_interval(differences=(0,) * 4000, rule=rule())
+    assert precise is not None
+    assert -rule().half_width < precise[0] < precise[1] < rule().half_width

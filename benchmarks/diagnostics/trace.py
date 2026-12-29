@@ -1,0 +1,323 @@
+"""Trace one predeclared observable at a time, keeping unsupported intervals open."""
+
+from __future__ import annotations
+
+import json
+from collections import Counter
+from enum import StrEnum
+from hashlib import sha256
+from typing import Annotated, ClassVar, Literal, Self
+
+from pydantic import ConfigDict, Field, model_validator
+
+from benchmarks.procurement_data import Record
+
+type Text = Annotated[str, Field(min_length=1, pattern=r"\S")]
+type Digest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
+type Arm = Literal["open", "direct"]
+type Origin = Literal["synthetic", "live", "historical", "replayed", "recovered"]
+
+
+def fingerprint(data: bytes, /) -> str:
+    """Identify exact bytes, without newline conversion or normalization."""
+    return sha256(data).hexdigest()
+
+
+class Artifact(Record):
+    """Freeze typed benchmark records. A digest identifies bytes, never authority."""
+
+    model_config: ClassVar[ConfigDict] = ConfigDict(strict=True, allow_inf_nan=False)
+
+    def digest(self) -> str:
+        """Hash this version's ordered fields."""
+        return fingerprint(self.model_dump_json().encode())
+
+
+class Stage(StrEnum):
+    """Logical checkpoints for one pass, independent of provider call count."""
+
+    ORIGINAL = "original"
+    PARSED = "parsed"
+    SELECTED = "selected"
+    ISSUED = "issued"
+    RAW = "raw"
+    NORMALIZED = "normalized"
+    CITED = "cited"
+    AUTOMATED = "automated"
+    REPAIR = "repair"
+    ADMITTED = "admitted"
+    RECONCILED = "reconciled"
+    REVIEWED = "reviewed"
+    REOPENED = "reopened"
+
+
+class Key(Artifact):
+    """Shared dimensions of all rows in a trace."""
+
+    family: Text
+    variant: Text
+    source: Digest
+    parser: Digest
+    capture: Digest
+    question: Text
+    arm: Arm
+    profile: Text
+    run: Text
+    observable: Text
+    origin: Origin
+
+
+class Reading(Artifact):
+    """An independently interpretable value. Empty means witnessed omission."""
+
+    value: tuple[Text, ...]
+    evidence: Text
+    elapsed_ns: Annotated[int, Field(ge=0)] | None
+    receipt: Text | None = None
+    failure: Text | None = None
+
+
+class Row(Artifact):
+    """One stage under the shared key. Unavailable measurements stay null."""
+
+    stage: Stage
+    phase: Literal["source", "first", "review", "repair", "human", "reopen"]
+    state: Literal["observed", "failed", "unobserved", "not reached", "not applicable"]
+    reason: Text
+    reading: Reading | None
+    outcome: Literal["ok", "changed", "omitted", "failed"] | None
+
+
+class Inventory(Artifact):
+    """Version the stage contract before collecting any readings."""
+
+    version: Literal["diagnostic.inventory.v1"] = "diagnostic.inventory.v1"
+    required: tuple[Stage, ...] = tuple(Stage)
+    direct_absent: tuple[Stage, ...] = (
+        Stage.ADMITTED,
+        Stage.RECONCILED,
+        Stage.AUTOMATED,
+        Stage.REPAIR,
+    )
+    repair_if: Literal["grounded gap"] = "grounded gap"
+
+    def absence(self, *, arm: Arm, stage: Stage, gap: bool | None) -> str | None:
+        """Only known branch decisions can remove applicable work."""
+        if arm == "direct" and stage in self.direct_absent:
+            return "Direct proposal only, no SDK admission, mapping or automatic edits"
+        if stage == Stage.REPAIR and gap is False:
+            return "No grounded gap in observed automated review"
+        return None
+
+
+INVENTORY = Inventory()
+
+
+def _phase(stage: Stage) -> Literal["source", "first", "review", "repair", "human", "reopen"]:
+    if stage in (Stage.ORIGINAL, Stage.PARSED):
+        return "source"
+    phases: dict[Stage, Literal["review", "repair", "human", "reopen"]] = {
+        Stage.AUTOMATED: "review",
+        Stage.REPAIR: "repair",
+        Stage.REVIEWED: "human",
+        Stage.REOPENED: "reopen",
+    }
+    return phases.get(stage, "first")
+
+
+class Trace(Artifact):
+    """A complete inventory even when no response arrived."""
+
+    version: Literal["diagnostic.rows.v1"] = "diagnostic.rows.v1"
+    key: Key
+    expected: tuple[Text, ...]
+    inventory: Digest
+    grounded_gap: bool | None
+    stopped: Stage | None
+    rows: tuple[Row, ...]
+
+    @classmethod
+    def collect(
+        cls,
+        *,
+        key: Key,
+        expected: tuple[str, ...],
+        readings: dict[Stage, Reading],
+        grounded_gap: bool | None = None,
+        stopped: Stage | None = None,
+    ) -> Self:
+        """Materialize missing rows from the frozen contract, never from a caller's status."""
+        rows = _rows(
+            arm=key.arm, expected=expected, readings=readings, gap=grounded_gap, stopped=stopped
+        )
+        return cls(
+            key=key,
+            expected=expected,
+            inventory=INVENTORY.digest(),
+            grounded_gap=grounded_gap,
+            stopped=stopped,
+            rows=rows,
+        )
+
+    @model_validator(mode="after")
+    def check(self) -> Self:
+        """Reject omitted, relabelled, reordered or invented stage records on reread."""
+        readings = {row.stage: row.reading for row in self.rows if row.reading is not None}
+        if self.inventory != INVENTORY.digest() or self.rows != _rows(
+            arm=self.key.arm,
+            expected=self.expected,
+            readings=readings,
+            gap=self.grounded_gap,
+            stopped=self.stopped,
+        ):
+            raise ValueError("Inconsistent diagnostic inventory")
+        return self
+
+    def expected_digest(self) -> str:
+        """Bind the exact ordered independent answers without revealing them to a reader."""
+        return fingerprint(
+            json.dumps(self.expected, ensure_ascii=False, separators=(",", ":")).encode()
+        )
+
+    def defects(self) -> tuple[Defect, ...]:
+        """Report changed values once, even when they persist into later stages."""
+        active = tuple(row for row in self.rows if row.state != "not applicable")
+        values = tuple((row.stage.value, _signature(row)) for row in active)
+        positions = {row.stage.value: i for i, row in enumerate(active)}
+        return tuple(
+            Defect(
+                after=left,
+                by=right,
+                exact=left is not None and positions[right] == positions[left] + 1,
+            )
+            for left, right in losses(stages=values)
+        )
+
+
+class Defect(Artifact):
+    """A witnessed change after the last known value, at or before the next."""
+
+    after: Text | None
+    by: Text
+    exact: bool
+
+
+def _signature(row: Row) -> str | None:
+    if row.reading is None or row.outcome == "ok":
+        return row.outcome
+    return repr((row.reading.value, row.reading.failure))
+
+
+def losses(*, stages: tuple[tuple[str, str | None], ...]) -> tuple[tuple[str | None, str], ...]:
+    """Bound each change away from the expected value."""
+    prior = None
+    previous = None
+    changes: list[tuple[str | None, str]] = []
+    for name, value in stages:
+        if value is None:
+            continue
+        if value not in ("ok", previous):
+            changes.append((prior, name))
+        prior, previous = name, value
+    return tuple(changes)
+
+
+def _rows(
+    *,
+    arm: Arm,
+    expected: tuple[str, ...],
+    readings: dict[Stage, Reading],
+    gap: bool | None,
+    stopped: Stage | None,
+) -> tuple[Row, ...]:
+    if gap is not None and (
+        arm == "direct" or Stage.AUTOMATED not in readings or readings[Stage.AUTOMATED].failure
+    ):
+        raise ValueError("Require observed automatic review for the branch decision")
+    rows: list[Row] = []
+    halted = False
+    for stage in INVENTORY.required:
+        observation = readings.get(stage)
+        reason = INVENTORY.absence(arm=arm, stage=stage, gap=gap)
+        if reason or halted:
+            if observation or stopped == stage:
+                raise ValueError("Unexpected work outside the stage inventory")
+            row = Row(
+                stage=stage,
+                phase=_phase(stage),
+                state="not applicable" if reason else "not reached",
+                reason=reason or f"Stopped at {stopped}",
+                reading=None,
+                outcome=None,
+            )
+        elif observation is None:
+            row = Row(
+                stage=stage,
+                phase=_phase(stage),
+                state="unobserved",
+                reason="No independent reading of applicable work",
+                reading=None,
+                outcome=None,
+            )
+        else:
+            row = Row(
+                stage=stage,
+                phase=_phase(stage),
+                state="failed" if observation.failure else "observed",
+                reason=observation.failure or "Checked against pinned observable",
+                reading=observation,
+                outcome=_outcome(expected, observation),
+            )
+        rows.append(row)
+        halted = halted or stopped == stage
+    return tuple(rows)
+
+
+def _outcome(
+    expected: tuple[str, ...], reading: Reading
+) -> Literal["ok", "changed", "omitted", "failed"]:
+    if reading.failure:
+        return "failed"
+    if reading.value == expected:
+        return "ok"
+    return "changed" if reading.value else "omitted"
+
+
+class Bundle(Artifact):
+    """Sealed handoff for #90, #105 and #106. Rereading has no transport."""
+
+    version: Literal["diagnostic.bundle.v1"] = "diagnostic.bundle.v1"
+    subject: Digest
+    protocol: Digest
+    traces: Annotated[tuple[Trace, ...], Field(min_length=1)]
+
+    @model_validator(mode="after")
+    def check(self) -> Self:
+        """Keep identities unique and original provenance separate."""
+        if (
+            len({item.key.digest() for item in self.traces}) != len(self.traces)
+            or len({item.key.origin for item in self.traces}) != 1
+        ):
+            raise ValueError("Duplicate observation key or mixed provenance")
+        return self
+
+    def ranking(self) -> tuple[tuple[str, int], ...]:
+        """Triage by distinct affected families, then stage name. Exclude uncertain causes."""
+        witnessed = {
+            (trace.key.family, loss.by)
+            for trace in self.traces
+            for loss in trace.defects()
+            if loss.exact
+        }
+        counts = Counter(stage for _, stage in witnessed)
+        return tuple(sorted(counts.items(), key=lambda item: (-item[1], item[0])))
+
+    @classmethod
+    def replay(cls, *, payload: bytes, expected_digest: str) -> Self:
+        """Verify the original bytes before deriving losses without re-running discovery."""
+        if fingerprint(payload) != expected_digest:
+            raise ValueError("Changed diagnostic bundle")
+        result = cls.model_validate_json(payload)
+        if result.digest() != expected_digest:
+            raise ValueError("Noncanonical diagnostic bundle")
+        return result

@@ -4,19 +4,21 @@ This repository maintains its own evaluation of document discovery. The European
 Union procurement notices are source documents for our corpus and rubric, not
 an external scoring suite.
 
+## Diagnose a changed meaning
+
+Follow the [reader diagnostic procedure](../docs/evidence/reader-diagnostics.md)
+to exercise both procurement paths with a synthetic freight page, inspect
+the first and later losses, or reread saved rows. The commands have no live
+inference option. Keep the study protocol and private answer key outside
+both readers.
+
 ## Replay the v23 archive
 
-From the repository root, with the private bundle described in the
-[v23 scorecard](../docs/evidence/discovery-v23.md):
-
-```sh
-pnpm python:prepare
-pnpm benchmark
-```
-
-The replay verifies the saved inputs and scores for the original run and the
-separate review-example fix rerun. It also runs SDK checks against captured
-responses. The replay uses no network or provider calls.
+Reconcile the [published scorecard](../docs/evidence/discovery-v23.md)
+with `uv run --locked --no-sync python -m benchmarks.diagnostics scorecard`.
+Use the [isolated miniature](../docs/evidence/reader-diagnostics.md#check-the-historical-reader)
+for historical decoder checks. The old `pnpm benchmark` launcher expects a
+private script. Do not execute code from a study bundle.
 
 ## EU procurement
 

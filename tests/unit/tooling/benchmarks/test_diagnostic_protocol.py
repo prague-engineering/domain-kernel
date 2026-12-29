@@ -1,0 +1,107 @@
+"""Synthetic preflight decisions with independent recorded chronology."""
+
+import pytest
+from pydantic import ValidationError
+
+from benchmarks.diagnostics.protocol import Fixture, Protocol, Register, check_lineage
+from tests.support.diagnostic import authority, plan, register
+
+
+def test_independent_slot_cannot_use_an_exposed_template() -> None:
+    with pytest.raises(ValueError, match="lineage"):
+        check_lineage(entries=(("mortgage", ("template",)), ("translated", ("TEMPLATE",))))
+    with pytest.raises(ValueError, match="lineage"):
+        check_lineage(entries=(("missing-review", ("doc",)), ("sibling", ("missing-review",))))
+
+
+@pytest.mark.parametrize("split", ["regression", "validation", "protected"])
+def test_split_change_cannot_grant_independence(split: str) -> None:
+    item = register().entries[0]
+    with pytest.raises(ValidationError):
+        _ = Fixture.model_validate({**item.model_dump(), "split": split})
+
+
+def test_recheck_exposure_and_redact_before_release() -> None:
+    host = authority()
+    snapshot = register()
+    item = snapshot.entries[0]
+    host.verify(at=4, plan=plan(), current=snapshot, approvals=host.released)
+    sibling = item.model_copy(update={"variant": "translated"})
+    changed = Register(revision="next", entries=(item, sibling))
+    assert changed.redacted() == (("D001", "development"), ("D001", "development"))
+    for current in (
+        changed,
+        *(
+            Register(revision=snapshot.revision, entries=(item.model_copy(update=change),))
+            for change in ({"rights": "revoked"}, {"ancestry": ("different",)}, {"access": ("A",)})
+        ),
+    ):
+        with pytest.raises(PermissionError, match="Recheck"):
+            host.verify(at=4, plan=plan(), current=current, approvals=host.released)
+
+
+def test_late_missing_backdated_changed_or_wrong_scope() -> None:
+    host = authority()
+    study = plan()
+    first, second = host.released
+    late = second.model_copy(update={"witnessed_at": host.assignment_time})
+    backdated = second.model_copy(update={"signed_at": 1})
+    for approvals in ((), (first,), (first, backdated)):
+        with pytest.raises(PermissionError, match="approval"):
+            host.verify(at=4, plan=study, current=register(), approvals=approvals)
+    received = host.model_copy(update={"released": (first, late)})
+    with pytest.raises(PermissionError, match="late"):
+        received.verify(at=4, plan=study, current=register(), approvals=received.released)
+    for altered in (
+        study.model_copy(update={"mode": "live"}),
+        study.model_copy(update={"rule": study.rule.model_copy(update={"active_s": 100})}),
+        study.model_copy(
+            update={
+                "profiles": (
+                    study.profiles[0].model_copy(update={"cost_basis": "changed"}),
+                    study.profiles[1],
+                )
+            }
+        ),
+    ):
+        with pytest.raises(PermissionError):
+            host.verify(at=4, plan=altered, current=register(), approvals=host.released)
+    with pytest.raises(PermissionError, match="scope"):
+        host.verify(at=4, plan=study, current=register(), approvals=host.released, reproducing=True)
+
+
+@pytest.mark.parametrize(
+    "omit",
+    [
+        "improvement",
+        "noninferiority",
+        "correction_s",
+        "cost_delta_micro_usd",
+        "half_width",
+        "stopping",
+    ],
+)
+def test_incomplete_rule_has_no_defaults(omit: str) -> None:
+    payload = plan().model_dump_json(exclude={"rule": {omit}})
+    with pytest.raises(ValidationError):
+        _ = Protocol.model_validate_json(payload)
+
+
+def test_assignment_order_and_independent_allocation() -> None:
+    host = authority()
+    study = plan()
+    first, *others = study.tasks
+    with pytest.raises(PermissionError):
+        host.verify(
+            at=4,
+            plan=study.model_copy(update={"tasks": tuple(reversed(study.tasks))}),
+            current=register(),
+            approvals=host.released,
+        )
+    for reviewer in ("B", "author", "unqualified"):
+        with pytest.raises(ValueError, match="allocation"):
+            study.model_copy(
+                update={"tasks": (first.model_copy(update={"reviewer": reviewer}), *others)}
+            ).verify_tasks(register())
+    with pytest.raises(ValueError, match="Unmatched"):
+        study.model_copy(update={"tasks": tuple(others)}).verify_tasks(register())
