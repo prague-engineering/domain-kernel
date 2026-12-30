@@ -8,12 +8,14 @@ import json
 import sqlite3
 from contextlib import closing
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
 import pytest
 from pydantic import TypeAdapter
 
 import domain_kernel as dk
+from domain_kernel.discovery.application.state import execution_clock
 from domain_kernel.discovery.infrastructure.mappers.lite_llm_request_mapper import (
     LiteLLMRequestMapper,
 )
@@ -25,6 +27,7 @@ from tests.support.discovery.receipt_oracle import wire as encode_value
 from tests.support.discovery.transaction_observation import calibrate, observe_transactions
 from tests.support.discovery.v23_gateway import V23Gateway
 from tests.support.inference import SyntheticAuthority
+from tests.support.persistence.client import client_with_transactions
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -94,6 +97,8 @@ class _Receiver:
             _ = await self.release.wait()
         count = len(self.bodies)
         output = '{"bad":"é"}'
+        if self.mode == "malformed":
+            output = "not-json"
         if self.mode == "echo":
             output = f'{{"echo":"{_CREDENTIAL}"}}'
         metadata: dict[str, object] = {
@@ -998,3 +1003,134 @@ async def test_exact_body_limits_before_decode_and_after_framing(
             assert attempt.received_complete
             assert attempt.outcome == "invalid"
             assert attempt.report == _REPORT
+
+
+@pytest.mark.parametrize("reason", ["expired", "stale"])
+async def test_permission_callback_cannot_outlast_http_release(
+    database_backend: DatabaseBackend, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reason: str
+) -> None:
+    now = datetime.now(UTC)
+    tick = 0.0
+    posted: list[bytes] = []
+    closed = asyncio.Event()
+    calls = 0
+
+    async def accept(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            if data := await reader.read(1):
+                posted.append(data)
+        finally:
+            writer.close()
+            await writer.wait_closed()
+            closed.set()
+
+    class Permission:
+        def allows(self, *, access: dk.DataAccess) -> bool:
+            nonlocal calls, now, tick
+            if access.action is dk.DataAction.TRANSMIT:
+                calls += 1
+                if calls == final_check:
+                    if reason == "expired":
+                        tick = 60.0
+                    else:
+                        now += timedelta(minutes=2)
+            return True
+
+    # Preparation, connection setup, then header release on the connected socket.
+    final_check = 3
+    monkeypatch.setattr(execution_clock, "monotonic", lambda: tick)
+    _, source = await create_discovery_workspace(
+        path=tmp_path, gateway=None, config=database_backend.config
+    )
+    server = await asyncio.start_server(accept, host="127.0.0.1", port=0)
+    async with server:
+        _, port = TypeAdapter(tuple[str, int]).validate_python(
+            server.sockets[0].getsockname(), strict=True
+        )
+        target, route = _adapter(base=f"http://127.0.0.1:{port}/v1", vendor=False)
+        policy = dk.InferencePolicy(
+            authorized_local_destinations=(target,),
+            offline=True,
+            allow_loopback_http=True,
+            run_timeout_seconds=60,
+            max_attempts=1,
+        )
+        client = client_with_transactions(
+            config=database_backend.config.model_copy(
+                update={"model_gateway": route, "inference": policy}
+            ),
+            transactions=database_backend.factory(clock=lambda: now),
+            integrations=dk.ClientIntegrations(data_authority=Permission()),
+        )
+        model = await (await client.get_project(name="recruitment")).get_model(name="locators")
+        if reason == "stale":
+            with pytest.raises(dk.StaleStateError):
+                _ = await model.discover(sources=[source])
+        else:
+            _ = await model.discover(sources=[source])
+        _ = await asyncio.wait_for(closed.wait(), timeout=10)
+    assert calls == final_check
+    assert not posted
+    (saved,) = (await model.list_discovery_runs()).items
+    history = await model.get_discovery_history(run_id=saved.id)
+    (send,) = history.invocations[0].requests[0].attempts
+    assert history.limits
+    assert history.limits["inference.max_calls_per_run"].used == 1
+    if reason == "stale":
+        assert send.uncertain
+        assert send.outcome == "possible"
+    else:
+        assert send.handoff == "not_sent"
+        assert not send.uncertain
+        assert send.diagnostic
+        assert "run_timeout_seconds" in send.diagnostic
+
+
+@pytest.mark.parametrize("mode", ["invalid", "malformed", "length"])
+async def test_rejected_output_never_becomes_a_replay_body(tmp_path: Path, mode: str) -> None:
+    receiver = _Receiver(mode=mode)
+    server = await asyncio.start_server(receiver.accept, host="127.0.0.1", port=0)
+    journal = tmp_path / "receipts/replay.sqlite3"
+    ceiling = 512
+    async with server:
+        _, port = TypeAdapter(tuple[str, int]).validate_python(
+            server.sockets[0].getsockname(), strict=True
+        )
+        target, route = _adapter(base=f"http://127.0.0.1:{port}/v1", vendor=False)
+        config = dk.ClientConfiguration(
+            base_dir=tmp_path,
+            inference=dk.InferencePolicy(
+                authorized_local_destinations=(target,),
+                offline=True,
+                allow_loopback_http=True,
+                max_output_bytes=ceiling,
+                max_attempts=1,
+            ),
+            retention=dk.DataRetentionPolicy(model_requests=True, model_responses=True),
+            model_gateway=dk.LocalReplayGateway(
+                path=journal, profile="delivery", gateway=route, retain_responses=True
+            ),
+        )
+        _, source = await create_discovery_workspace(path=tmp_path, gateway=None, config=config)
+        client = dk.Client(
+            actor="editor",
+            config=config,
+            integrations=dk.ClientIntegrations(data_authority=SyntheticAuthority()),
+        )
+        model = await (await client.get_project(name="recruitment")).get_model(name="locators")
+        result = await model.discover(sources=[source])
+    other = await dk.Client(actor="editor", config=config).get_project(name="recruitment")
+    reopened = await other.get_model(name="locators")
+    history = await reopened.get_discovery_history(run_id=result.id)
+    assert len(receiver.bodies) == 1
+    (send,) = history.invocations[0].requests[0].attempts
+    assert send.outcome == ("truncated" if mode == "length" else "invalid")
+    assert send.report == _REPORT
+    assert send.diagnostic
+    assert str(ceiling) in send.diagnostic
+    assert not send.replay.available
+    with closing(sqlite3.connect(journal)) as db:
+        ((payload,),) = TypeAdapter(tuple[tuple[bytes | None]]).validate_python(
+            db.execute("SELECT payload FROM responses").fetchall()
+        )
+    assert payload is None or (mode == "length" and b"bad" not in payload)

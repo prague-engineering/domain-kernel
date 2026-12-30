@@ -600,7 +600,14 @@ async def test_resume_reuses_authenticated_capture_without_rewriting_the_send(
     gateway = dk.LocalReplayGateway(
         path=tmp_path / "captured" / "journal.sqlite3",
         profile="depot/1",
-        gateway=provider,
+        gateway=dk.LocalReplayGateway(
+            path=tmp_path / "captured" / "nested.sqlite3",
+            profile="inner",
+            gateway=provider,
+            retain_responses=True,
+        )
+        if malformed
+        else provider,
         retain_responses=True,
     )
     config = database_backend.config.model_copy(
@@ -615,7 +622,9 @@ async def test_resume_reuses_authenticated_capture_without_rewriting_the_send(
     async def interrupt(
         self: dk.LocalReplayGateway, *, request: dk.ModelRequest
     ) -> dk.ModelResponse:
-        _ = await generate(self, request=request)
+        response = await generate(self, request=request)
+        if self.profile == "inner":
+            return response
         raise asyncio.CancelledError
 
     with monkeypatch.context() as patch:
@@ -650,7 +659,8 @@ async def test_resume_reuses_authenticated_capture_without_rewriting_the_send(
     assert first.id == draft.id
     if malformed:
         prior, retry = first.attempts
-        assert prior == send
+        assert prior.replay.response == "removed"
+        assert replace(prior, replay=send.replay) == send
         assert retry.predecessor_id == prior.id
         assert retry.trigger == "resumption"
         assert retry.outcome == "success"

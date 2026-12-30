@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 from pydantic import ValidationError
 
 from domain_kernel.discovery.application.errors.inference_error import InferenceError
+from domain_kernel.discovery.application.errors.inference_timeout_error import InferenceTimeoutError
 from domain_kernel.discovery.application.policies.endpoints import (
     endpoint_decisions_policy as endpoint_decisions,
 )
@@ -132,7 +133,11 @@ class Gate:
     ) -> dict[str, tuple[str, float | None]]:
         """Request and validate decisions for a bounded batch of exact endpoint occurrences."""
         response = None
-
+        setting = (
+            "gateway.stage_timeout_seconds"
+            if pending.timeout_seconds == self.stage_timeout_seconds
+            else "gateway.classifier_deadline"
+        )
         try:
             async with asyncio.timeout_at(
                 None
@@ -143,12 +148,17 @@ class Gate:
                     # Elapsed time constrains dispatch, never the identity of a saved decision.
                     journal = self.journal
                     if isinstance(provider := journal.gateway, Gateway):
-                        journal = replace(journal, gateway=replace(provider, deadline=deadline))
+                        journal = replace(
+                            journal, gateway=replace(provider, deadline=deadline, setting=setting)
+                        )
                     response = await journal.generate(request=pending)
 
             reply = Reply.model_validate_json(response.output_json)
         except TimeoutError:
-            raise
+            # The classifier timer can cancel the inner transport before its own handler.
+            raise InferenceTimeoutError(
+                timeout_seconds=pending.timeout_seconds, setting=setting
+            ) from None
         except ValidationError:
             reply = Reply(status="malformed", seconds=0)
         except (InferenceError, OSError):

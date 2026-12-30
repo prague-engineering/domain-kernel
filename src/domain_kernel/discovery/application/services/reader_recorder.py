@@ -135,7 +135,7 @@ class ReaderRecorder:
                 or replace(receipt.plan, version=plan.version) != plan
             ):
                 raise AdmissionService.refusal()
-            self.writer.require_processing(prior.id.value)
+            self.writer.guidance.require_processing(prior.id.value)
             return receipt
         return None
 
@@ -268,4 +268,7 @@ class ReaderRecorder:
     async def validated(self, *, valid: bool) -> None:
         """Finish the latest call after the stage contract has been checked."""
         if self.stage is not None:
+            if not valid and (captures := self.stage.rejected_captures()):
+                await self.writer.check_entry()
+                await self.access.discard_rejected(key=self.writer.key, captures=captures)
             await self.stage.validated(valid=valid)

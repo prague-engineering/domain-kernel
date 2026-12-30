@@ -7,7 +7,6 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
-from domain_kernel.data_handling import DataAccess, DataAction, DataCategory, granted
 from domain_kernel.discovery.application.errors.dispatch_denied_error import DispatchDeniedError
 from domain_kernel.discovery.application.errors.dispatch_uncertain_error import (
     DispatchUncertainError,
@@ -109,29 +108,15 @@ class ExecutionWriter:
 
     async def check_entry(self, *, custom: bool = False) -> None:
         """Recheck current grants and restored-work authority just before external entry."""
+        if custom:
+            self.guidance.require_processing(self.owner.run.snapshot.id.value)
         async with self._fenced(resolving=None) as tx:
             await self._restored(tx=tx, custom=custom)
         if custom:
             self.owner.clock.require_run(self.owner.run)
-            self.require_processing(self.owner.run.snapshot.id.value)
         task = asyncio.current_task()
         if task is not None and task.cancelling():
             raise asyncio.CancelledError
-
-    def require_processing(self, reference: str) -> None:
-        """Recheck permission outside the transaction at this host boundary."""
-        if not granted(
-            authority=self.guidance.authority,
-            access=DataAccess(
-                actor=self.guidance.actor,
-                action=DataAction.PROCESS,
-                category=DataCategory.MODEL_REQUEST,
-                reference=reference,
-            ),
-        ):
-            raise DispatchDeniedError(
-                message="Obtain host processing permission for this operation."
-            )
 
     async def _restored(self, *, tx: DiscoveryTransaction, custom: bool = False) -> None:
         """Require both the live grant and applicable restoration clearance."""

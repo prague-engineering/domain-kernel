@@ -22,6 +22,12 @@ class HistoryAccess(Protocol):
         """Check exact body receipts without opening a dispatch or retention writer."""
         ...
 
+    async def discard_rejected(
+        self, *, key: ExecutionKey, captures: tuple[CaptureReference, ...]
+    ) -> None:
+        """Remove only the normalized replies rejected by stage validation."""
+        ...
+
     def bind(self, *, recorder: RequestRecorder) -> ModelGateway:
         """Attach this stage's observer only to SDK-owned adapter instances."""
         ...

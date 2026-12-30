@@ -45,6 +45,7 @@ class Gateway(ModelGateway):
 
     api_key: str = field(repr=False)
     deadline: float | None = None
+    setting: str = "gateway"
     access: InferenceAccess = field(default_factory=InferenceAccess, repr=False)
 
     @override
@@ -75,7 +76,7 @@ class Gateway(ModelGateway):
             answers = _ProviderReply.model_validate(item).answers
             reply = Reply(status="ok", seconds=monotonic() - started, answers=answers)
         except TimeoutError:
-            raise InferenceTimeoutError(timeout_seconds=timeout) from None
+            raise InferenceTimeoutError(timeout_seconds=timeout, setting=self.setting) from None
         except InferenceError:
             raise
         except (ValidationError, ValueError, TypeError):

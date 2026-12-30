@@ -159,7 +159,7 @@ class RequestRecorder:
                 raise ReplayUnavailableError(
                     message="Supply the previously verified reply for this request."
                 )
-            self.writer.require_processing(attempt.id)
+            self.writer.guidance.require_processing(attempt.id)
             supplied.verify(plan=choice.plan, ceiling=attempt.ceiling_bytes)
             self._request_id = saved.id
             self._read = JournalRead(
@@ -205,6 +205,21 @@ class RequestRecorder:
             timeout_seconds=self._timing[0],
             request_id=attempt.id if authorized else request.request_id,
         )
+
+    async def release(self) -> float | None:
+        """Recheck after the final host callback, right before irrevocable entry."""
+        await self.writer.check_entry()
+        timing = self.timeout()
+        if self._started is None or self._timing is None:
+            raise IdempotencyConflictError
+        original, setting = self._timing
+        if original is not None and monotonic() - self._started >= original:
+            raise DispatchDeniedError(
+                message=f"{setting} expired before dispatch. Start new authorized work."
+            )
+        self._timing = timing
+        self.handed = True
+        return timing[0]
 
     def measure(self, *, request: ModelRequest, content: bytes | None) -> int:
         """Measure wire bytes or the complete canonical structured adapter input."""
@@ -487,7 +502,24 @@ class RequestRecorder:
             await self.writer.save(record=self._record(updated))
             self._read = latest
         elif attempt is not None and attempt.outcome == "received":
-            await self.observe(replace(attempt, outcome="success" if valid else "invalid"))
+            await self.observe(
+                replace(attempt, outcome="success") if valid else AttemptPolicy.invalid(attempt)
+            )
+
+    def rejected_captures(self) -> tuple[CaptureReference, ...]:
+        """An interrupted reply can fail validation on first use after a restart."""
+        attempt = self.attempt
+        if self._read is not None and self._read.outcome == "received":
+            identifier = self._read.attempt_id
+        elif attempt is not None and attempt.outcome == "received":
+            identifier = attempt.id
+        else:
+            return ()
+        return tuple(
+            ref
+            for ref in self.writer.current.captures
+            if ref.attempt_id == identifier and ref.response is not None
+        )
 
     def journal(
         self, *, location: str, profile: str, fields: JsonValue, body: bytes | None

@@ -456,7 +456,8 @@ async def test_cached_failure_is_a_local_read_not_a_second_dispatch(
     (request,) = original.invocations[0].requests
     (send,) = request.attempts
     assert send.outcome == outcome
-    assert send.replay.available == (outcome == "truncated")
+    assert not send.replay.available
+    assert send.replay.response == "omitted"
     project = await dk.Client(actor="editor", config=config).get_project(name="recruitment")
     reopened = await project.get_model(name="locators")
     _ = await reopened.resume_discovery(run_id=result.id)

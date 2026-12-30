@@ -152,6 +152,15 @@ class AttemptPolicy:
         return observed
 
     @staticmethod
+    def invalid(attempt: DispatchAttempt) -> DispatchAttempt:
+        """Retain measured facts and bounded guidance without any model text."""
+        return replace(
+            attempt,
+            outcome="invalid",
+            diagnostic=f"Check the response schema and the {attempt.ceiling_bytes} byte limit.",
+        )
+
+    @staticmethod
     def failure(*, attempt: DispatchAttempt, error: BaseException) -> DispatchAttempt:
         """Preserve prior facts without interpreting an exception as proof of delivery."""
         if attempt.outcome in ("oversize", "truncated", "invalid", "timeout", "denied"):

@@ -37,6 +37,7 @@ from domain_kernel import (
     StatementForm,
     StatementIntent,
 )
+from domain_kernel.discovery.application.errors.inference_timeout_error import InferenceTimeoutError
 from domain_kernel.discovery.application.schemas.decisions.audit import Audit
 from domain_kernel.discovery.infrastructure import litellm_gateway, openai_decisions
 from domain_kernel.discovery.infrastructure.checkpoint.stage_checkpoints import StageCheckpoints
@@ -83,6 +84,7 @@ type _Setting = Literal[
     "mixed",
     "expired",
     "timeout",
+    "classifier-deadline",
     "partial",
     "failed-fallback",
 ]
@@ -180,6 +182,7 @@ class _CustomProvider(ModelGateway):
         "mixed",
         "expired",
         "timeout",
+        "classifier-deadline",
         "partial",
         "failed-fallback",
     ],
@@ -294,7 +297,9 @@ async def _exercise(  # noqa: PLR0915 - Keep the existing default transport fixt
         directory=tmp_path / "audit",
         profile="openai-luna-xhigh-fixture",
         proposal_batching=True,
-        stage_timeout_seconds=_TIMEOUT_STAGE_SECONDS if setting == "timeout" else 300.0,
+        stage_timeout_seconds=_TIMEOUT_STAGE_SECONDS
+        if setting in ("timeout", "classifier-deadline")
+        else 300.0,
         decisions_enabled=False if setting == "opt-out" else None,
         stage_routes={
             DiscoveryStage.ENDPOINTS: DiscoveryStageRoute(
@@ -330,7 +335,8 @@ async def _exercise(  # noqa: PLR0915 - Keep the existing default transport fixt
         ),
     )
     model = await project.create_model(name="duties", kind=ModelKind.OBSERVED, description=_SCOPE)
-    if setting == "timeout":
+    if setting in ("timeout", "classifier-deadline"):
+        expire = _classifier_expiry(monkeypatch=monkeypatch, setting=setting, release=release)
         async with asyncio.timeout(30):
             job = asyncio.create_task(
                 model.extract_proposals(
@@ -339,9 +345,13 @@ async def _exercise(  # noqa: PLR0915 - Keep the existing default transport fixt
             )
             _ = await accepted.wait()
             assert attempts.count("decisions") == 1
-            release.set()
-            with pytest.raises(InferenceError, match="timed out"):
+            expire()
+            with pytest.raises(InferenceTimeoutError, match="gateway") as timeout:
                 _ = await job
+            assert timeout.value.setting == "gateway.stage_timeout_seconds"
+            assert timeout.value.timeout_seconds is not None
+            assert 0 < timeout.value.timeout_seconds <= _TIMEOUT_STAGE_SECONDS
+            assert "increase inference.call_timeout_seconds" not in str(timeout.value)
         with closing(sqlite3.connect(gateway.directory / "endpoint-decisions.sqlite3")) as journal:
             assert journal.execute("SELECT COUNT(*) FROM responses").fetchone() == (1,)
         with pytest.raises(InferenceError):
@@ -467,6 +477,24 @@ async def _recover_default(
     )
 
 
+def _classifier_expiry(
+    *, monkeypatch: pytest.MonkeyPatch, setting: _Setting, release: asyncio.Event
+) -> Callable[[], None]:
+    """Force either the inner transport or the wrapping gate to time out after entry."""
+    if setting != "classifier-deadline":
+        return release.set
+    timers: list[asyncio.Timeout] = []
+    timeout_at = asyncio.timeout_at
+
+    def observe_deadline(when: float | None) -> asyncio.Timeout:
+        timer = timeout_at(when)
+        timers.append(timer)
+        return timer
+
+    monkeypatch.setattr(asyncio, "timeout_at", observe_deadline)
+    return lambda: timers[-1].reschedule(asyncio.get_running_loop().time())
+
+
 def _classification(
     *,
     attempts: list[str],
@@ -489,7 +517,7 @@ def _classification(
         assert client_request_id
         assert 0 < timeout_seconds <= _DEADLINE
         sent.append(_MAP.validate_python(body))
-        if setting == "timeout":
+        if setting in ("timeout", "classifier-deadline"):
             assert timeout_seconds <= _TIMEOUT_STAGE_SECONDS
             accepted.set()
             _ = await release.wait()

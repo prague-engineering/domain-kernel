@@ -74,14 +74,11 @@ class Release:
                 raise DispatchDeniedError(
                     message="Require a new verified connection for each request."
                 )
-            if self.recorder is not None:
-                await self.recorder.writer.check_entry()
-                _ = self.recorder.timeout()
             self.access.authorize(
                 destination=self.handoff.destination, content=self.handoff.content
             )
             if self.recorder is not None:
-                self.recorder.handed = True
+                _ = await self.recorder.release()
             self.released = True
 
     async def post(

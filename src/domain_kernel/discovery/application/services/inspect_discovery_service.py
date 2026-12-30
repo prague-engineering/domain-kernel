@@ -6,7 +6,6 @@ from contextlib import asynccontextmanager
 from dataclasses import replace
 from typing import TYPE_CHECKING, final, override
 
-from domain_kernel.data_handling import DataAccess, DataAction, DataCategory, granted
 from domain_kernel.discovery.application.dispatch_evidence import DispatchEvidence
 from domain_kernel.discovery.application.policies.discovery_history_policy import (
     DiscoveryHistoryPolicy,
@@ -132,15 +131,7 @@ class InspectDiscoveryService(InspectDiscovery):
             checks=checks,
             unmatched=unmatched,
         )
-        authorized = granted(
-            authority=self._guidance.authority,
-            access=DataAccess(
-                actor=self._guidance.actor,
-                action=DataAction.PROCESS,
-                category=DataCategory.MODEL_REQUEST,
-                reference=run_id.value,
-            ),
-        )
+        authorized = self._guidance.may_process(run_id.value)
         held = hold is not None and not RecoveryPolicy.cleared(run=run, hold=hold)
         return run.snapshot, RecoveryPolicy(
             run=run, history=history, held=held, authorized=authorized

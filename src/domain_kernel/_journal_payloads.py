@@ -160,6 +160,14 @@ class Journal:
             else:
                 raise StaleStateError
 
+    def discard_rejected(self, *, entry: str, digest: str) -> None:
+        """Clear a rejected capture only while its exact entry and version still match."""
+        if self.path.exists():
+            with PrivateDatabase.private_database(path=self.path, create=False, write=True) as db:
+                _ = db.execute(
+                    "UPDATE responses SET payload=NULL WHERE key=? AND digest=?", (entry, digest)
+                )
+
     def replay(self, *, target: PayloadReference) -> ModelResponse:
         """Read a scoped payload without constructing or invoking any delegate."""
         if (

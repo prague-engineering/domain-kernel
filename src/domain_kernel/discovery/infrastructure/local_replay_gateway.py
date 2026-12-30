@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, override
 
 from pydantic import TypeAdapter
@@ -26,6 +26,7 @@ from domain_kernel.discovery.application.protocols.model_gateway import ModelGat
 from domain_kernel.discovery.application.protocols.schema_discovery_gateway import (
     SchemaDiscoveryGateway,
 )
+from domain_kernel.discovery.application.results.truncated_response import TruncatedResponse
 from domain_kernel.discovery.infrastructure.decisions.gateway import Gateway
 from domain_kernel.discovery.infrastructure.gateway_options import GatewayOptions
 from domain_kernel.discovery.infrastructure.host_managed_gateway import HostManagedGateway
@@ -51,7 +52,6 @@ if TYPE_CHECKING:
 
     from domain_kernel.discovery.application.requests.model_request import ModelRequest
     from domain_kernel.discovery.application.results.model_response import ModelResponse
-    from domain_kernel.discovery.application.results.truncated_response import TruncatedResponse
     from domain_kernel.discovery.application.services.request_recorder import RequestRecorder
     from domain_kernel.discovery.domain.value_objects.capture_reference import CaptureReference
 
@@ -378,6 +378,9 @@ class LocalReplayGateway(GatewayOptions, ModelGateway):
         ):
             await asyncio.to_thread(self._refuse_body, key=key)
             return
+        if observer is not None and isinstance(response, TruncatedResponse):
+            # Preserve the locally replayable failure and usage, never the rejected fragment.
+            response = replace(response, fragment=None)
         if observer is not None and self.retain_responses:
             await observer.captured(entry=key, payload=JournalReply.codec.dump_json(response))
         await asyncio.to_thread(self._finish, key=key, response=response)

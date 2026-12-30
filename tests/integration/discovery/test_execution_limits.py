@@ -378,7 +378,9 @@ async def _observe_handoff(
     return other, result
 
 
-@pytest.mark.parametrize("reason", ["cancel", "expire", "route"])
+@pytest.mark.parametrize(
+    "reason", ["cancel", "expire", "route", "callback-cancel", "callback-expire"]
+)
 async def test_last_check_keeps_charge_without_entry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reason: str
 ) -> None:
@@ -394,6 +396,14 @@ async def test_last_check_keeps_charge_without_entry(
 
     class Authority:
         def allows(self, *, access: dk.DataAccess) -> bool:
+            nonlocal tick
+            if committed.is_set() and access.action is dk.DataAction.PROCESS:
+                if reason == "callback-expire":
+                    tick = 600.0
+                if reason == "callback-cancel":
+                    current = asyncio.current_task()
+                    assert current
+                    _ = current.cancel()
             return not (
                 committed.is_set()
                 and reason == "route"
@@ -424,12 +434,14 @@ async def test_last_check_keeps_charge_without_entry(
         assert observed.limits["inference.max_calls_per_run"].used == 1
         if reason == "cancel":
             _ = task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                _ = await task
         else:
             if reason == "expire":
                 tick = 600.0
             release.set()
+        if reason.endswith("cancel"):
+            with pytest.raises(asyncio.CancelledError):
+                _ = await task
+        else:
             _ = await task
     after = await other.get_discovery_history(run_id=saved.id)
     (attempt,) = after.invocations[0].requests[0].attempts
@@ -442,9 +454,9 @@ async def test_last_check_keeps_charge_without_entry(
     assert after.limits["inference.max_calls_per_run"].used == 1
     assert attempt.diagnostic
     assert {"route": "Authorize", "expire": "expired", "cancel": "Cancelled"}[
-        reason
+        reason.removeprefix("callback-")
     ] in attempt.diagnostic
-    if reason == "cancel":
+    if reason.endswith("cancel"):
         assert after.status is dk.RunStatus.CANCELLED
         assert after.recovery[0].next_action is dk.RecoveryAction.STOP_RUN
 

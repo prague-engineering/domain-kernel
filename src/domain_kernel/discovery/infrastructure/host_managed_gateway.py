@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, override
 
 from domain_kernel.data_handling import DataAction, DataCategory
@@ -130,9 +130,9 @@ class HostManagedGateway(ModelGateway):
             ):
                 return await self.gateway.generate(request=frozen)
             recorder = self.access.recorder
-            recorder.handed = True
+            timeout = await recorder.release()
             try:
-                response = await self._coordinated(request=frozen)
+                response = await self._coordinated(request=replace(frozen, timeout_seconds=timeout))
             except TruncatedResponseError as error:
                 if not AttemptPolicy.restricted_metadata(error.response):
                     raise

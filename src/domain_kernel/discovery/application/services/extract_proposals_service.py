@@ -344,24 +344,9 @@ class ExtractProposalsService(ExtractProposals):
             )
             lease = await transaction.operations.claim(invocation=invocation, owner=uuid4().hex)
             if isinstance(lease, OperationOutcome):
-                if lease.resource_kind != "discovery_draft":
-                    raise StaleStateError(message="Inspect the stored extraction outcome.")
-
-                restored = await transaction.extraction.draft(
-                    identifier=DiscoveryDraftId(value=lease.resource_id),
-                    scope=context.scope,
+                return await self._restore_draft(
+                    transaction=transaction, lease=lease, request=request
                 )
-                self._guidance.require_read(prompt=restored.prompt, run_id=restored.run_id)
-                if (
-                    tuple(restored.source_revisions) != request.revisions
-                    or restored.prompt.additional_instructions
-                    != request.prompt.additional_instructions
-                    or restored.prompt.prompt_override != request.prompt.prompt_override
-                ):
-                    raise StaleStateError(
-                        message="The extraction differs from the original request."
-                    )
-                return restored
 
         leased = _LeasedExtraction(invocation=invocation, lease=lease)
 
@@ -369,6 +354,8 @@ class ExtractProposalsService(ExtractProposals):
             owner = command.owner
             draft = await self._captured_result(command=command, leased=leased)
 
+            if owner is not None:
+                self._guidance.require_processing(owner.run.snapshot.id.value)
             admitted = None
             async with self._transaction() as transaction:
                 if owner is not None:
@@ -422,6 +409,30 @@ class ExtractProposalsService(ExtractProposals):
             )
 
         return draft
+
+    async def _restore_draft(
+        self,
+        *,
+        transaction: ExtractionTransaction,
+        lease: OperationOutcome,
+        request: ExtractionRequest,
+    ) -> DiscoveryDraft:
+        """Reuse only an authorized result with the same captured revisions and prompt."""
+        if lease.resource_kind != "discovery_draft":
+            raise StaleStateError(message="Inspect the stored extraction outcome.")
+
+        restored = await transaction.extraction.draft(
+            identifier=DiscoveryDraftId(value=lease.resource_id),
+            scope=request.context.scope,
+        )
+        self._guidance.require_read(prompt=restored.prompt, run_id=restored.run_id)
+        if (
+            tuple(restored.source_revisions) != request.revisions
+            or restored.prompt.additional_instructions != request.prompt.additional_instructions
+            or restored.prompt.prompt_override != request.prompt.prompt_override
+        ):
+            raise StaleStateError(message="The extraction differs from the original request.")
+        return restored
 
     async def _captured_result(
         self, *, command: ExtractCapturedProposalsCommand, leased: _LeasedExtraction

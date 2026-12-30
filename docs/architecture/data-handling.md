@@ -307,6 +307,12 @@ or truncated replies. A rejected reply can still report usage. Reading
 a coordinated journal also checks its identifiers before returning data.
 A host still controls its own diagnostics and private transport.
 
+An interrupted worker can leave an unvalidated reply available for local
+recovery. When stage validation rejects that reply, the SDK clears the
+matching body in each configured journal and preserves the receipt and
+observed usage. A truncated reply can replay its diagnostic without
+retaining its fragment. Neither gives the caller a replayable model output.
+
 For nested journals, inspection checks each body independently across
 authorized stores for that attempt. A journal that omitted a reply cannot
 mask a matching reply in another store.

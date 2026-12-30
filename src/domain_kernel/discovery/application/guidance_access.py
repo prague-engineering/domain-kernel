@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from domain_kernel.data_handling import DataAccess, DataAction, DataCategory, granted
+from domain_kernel.discovery.application.errors.dispatch_denied_error import DispatchDeniedError
 from domain_kernel.shared.errors.retention_denied_error import RetentionDeniedError
 
 if TYPE_CHECKING:
@@ -20,6 +21,25 @@ class GuidanceAccess:
 
     actor: str
     authority: DataAuthority | None = field(repr=False)
+
+    def may_process(self, reference: str) -> bool:
+        """Check the same live processing grant on inspection and execution."""
+        return granted(
+            authority=self.authority,
+            access=DataAccess(
+                actor=self.actor,
+                action=DataAction.PROCESS,
+                category=DataCategory.MODEL_REQUEST,
+                reference=reference,
+            ),
+        )
+
+    def require_processing(self, reference: str) -> None:
+        """Recheck permission outside the transaction at this host boundary."""
+        if not self.may_process(reference):
+            raise DispatchDeniedError(
+                message="Obtain host processing permission for this operation."
+            )
 
     @staticmethod
     def _custom(prompt: DiscoveryPrompt, /) -> bool:

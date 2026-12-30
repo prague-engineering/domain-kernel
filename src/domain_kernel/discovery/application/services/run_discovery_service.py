@@ -509,6 +509,11 @@ class RunDiscoveryService(RunDiscovery):
             ceiling=int(ledger.profile.limits["discovery.max_output_bytes"].effective or 0),
         )
 
+    def _require_recovery(self, run: DiscoveryRun) -> None:
+        """An identical start can reclaim the same unfinished run as resume."""
+        if run.sealed is not None or run.admissions or (run.ledger and run.ledger.invocations):
+            self._guidance.require_processing(run.snapshot.id.value)
+
     async def _preflight_resume(
         self, *, run_id: DiscoveryRunId, reply: VerifiedResponse | None
     ) -> None:
@@ -522,6 +527,7 @@ class RunDiscoveryService(RunDiscovery):
                 return
             self._guidance.require_read(prompt=stored.snapshot.prompt, run_id=run_id)
             await DispatchEvidence.require_complete(transaction=transaction, run=stored)
+        self._require_recovery(stored)
         extraction = self._resume_gateway(run=stored)
         key = await extraction.history.key(version=ledger.key_version)
         profile = extraction.execution_policy(key=key)
@@ -694,6 +700,7 @@ class RunDiscoveryService(RunDiscovery):
         )
 
         try:
+            self._require_recovery(current)
             if current.snapshot.status is not RunStatus.INGESTING and (
                 any(task.draft_id is None for task in current.tasks)
                 or (
@@ -751,6 +758,7 @@ class RunDiscoveryService(RunDiscovery):
                 # A previous resume already expanded the checkpoints. Retain the exact
                 # admission but only open cases for the currently available source set.
                 return
+            self._guidance.require_processing(run.snapshot.id.value)
             alignment = await self._wait(
                 worker=worker,
                 work=self._align(

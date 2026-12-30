@@ -19,7 +19,9 @@ class InferenceTimeoutError(InferenceError):
         duration = "" if timeout_seconds is None else f" after {timeout_seconds:g} seconds"
         remedy = (
             "Check the gateway timeout with its operator."
-            if setting.startswith("gateway")
+            if setting == "gateway"
+            else f"Check the gateway limit {setting} with its operator."
+            if setting.startswith("gateway.")
             else f"For new work increase {setting} or set {setting.split('.')[-1]}=None in Python."
         )
         message = (
