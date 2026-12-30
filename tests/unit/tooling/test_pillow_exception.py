@@ -163,7 +163,7 @@ uv() {
         pytest.param({**_MERGE, "GITHUB_REF": "refs/tags/v0.1.0a1"}, False, id="tag"),
         pytest.param(_MERGE, True, id="merge"),
         pytest.param({**_MERGE, "SCOPE": "172"}, False, id="other-merge"),
-        pytest.param({"SCOPE": "172"}, False, id="wrong-scope"),
+        pytest.param({"SCOPE": "172"}, False, id="other-issue"),
         pytest.param({"HEAD_SHA": "b" * 40}, False, id="other-head"),
         pytest.param({"CHANGED": "1"}, False, id="changed-inputs"),
         pytest.param({"TREE": "a" * 40}, False, id="other-tree"),
