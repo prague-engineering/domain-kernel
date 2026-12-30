@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import multiprocessing
 import os
 import pickle
@@ -221,6 +222,21 @@ def _reap(*, process: BaseProcess, dispatched: bool) -> None:
     process.close()
 
 
+async def _join_worker(
+    *, process: BaseProcess, dispatched: bool, failure: BaseException | None = None
+) -> None:
+    """Reap before returning the slot without replacing an earlier parser error."""
+    try:
+        await run_blocking(call=lambda: _reap(process=process, dispatched=dispatched))
+    except asyncio.CancelledError:
+        if failure is None:
+            raise
+    except Exception as cleanup:
+        if failure is None or isinstance(failure, asyncio.CancelledError):
+            raise
+        raise failure from cleanup
+
+
 @contextmanager
 def _transfer_errors() -> Generator[None]:
     """Preflight and spawn each serialize the host configuration independently."""
@@ -282,11 +298,15 @@ class ParserProcess:
                     reply = await run_blocking(
                         call=lambda: _exchange(channel=parent, content=content),
                         stop=lambda: _stop(process=process),
+                        # Stopping the parser closes the other end of the pipe.
+                        stop_errors=(OSError, EOFError),
                     )
                 except (OSError, EOFError, RuntimeError):
                     raise MissingCapabilityError(
                         message="Check that the local parser worker can return a bounded reply."
                     ) from None
-            finally:
-                await run_blocking(call=lambda: _reap(process=process, dispatched=dispatched))
+            except BaseException as failure:
+                await _join_worker(process=process, dispatched=dispatched, failure=failure)
+                raise
+            await _join_worker(process=process, dispatched=dispatched)
             return _decode(reply=reply)

@@ -88,7 +88,7 @@ from domain_kernel.sources.domain.parsed_codec import canonical_capture
 from domain_kernel.sources.domain.paths import excluded_folder, matches_globs
 
 if TYPE_CHECKING:
-    from collections.abc import Generator, Sequence
+    from collections.abc import Callable, Generator, Sequence
 
     from domain_kernel.limits import LimitReport
     from domain_kernel.shared.application.protocols.transaction import Transaction
@@ -123,6 +123,29 @@ _LIST_ERRORS = (
 
 
 _DEFAULT_PAGE_SIZE = 100
+
+
+async def _await_operation[T](
+    *,
+    work: asyncio.Task[T],
+    releasing: asyncio.Event,
+    stop: Callable[[], None] | None = None,
+) -> T:
+    """Cancel live work once and let errors survive claim release and session close."""
+    try:
+        _ = await asyncio.wait((work,))
+    except asyncio.CancelledError:
+        if stop is not None:
+            stop()
+        if not releasing.is_set():
+            _ = work.cancel()
+        while not work.done():
+            with suppress(asyncio.CancelledError):
+                _ = await asyncio.wait((work,))
+        if not work.cancelled():
+            _ = work.result()
+        raise
+    return work.result()
 
 
 @dataclass(slots=True)
@@ -239,6 +262,7 @@ class SourceBatch:
         actor: str,
         folder: SourceFolder,
         budget: _ListingBudget,
+        releasing: asyncio.Event,
     ) -> SourceManifest:
         reader = self._runtime.reader(name=folder.location.reader)
         request = Invocation.resolve(
@@ -325,6 +349,7 @@ class SourceBatch:
                         ),
                     )
             except BaseException:
+                releasing.set()
                 with suppress(StaleStateError):
                     async with transaction.begin():
                         await transaction.operations.release(invocation=request, lease=active)
@@ -377,6 +402,36 @@ class SourceBatch:
             content_hash=content.fingerprint(),
         )
 
+    async def _list_folder(
+        self, *, actor: str, folder: SourceFolder, budget: _ListingBudget, releasing: asyncio.Event
+    ) -> SourceManifest | IngestionFailure:
+        """Resolve ordinary listing failures inside the cancellable operation."""
+        try:
+            return await self._manifest(
+                actor=actor, folder=folder, budget=budget, releasing=releasing
+            )
+        except _LIST_ERRORS as error:
+            return SourceBatch._failure(
+                selection=folder,
+                stage=IngestionStage.LISTING,
+                error=error.reported(limits=self._document_limits or self._runtime.source_limits)
+                if isinstance(error, BoundExceededError)
+                else error,
+                location=folder.location,
+            )
+        except TimeoutError:
+            return IngestionFailure(
+                input=folder,
+                stage=IngestionStage.LISTING,
+                location=folder.location,
+                retryable=True,
+                issue=Issue(
+                    code="source_listing_timeout",
+                    path=(),
+                    message="Retry a smaller folder selection.",
+                ),
+            )
+
     async def _selection(
         self,
         *,
@@ -398,36 +453,13 @@ class SourceBatch:
                 )
                 result.append(_Selected(input=selected))
                 continue
-            try:
-                manifest = await self._manifest(actor=actor, folder=item, budget=budget)
-            except _LIST_ERRORS as error:
-                result.append(
-                    SourceBatch._failure(
-                        selection=item,
-                        stage=IngestionStage.LISTING,
-                        error=error.reported(
-                            limits=self._document_limits or self._runtime.source_limits
-                        )
-                        if isinstance(error, BoundExceededError)
-                        else error,
-                        location=item.location,
-                    )
-                )
-                continue
-            except TimeoutError:
-                result.append(
-                    IngestionFailure(
-                        input=item,
-                        stage=IngestionStage.LISTING,
-                        location=item.location,
-                        retryable=True,
-                        issue=Issue(
-                            code="source_listing_timeout",
-                            path=(),
-                            message="Retry a smaller folder selection.",
-                        ),
-                    )
-                )
+            releasing = asyncio.Event()
+            work = asyncio.create_task(
+                self._list_folder(actor=actor, folder=item, budget=budget, releasing=releasing)
+            )
+            manifest = await _await_operation(work=work, releasing=releasing)
+            if isinstance(manifest, IngestionFailure):
+                result.append(manifest)
                 continue
             for entry in manifest.items:
                 if entry.input is not None:
@@ -504,21 +536,7 @@ class SourceBatch:
         async def worker() -> None:
             releasing = asyncio.Event()
             work = asyncio.create_task(self._consume(actor=actor, queue=queue, releasing=releasing))
-            try:
-                _ = await asyncio.wait((work,))
-            except asyncio.CancelledError:
-                queue.clear()
-                # An error can already be unwinding through lease release and session
-                # close. Interrupt only live work, then surface any independent fault.
-                if not releasing.is_set():
-                    _ = work.cancel()
-                while not work.done():
-                    with suppress(asyncio.CancelledError):
-                        _ = await asyncio.wait((work,))
-                if not work.cancelled():
-                    work.result()
-                raise
-            work.result()
+            await _await_operation(work=work, releasing=releasing, stop=queue.clear)
 
         async with asyncio.TaskGroup() as tasks:
             workers = [tasks.create_task(worker()) for _ in range(min(parallel, len(jobs)))]

@@ -13,8 +13,9 @@ from typing import TYPE_CHECKING
 import pytest
 
 import domain_kernel as dk
-from domain_kernel.sources.application import deadlines
+from domain_kernel.sources.application import batch, deadlines
 from domain_kernel.sources.application.ports import SourceBuffer
+from domain_kernel.sources.application.service import source_transaction
 from domain_kernel.sources.domain import bounds
 from domain_kernel.sources.infrastructure.filesystem_reader import FilesystemSourceReader
 from domain_kernel.sources.infrastructure.mappers.filesystem_entry_mapper import (
@@ -29,6 +30,9 @@ if TYPE_CHECKING:
     from pathlib import Path
     from typing import BinaryIO, Never
 
+    from domain_kernel.shared.application.protocols.transaction import Transaction
+    from domain_kernel.shared.application.protocols.unit_of_work_factory import UnitOfWorkFactory
+    from domain_kernel.sources.application.ports import SourceTransaction
     from tests.support.persistence.database_backend import DatabaseBackend
 
 
@@ -295,6 +299,178 @@ async def test_stalled_listing_is_cancelled_with_no_document_timer(tmp_path: Pat
     assert reader.closed
     assert _TIMER in result.failures[0].message
     assert not reader.opened
+
+
+async def _interrupt_listing(
+    *,
+    order: str,
+    task: asyncio.Task[dk.BatchIngestionResult],
+    pending: asyncio.Future[dk.Page[dk.SourceEntry]],
+    fault: KeyError,
+    witnessed: asyncio.Event,
+) -> None:
+    if order in {"cancel-first", "cleanup"}:
+        assert task.cancel()
+    if order == "typed":
+        pending.set_exception(dk.SourceReadError(message="Retry listing."))
+    elif order != "cleanup":
+        pending.set_exception(fault)
+    if order in {"witnessed", "cleanup"}:
+        _ = await witnessed.wait()
+    if order != "cancel-first":
+        assert task.cancel()
+
+
+async def _verify_listing_retry(*, reader: _Reader, folder: dk.SourceFolder, legacy: bool) -> None:
+    assert not reader.opened
+    assert _durable(root=reader.root) == (0, 0, 0, 0)
+    reopened = await _client(reader=reader).get_project(name="orders")
+    retry = (
+        await reopened.ingest_sources(sources=[folder])
+        if legacy
+        else await reopened.ingest_documents(folder=folder)
+    )
+    assert sorted(path for path, _ in reader.opened) == ["Reports/a.md", "Reports/b.md"]
+    assert not retry.failures
+    assert _durable(root=reader.root) == (1, 2, 1, 1)
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("order", ["cancel-first", "fault-first", "witnessed", "cleanup", "typed"])
+async def test_listing_cancellation_preserves_reader_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, order: str, *, legacy: bool
+) -> None:
+    reports = tmp_path / "inputs" / "Reports"
+    reports.mkdir(parents=True)
+    for name in ("a.md", "b.md"):
+        _ = (reports / name).write_text("Order")
+    reader = _Reader(root=tmp_path)
+    project = await _client(reader=reader).create_project(name="orders")
+    folder = dk.SourceFolder(location=_ROOT, idempotency_key="frozen")
+    entered = asyncio.Event()
+    witnessed = asyncio.Event()
+    release = asyncio.Event()
+    pending: asyncio.Future[dk.Page[dk.SourceEntry]] = asyncio.get_running_loop().create_future()
+    fault = KeyError("independent listing failure")
+    original = reader.list_children
+
+    async def hold(
+        *,
+        location: dk.ReaderLocation,
+        limits: dk.SourceSelectionLimits,
+        cursor: dk.PageCursor | None,
+    ) -> dk.Page[dk.SourceEntry]:
+        if cursor is None:
+            return await original(location=location, limits=limits)
+        entered.set()
+        try:
+            return await pending
+        except KeyError:
+            witnessed.set()
+            raise
+        except asyncio.CancelledError:
+            if order != "cleanup":
+                raise
+            witnessed.set()
+            _ = await release.wait()
+            raise fault from None
+
+    with monkeypatch.context() as patch:
+        patch.setattr(reader, "list_children", hold)
+        task = asyncio.create_task(
+            project.ingest_sources(sources=[folder])
+            if legacy
+            else project.ingest_documents(folder=folder)
+        )
+        try:
+            async with asyncio.timeout(10):
+                _ = await entered.wait()
+                await _interrupt_listing(
+                    order=order, task=task, pending=pending, fault=fault, witnessed=witnessed
+                )
+                release.set()
+                if order == "typed":
+                    with pytest.raises(asyncio.CancelledError):
+                        _ = await task
+                else:
+                    with pytest.raises(KeyError) as raised:
+                        _ = await task
+                    assert raised.value is fault
+        finally:
+            release.set()
+            _ = task.cancel()
+            _ = await asyncio.gather(task, return_exceptions=True)
+    await _verify_listing_retry(reader=reader, folder=folder, legacy=legacy)
+
+
+async def test_blocking_listing_failure_survives_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reader = _Reader(root=tmp_path)
+    project = await _client(reader=reader).create_project(name="orders")
+    entered = Event()
+    fault = KeyError("listing thread failed")
+
+    def hold(_reader: FilesystemSourceReader, *, cancelled: Event, **_kwargs: object) -> Never:
+        entered.set()
+        assert cancelled.wait(timeout=10)
+        raise fault
+
+    monkeypatch.setattr(FilesystemSourceReader, "_list", hold)
+    task = asyncio.create_task(project.ingest_documents(folder=dk.SourceFolder(location=_ROOT)))
+    try:
+        assert await asyncio.to_thread(entered.wait, 5)
+        assert task.cancel()
+        with pytest.raises(KeyError) as raised:
+            _ = await task
+        assert raised.value is fault
+    finally:
+        _ = task.cancel()
+        _ = await asyncio.gather(task, return_exceptions=True)
+    assert _durable(root=tmp_path) == (0, 0, 0, 0)
+
+
+async def test_listing_failure_survives_cancellation_during_session_close(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reader = _Reader(root=tmp_path)
+    project = await _client(reader=reader).create_project(name="orders")
+    folder = dk.SourceFolder(location=_ROOT, idempotency_key="closing")
+    closing_session = asyncio.Event()
+    release = asyncio.Event()
+    fault = KeyError("listing failed")
+
+    async def fail(**_kwargs: object) -> Never:
+        raise fault
+
+    @asynccontextmanager
+    async def delayed_close(
+        *, resources: UnitOfWorkFactory[Transaction]
+    ) -> AsyncGenerator[SourceTransaction]:
+        async with source_transaction(resources=resources) as transaction:
+            try:
+                yield transaction
+            except KeyError:
+                closing_session.set()
+                _ = await release.wait()
+                raise
+
+    monkeypatch.setattr(reader, "list_children", fail)
+    monkeypatch.setattr(batch, "source_transaction", delayed_close)
+    task = asyncio.create_task(project.ingest_documents(folder=folder))
+    try:
+        async with asyncio.timeout(10):
+            _ = await closing_session.wait()
+            assert task.cancel()
+            release.set()
+            with pytest.raises(KeyError) as raised:
+                _ = await task
+            assert raised.value is fault
+    finally:
+        release.set()
+        _ = task.cancel()
+        _ = await asyncio.gather(task, return_exceptions=True)
+    assert _durable(root=tmp_path) == (0, 0, 0, 0)
 
 
 def _source_rows(*, root: Path) -> tuple[str, ...]:

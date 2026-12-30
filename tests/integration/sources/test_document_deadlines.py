@@ -21,6 +21,7 @@ import pytest
 import domain_kernel as dk
 from domain_kernel.configuration import FilesystemReader, Retention
 from domain_kernel.sources.application import deadlines, service
+from domain_kernel.sources.infrastructure import parser_process
 from domain_kernel.sources.infrastructure.filesystem_reader import FilesystemSourceReader
 from tests.support.evidence_reader import OfflineResolver
 
@@ -530,6 +531,102 @@ async def test_extension_incapable_of_cancellation_is_refused_before_read(tmp_pa
             document=dk.Document(path="absent.md", kind=dk.DocumentFormat.MD)
         )
     assert not (await project.list_sources()).items
+
+
+@pytest.mark.parametrize("seconds", [300, None])
+async def test_parser_error_survives_cancellation_during_reap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, seconds: int | None
+) -> None:
+    project = await _client(
+        root=tmp_path, processing=dk.InMemoryProcessing(parse_timeout_seconds=seconds)
+    ).create_project(name="orders")
+    fault = KeyError("exchange failed")
+    entered = Event()
+    release = Event()
+    original = BaseProcess.join
+
+    def fail(**_kwargs: object) -> Never:
+        raise fault
+
+    def hold(process: BaseProcess, timeout: float | None = None) -> None:
+        entered.set()
+        try:
+            assert release.wait(timeout=10)
+        finally:
+            original(process, timeout=timeout)
+
+    monkeypatch.setattr(parser_process, "_exchange", fail)
+    monkeypatch.setattr(BaseProcess, "join", hold)
+    task = asyncio.create_task(project.ingest_document(document=_input(root=tmp_path)))
+    try:
+        assert await asyncio.to_thread(entered.wait, timeout=10)
+        assert task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        release.set()
+        with pytest.raises(KeyError) as raised:
+            _ = await task
+        assert raised.value is fault
+    finally:
+        release.set()
+        _ = await asyncio.gather(task, return_exceptions=True)
+    assert not (await project.list_sources()).items
+
+
+async def test_repeated_cancellation_preserves_a_failed_stop() -> None:
+    entered = asyncio.Event()
+    stopping = asyncio.Event()
+    release = Event()
+    loop = asyncio.get_running_loop()
+    fault = KeyError("stop failed")
+
+    def work() -> None:
+        _ = loop.call_soon_threadsafe(entered.set)
+        assert release.wait(timeout=10)
+
+    def stop() -> Never:
+        stopping.set()
+        raise fault
+
+    task = asyncio.create_task(deadlines.run_blocking(call=work, stop=stop))
+    try:
+        async with asyncio.timeout(10):
+            _ = await entered.wait()
+            assert task.cancel()
+            _ = await stopping.wait()
+            assert task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+            release.set()
+            with pytest.raises(KeyError) as raised:
+                await task
+            assert raised.value is fault
+    finally:
+        release.set()
+        _ = await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_expiry_retains_a_concurrent_cleanup_failure(tmp_path: Path) -> None:
+    limit = (
+        dk.Client(
+            config=dk.ClientConfiguration(
+                base_dir=tmp_path, processing=dk.InMemoryProcessing(parse_timeout_seconds=1)
+            )
+        )
+        .inspect_configuration()
+        .limits["processing.parse_timeout_seconds"]
+    )
+    fault = KeyError("cleanup failed")
+
+    async def stalled() -> None:
+        try:
+            _ = await asyncio.Event().wait()
+        finally:
+            raise fault
+
+    with pytest.raises(dk.ResourceLimitError, match="timed out") as expired:
+        await deadlines.supervise(limit=limit, work=stalled())
+    assert expired.value.__cause__ is fault
 
 
 async def test_user_cancellation_during_expiry_is_not_swallowed(
