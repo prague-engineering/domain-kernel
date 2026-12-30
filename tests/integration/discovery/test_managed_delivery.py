@@ -5,9 +5,9 @@ from __future__ import annotations
 import asyncio
 import json
 import socket
+import sys
 from dataclasses import replace
 from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock, patch
 
 import pytest
 from pydantic import TypeAdapter
@@ -22,6 +22,7 @@ from tests.support.discovery.create_discovery_workspace import (
 )
 from tests.support.discovery.make_request import make_request
 from tests.support.inference import SyntheticAuthority, synthetic_access
+from tests.support.repository_root import REPOSITORY_ROOT
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -503,28 +504,31 @@ async def test_unavailable_local_endpoint_never_changes_provider(
 async def test_litellm_denies_a_completion_that_bypasses_the_transport(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # Keep LiteLLM's import-time warning filters and partially loaded modules out of pytest.
     monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
     monkeypatch.setenv("LITELLM_MODE", "PRODUCTION")
     monkeypatch.setenv("HOME", str(tmp_path))
-    target = dk.InferenceDestination(
-        url="http://127.0.0.1:8080/v1/chat/completions", deployment="openai/freight"
+    process = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-E",
+        "-s",
+        "-W",
+        "error",
+        "-m",
+        "tests.support.discovery.litellm_bypass",
+        str(tmp_path),
+        cwd=REPOSITORY_ROOT,
+        stdout=asyncio.subprocess.PIPE,
     )
-    gateway = dk.LiteLLMGateway(
-        api_base="http://127.0.0.1:8080/v1",
-        model=target.deployment,
-        api_key="fixture",
-        access=replace(synthetic_access(destination=target), state_directory=tmp_path),
-    )
-    request = make_request(name="doc", text="Freight.", scope="Scope", arm="checked")
-    attempts = _observe(allowed=(), monkeypatch=monkeypatch)
-    completion = AsyncMock(return_value={"choices": [{"message": {"content": "{}"}}]})
-    with (
-        patch("litellm.acompletion", completion),
-        pytest.raises(dk.DispatchDeniedError, match="Select a verifiable LiteLLM transport"),
-    ):
-        _ = await gateway.generate(request=request)
-    completion.assert_awaited_once()
-    assert attempts == []
+    try:
+        async with asyncio.timeout(30):
+            output, _ = await process.communicate()
+    finally:
+        if process.returncode is None:
+            process.kill()
+            _ = await process.wait()
+    assert process.returncode == 0
+    assert output == b"denied without a connection\n"
 
 
 @pytest.mark.integration
