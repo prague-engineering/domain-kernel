@@ -798,9 +798,37 @@ async def test_batch_drains_blocked_readers_before_propagating_cancellation(
         _ = await asyncio.gather(task, return_exceptions=True)
 
 
+async def _interrupt_batch(
+    *,
+    batch: asyncio.Task[dk.BatchIngestionResult],
+    pending: dict[str, asyncio.Future[dk.AcquiredSource]],
+    interrupt: str,
+    unwinding: asyncio.Event,
+    fault: KeyError,
+) -> None:
+    if interrupt == "one-turn":
+        assert batch.cancel()
+        # Let the coordinator start cancellation before the reader fails.
+        await asyncio.sleep(0)
+        pending["fault.md"].set_exception(fault)
+        return
+    pending["fault.md"].set_exception(fault)
+    if interrupt != "same-turn":
+        _ = await unwinding.wait()
+    trigger = pending["interrupt.md"] if interrupt == "reader" else batch
+    assert trigger.cancel()
+
+
 @pytest.mark.parametrize(
     ("legacy", "interrupt"),
-    [(False, "reader"), (True, "reader"), (False, "caller"), (False, "same-turn")],
+    [
+        (False, "reader"),
+        (True, "reader"),
+        (False, "caller"),
+        (False, "same-turn"),
+        (False, "one-turn"),
+        (True, "one-turn"),
+    ],
 )
 async def test_batch_cancellation_preserves_a_concurrent_reader_fault(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, legacy: bool, interrupt: str
@@ -857,11 +885,9 @@ async def test_batch_cancellation_preserves_a_concurrent_reader_fault(
     try:
         async with asyncio.timeout(10):
             _ = await ready.wait()
-            pending["fault.md"].set_exception(fault)
-            if interrupt != "same-turn":
-                _ = await unwinding.wait()
-            trigger = pending["interrupt.md"] if interrupt == "reader" else task
-            assert trigger.cancel()
+            await _interrupt_batch(
+                batch=task, pending=pending, interrupt=interrupt, unwinding=unwinding, fault=fault
+            )
             with pytest.raises(ExceptionGroup) as raised:
                 _ = await task
             assert raised.value.exceptions == (fault,)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
 from typing import TYPE_CHECKING, final
 
 if TYPE_CHECKING:
@@ -28,7 +29,9 @@ class LeaseRenewal:
 
         If renewal fails or the caller is cancelled, cancel and await the pending
         work task so its coroutine cleanup can run before control returns to the
-        caller. Exceptions from the work or renewal propagate to the caller.
+        caller. A work failure takes precedence over caller cancellation. If
+        renewal and work both fail, raise the renewal error with the work error
+        as its cause.
 
         Args:
             work: The coroutine to run under an already acquired lease.
@@ -42,14 +45,25 @@ class LeaseRenewal:
         child = asyncio.create_task(work)
 
         try:
-            while True:
+            while not child.done():
                 done, _ = await asyncio.wait((child,), timeout=interval)
-                if done:
-                    return child.result()
-
-                await renew()
-        finally:
+                if not done:
+                    await renew()
+        except BaseException as interrupted:
             if not child.done():
                 _ = child.cancel()
 
-            _ = await asyncio.gather(child, return_exceptions=True)
+            # A second cancellation must not interrupt the child's cleanup.
+            while not child.done():
+                with suppress(asyncio.CancelledError):
+                    _ = await asyncio.wait((child,))
+
+            if not child.cancelled():
+                if isinstance(interrupted, asyncio.CancelledError):
+                    # The child may already have failed before we could cancel it.
+                    _ = child.result()
+                elif (failure := child.exception()) is not None:
+                    raise interrupted from failure
+            raise
+
+        return child.result()
