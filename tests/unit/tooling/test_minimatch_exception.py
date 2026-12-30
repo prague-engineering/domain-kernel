@@ -17,7 +17,7 @@ if TYPE_CHECKING:
 
 _ADVISORY = "GHSA-p9q2-3w37-w9wr"
 _REPO = "prague-engineering/domain-kernel"
-_BRANCH = "feat/104-reader-diagnostic-baseline"
+_BRANCH = "docs/verification-cleanup"
 _SHA = "c" * 40
 
 _FIXTURES = r"""
@@ -45,7 +45,7 @@ def _audit(case: str) -> str:
     if case == "other-path":
         paths[0] = "other>minimatch"
     finding = {
-        "version": "11.0.11" if case == "wrong-version" else "11.0.10",
+        "version": "11.0.10" if case == "wrong-version" else "11.0.22",
         "dev": case != "runtime",
         "optional": False,
         "bundled": False,
@@ -88,7 +88,7 @@ def _audit(case: str) -> str:
         "no-pr",
         "wrong-head",
         "wrong-tree",
-        "wrong-issue",
+        "wrong-scope",
         "wrong-owner",
         "other-branch",
         "fork",
@@ -127,10 +127,10 @@ def test_minimatch_disposition(tmp_path: Path, case: str) -> None:
         pytest.skip("The GitHub runner uses bash and jq")
     push = case in {"merge", "other-merge", "rerun", "unconfirmed", "tag"}
     pull = {
-        "number": 172,
+        "number": 175,
         "user": {"login": "another" if case == "wrong-owner" else "matejpalenik"},
         "state": "closed" if push else "open",
-        "body": "Refs #171" if case == "wrong-issue" else "Closes #171\r\nRefs #104",
+        "body": "Closes #171" if case == "wrong-scope" else "## Audit scope for PR #175\r\n",
         "merged_at": "today" if push and case != "other-merge" else None,
         "merge_commit_sha": "d" * 40 if case == "unconfirmed" else _SHA,
         "base": {"ref": "main"},
@@ -160,7 +160,7 @@ def test_minimatch_disposition(tmp_path: Path, case: str) -> None:
         "GITHUB_ACTIONS": "false" if case == "local" else "true",
         "GITHUB_REPOSITORY": "other/repo" if case == "other-repository" else _REPO,
         "GITHUB_EVENT_NAME": "push" if push else "pull_request",
-        "GITHUB_REF": "refs/heads/main" if push else "refs/pull/172/merge",
+        "GITHUB_REF": "refs/heads/main" if push else "refs/pull/175/merge",
         "GITHUB_BASE_REF": "other" if case == "other-target" else "main",
         "GITHUB_HEAD_REF": "other" if case == "other-branch" else _BRANCH,
         "GITHUB_RUN_ATTEMPT": "2" if case == "rerun" else "1",
@@ -168,7 +168,7 @@ def test_minimatch_disposition(tmp_path: Path, case: str) -> None:
         "HEAD_REPOSITORY": "other/repo" if case == "fork" else _REPO,
         "BASE_SHA": "d" * 40
         if case == "other-base"
-        else "763b9c7b3a409ed1cf55167fc3a11766c15a6dfe",
+        else "8e1410a98868a88e6ba4a32cf1ffa3b7b3fe9807",
         "NOW": {"expired": "1798838953", "missing-time": ""}.get(case, "1798838952"),
         "HEAD_SHA": "a" * 40 if case == "wrong-head" else _SHA,
         "TREE": "a" * 40 if case == "wrong-tree" else "d93fc48f43919057d20984c05d6980afcaf29dc8",
@@ -180,7 +180,7 @@ def test_minimatch_disposition(tmp_path: Path, case: str) -> None:
         "STATUS": {"clean": "0", "audit-error": "2"}.get(case, "1"),
     }
     if case in {"other-pr", "tag"}:
-        env["GITHUB_REF"] = "refs/pull/165/merge" if case == "other-pr" else "refs/tags/v0.1.0a1"
+        env["GITHUB_REF"] = "refs/pull/172/merge" if case == "other-pr" else "refs/tags/v0.1.0a1"
     if case in {"schedule", "manual"}:
         env["GITHUB_EVENT_NAME"] = "schedule" if case == "schedule" else "workflow_dispatch"
     script = REPOSITORY_ROOT / "development/audit_docs.sh"
@@ -196,4 +196,4 @@ def test_minimatch_disposition(tmp_path: Path, case: str) -> None:
     granted = case in {"pr", "merge"}
     assert result.returncode == (0 if granted else int(env["STATUS"])), result.stderr
     assert env["REPORT"] in result.stdout
-    assert ("::notice::Issue #171" in result.stdout) == granted
+    assert ("::notice::PR #175" in result.stdout) == granted

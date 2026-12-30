@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Issue #171 approval covers the offline tooling PR and its first confirmed merge run only.
+# PR #175 approval covers the cleanup PR and its first confirmed merge run only.
 # Local audits, tags, schedules, dispatches and all other changes stay strict.
 set -euo pipefail
 
@@ -16,7 +16,7 @@ if approved_scope && today=$(date -u +%F) && [[ "$today" =~ ^[0-9]{4}-[0-9]{2}-[
      jq -e --arg id "$advisory" '.id == $id and .withdrawn == null and
        .modified == "2026-12-22T00:45:13.627279936Z" and
        [.affected[].ranges[].events[]] == [{"introduced":"0"},{"last_affected":"13.0.0"}]' > /dev/null; then
-  echo "::notice::Issue #171 accepts $advisory only for Pillow 13.0.0 until a fix, newer release or 2027-01-07 UTC."
+  echo "::notice::PR #175 accepts $advisory only for Pillow 13.0.0 until a fix, newer release or 2027-01-07 UTC."
   uv audit --locked --ignore-until-fixed "$advisory"
   echo "pillow=$advisory" >> "$GITHUB_OUTPUT"
 else
