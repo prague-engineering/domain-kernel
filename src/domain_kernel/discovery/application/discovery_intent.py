@@ -2,17 +2,30 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING, final
 
+from domain_kernel.discovery.application.codecs.execution_framing import ExecutionFraming
 from domain_kernel.discovery.application.requests.extraction_request import ExtractionRequest
+from domain_kernel.discovery.domain.value_objects.execution_ledger import ExecutionLedger
 from domain_kernel.shared.domain.codecs.record_codec import RecordCodec
+from domain_kernel.shared.errors.missing_capability_error import MissingCapabilityError
 from domain_kernel.shared.hashing import Hashing
+from domain_kernel.sources.application.ports import CorpusRepository, SourceTransaction
+from domain_kernel.sources.domain.coverage import CoverageStatus
 
 if TYPE_CHECKING:
+    from domain_kernel.discovery.application.protocols.discovery_transaction import (
+        DiscoveryTransaction,
+    )
+    from domain_kernel.discovery.application.value_objects.execution_key import ExecutionKey
     from domain_kernel.discovery.domain.identifiers.discovery_draft_id import DiscoveryDraftId
     from domain_kernel.discovery.domain.identifiers.discovery_run_id import DiscoveryRunId
+    from domain_kernel.discovery.domain.snapshots.discovery_run import DiscoveryRun
     from domain_kernel.discovery.domain.snapshots.extraction_intent import ExtractionIntent
     from domain_kernel.discovery.domain.value_objects.discovery_prompt import DiscoveryPrompt
+    from domain_kernel.discovery.domain.value_objects.execution_profile import ExecutionProfile
+    from domain_kernel.discovery.domain.value_objects.source_checkpoint import SourceCheckpoint
     from domain_kernel.shared.json_value import JsonValue
     from domain_kernel.sources.domain.models import Evidence, SourceRevision
 
@@ -107,4 +120,141 @@ class DiscoveryIntent:
                     "reference_guidance": "late_mapping",
                 },
             },
+        )
+
+    @staticmethod
+    def fields(
+        *, run: DiscoveryRun, policy: str, processings: tuple[tuple[str, ...], ...]
+    ) -> JsonValue:
+        """Pin the exact ordered job independently of attempts, clocks and run IDs."""
+        state = run.snapshot
+        link = (
+            ("continuation", state.parent_run_id.value)
+            if state.parent_run_id is not None
+            else ("experiment", state.experiment_from_id.value)
+            if state.experiment_from_id is not None
+            else None
+        )
+        return (
+            state.scope.project_id.value,
+            state.scope.model_id.value,
+            # Alignment advances the workspace counter without approving anything.
+            # Bind every approved revision and pin, independently of pending cases.
+            RecordCodec.to_value(
+                value=(
+                    state.context.model_description,
+                    tuple(state.context.approved_definitions),
+                    state.context.reference_pack,
+                    state.context.baseline,
+                    state.context.dependencies,
+                )
+            ),
+            tuple(
+                (RecordCodec.to_value(value=task.source), processing)
+                for task, processing in zip(run.tasks, processings, strict=True)
+            ),
+            RecordCodec.to_value(value=state.prompt),
+            run.schema_version,
+            run.workflow_profile,
+            policy,
+            link,
+        )
+
+    @staticmethod
+    async def capture(
+        *,
+        run: DiscoveryRun,
+        transaction: DiscoveryTransaction,
+        key: ExecutionKey,
+        policy: ExecutionProfile,
+        parent: DiscoveryRun | None = None,
+    ) -> DiscoveryRun:
+        """Select current processing identities under the registration writer."""
+        inherited = parent.selected_processings if parent is not None else None
+        if inherited is not None:
+            selections = inherited
+        else:
+            if not isinstance(transaction, SourceTransaction) or not isinstance(
+                transaction.sources, CorpusRepository
+            ):
+                raise MissingCapabilityError(message="Configure source citation inventory access.")
+            inventory: list[tuple[str, ...]] = []
+            for task in run.tasks:
+                cited = await transaction.sources.citations(revision=task.source)
+                selected = tuple(dict.fromkeys(item.processing.fingerprint for item in cited))
+                if not selected:
+                    profile = await transaction.sources.profile(revision=task.source)
+                    if profile is not None:
+                        selected = (profile.processing.fingerprint,)
+                inventory.append(selected)
+            selections = tuple(inventory)
+        fields = DiscoveryIntent.fields(run=run, policy=policy.identity, processings=selections)
+        return replace(
+            run,
+            ledger=ExecutionLedger(
+                index=(),
+                intent=key.fingerprint("intent", fields),
+                profile=policy,
+                key_version=key.version,
+                processings=selections,
+            ),
+        )
+
+    @staticmethod
+    async def completed_capture(
+        *, transaction: SourceTransaction, task: SourceCheckpoint, original: tuple[str, ...]
+    ) -> SourceCheckpoint:
+        """Accept only a finished capture of the exact deferred parser configuration."""
+        if len(original) != 1:
+            return task
+        prior = await transaction.sources.profile(
+            revision=task.source, processing_fingerprint=original[0]
+        )
+        if prior is None or not any(
+            unit.status is CoverageStatus.DEFERRED for unit in prior.coverage
+        ):
+            return task
+        current = await transaction.sources.profile(revision=task.source)
+        if current is None or any(
+            unit.status is CoverageStatus.DEFERRED for unit in current.coverage
+        ):
+            return task
+        candidate = current.processing
+        before = prior.processing
+        if before.parser_options is None:
+            # Empty captures lack the descriptor but commit to the full configuration.
+            from domain_kernel.sources.application.file_parsing import FileParsing  # noqa: PLC0415
+
+            empty = FileParsing(
+                pages=prior.page_count,
+                sections=(),
+                tables=(),
+                texts=(),
+                coverage=tuple(prior.coverage),
+            )
+            if (
+                empty.capture_fingerprint(configuration_fingerprint=candidate.fingerprint)
+                != original[0]
+            ):
+                return task
+        elif replace(before, fingerprint=candidate.fingerprint) != candidate:
+            return task
+        return replace(task, completed_processing=candidate.fingerprint)
+
+    @staticmethod
+    def binding(*, run: DiscoveryRun) -> JsonValue:
+        """Verify the complete private scope even on a gateway-free historical read."""
+        ledger = run.ledger
+        if ledger is None:
+            raise ValueError("Restore the original discovery receipt header.")
+        fields = DiscoveryIntent.fields(
+            run=run, policy=ledger.profile.identity, processings=ledger.processings
+        )
+        return (
+            "DKEX1",
+            ledger.intent,
+            ledger.key_version,
+            ledger.profile.delivery,
+            ledger.profile.input_bytes,
+            Hashing.hash_bytes(content=ExecutionFraming.encode(value=fields)).value,
         )

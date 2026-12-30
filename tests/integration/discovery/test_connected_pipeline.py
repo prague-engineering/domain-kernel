@@ -36,6 +36,8 @@ from domain_kernel.sources.application.service import Sources
 from tests.support.discovery.admission import snapshot_rows, stored_run
 from tests.support.discovery.pipeline import conformance
 from tests.support.discovery.pipeline.fixtures import QUALIFICATION, batch, propose
+from tests.support.discovery.reader_scenario import ReaderScenario
+from tests.support.discovery.transaction_observation import calibrate, observe_transactions
 from tests.support.discovery.v23_gateway import V23Gateway
 from tests.support.evidence_reader import LIMITS, OfflineResolver, ingest, prose
 from tests.support.inference import fixture_gateway
@@ -49,18 +51,57 @@ if TYPE_CHECKING:
     )
     from domain_kernel.discovery.application.requests.extraction_request import ExtractionRequest
     from domain_kernel.discovery.application.requests.inference_input import InferenceInput
+    from domain_kernel.discovery.application.services.reader_recorder import ReaderRecorder
     from domain_kernel.discovery.application.state.worker import _Worker
     from domain_kernel.discovery.domain.snapshots.extraction_intent import ExtractionIntent
+    from domain_kernel.discovery.domain.value_objects.proposal_scope import ProposalScope
     from domain_kernel.discovery.domain.value_objects.proposal_submission import ProposalSubmission
+    from tests.support.persistence.database_backend import DatabaseBackend
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
 
-async def _connected(tmp_path: Path) -> tuple[dk.Model, dk.DiscoveryResult]:
-    config = dk.ClientConfiguration(
-        base_dir=tmp_path,
-        retention=dk.DataRetentionPolicy(extracted_text=True),
-        model_gateway=fixture_gateway(V23Gateway()),
+async def _proposals(
+    *,
+    request: dk.DiscoveryInput,
+    scope: ProposalScope,
+    scenario: ReaderScenario | None,
+) -> dk.ProposalBatch:
+    token = (await request.reader.page(byte_limit=4096)).entries[0].witness_id
+    if scenario is not None:
+        scenario.witnesses.append(token)
+        if scenario.mode == "witness":
+            token = dk.IssuedWitnessId("foreign-policy")
+
+    def local(key: str) -> dk.DefinitionId:
+        if scenario is not None and scenario.mode == "local":
+            return dk.DefinitionId("foreign-local-reference")
+        return request.local(key=key)
+
+    with pytest.MonkeyPatch.context() as symbols:
+        symbols.setattr(conformance, "local", local)
+        _, rows = conformance.inventory()
+    ready = batch(
+        *(propose(row.key, row.valid, witness=token) for row in reversed(rows)),
+        scope=scope,
+    )
+    return ready if scenario is None else scenario.provide(ready)
+
+
+async def _connected(
+    tmp_path: Path,
+    *,
+    scenario: ReaderScenario | None = None,
+    backend: DatabaseBackend | None = None,
+) -> tuple[dk.Model, dk.DiscoveryResult]:
+    base = dk.ClientConfiguration(base_dir=tmp_path) if backend is None else backend.config
+    config = base.model_copy(
+        update={
+            "retention": dk.DataRetentionPolicy(extracted_text=True),
+            "model_gateway": fixture_gateway(
+                V23Gateway() if scenario is None else scenario.provider
+            ),
+        }
     )
     integrations = dk.ClientIntegrations(
         parsed_source_providers=[dk.ParsedSourceProvider(name="test", resolver=OfflineResolver())]
@@ -77,7 +118,11 @@ async def _connected(tmp_path: Path) -> tuple[dk.Model, dk.DiscoveryResult]:
         name="receiving", kind=dk.ModelKind.OBSERVED, description="Describe purchasing."
     )
     path = tmp_path / ".domain-kernel/state.sqlite3"
-    resources = SQLiteUnitOfWorkFactory(settings=SQLiteSettings(path=path))
+    resources = (
+        SQLiteUnitOfWorkFactory(settings=SQLiteSettings(path=path))
+        if backend is None
+        else backend.factory()
+    )
     sources = Sources(
         project_id=model.scope.project_id,
         resources=resources,
@@ -90,8 +135,7 @@ async def _connected(tmp_path: Path) -> tuple[dk.Model, dk.DiscoveryResult]:
     async def observe(
         self: ExtractProposalsService, *, command: ExtractCapturedProposalsCommand
     ) -> dk.DiscoveryDraft:
-        if command.owner:
-            workers.append(command.owner)
+        workers[:] = [] if command.owner is None else [command.owner]
         return await extract(self, command=command)
 
     async def capture(
@@ -100,12 +144,18 @@ async def _connected(tmp_path: Path) -> tuple[dk.Model, dk.DiscoveryResult]:
         request: ExtractionRequest,
         intent: ExtractionIntent,
         inputs: tuple[InferenceInput, ...],
+        recorder: ReaderRecorder | None,
     ) -> dk.DiscoveryDraft | ProposalSubmission:
         if request.schema_sources is None:
             return await schema(self, request=request, intent=intent, inputs=inputs)
         (worker,) = workers
         lease = EvidenceLease(resources=resources, operation=worker.invocation, lease=worker.lease)
         template, _ = conformance.inventory()
+        if scenario is not None:
+            template = replace(
+                template,
+                descriptor=replace(template.descriptor, reinvocation_safety=scenario.declaration),
+            )
         context = SubmissionService.context(
             run=worker.run, descriptor=template.descriptor, approved=template.context
         )
@@ -118,27 +168,39 @@ async def _connected(tmp_path: Path) -> tuple[dk.Model, dk.DiscoveryResult]:
         ) as service:
             scope = replace(template, manifest=service.manifest)
             owner = ProposalService(scope=scope, reader=service)
-            strategy = ProposalInvocation.request(owner=owner)
-            token = (await strategy.reader.page(byte_limit=4096)).entries[0].witness_id
 
-            def local(key: str) -> dk.DefinitionId:
-                return strategy.local(key=key)
+            class Reader:
+                descriptor: dk.PipelineDescriptor = scope.descriptor
 
-            with pytest.MonkeyPatch.context() as symbols:
-                symbols.setattr(conformance, "local", local)
-                _, rows = conformance.inventory()
-            response = batch(
-                *(propose(row.key, row.valid, witness=token) for row in reversed(rows)), scope=scope
+                async def discover(self, *, request: dk.DiscoveryInput) -> dk.ProposalBatch:
+                    if scenario is not None:
+                        await scenario.enter(request=request, model=model, project=project)
+                        assert recorder is not None
+                        await scenario.observe_calls(recorder=recorder, inputs=inputs)
+                    return await _proposals(request=request, scope=scope, scenario=scenario)
+
+            assert recorder is not None
+            submitted = await ProposalInvocation.execute(
+                owner=owner,
+                pipeline=Reader(),
+                recorder=recorder,
             )
-            _ = await owner.capture(batch=response)
+            if scenario is not None:
+                await scenario.verify_receipt(recorder=recorder, sealed=submitted)
             with pytest.raises(dk.EvidenceReadError):
-                _ = await strategy.reader.page(byte_limit=4096)
-            return SubmissionService.sealed(owner=owner)
+                _ = await ProposalInvocation.request(owner=owner).reader.page(byte_limit=4096)
+            return submitted
 
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(ExtractProposalsService, "extract_captured", observe)
         patch.setattr(ExtractProposalsService, "discover_schema", capture)
         result = await model.discover(sources=[original.revision], idempotency_key="connected")
+        if scenario is not None and result.status is dk.RunStatus.FAILED:
+            original_entry = await model.get_discovery_history(run_id=result.id)
+            result = await model.resume_discovery(run_id=result.id)
+            after = await model.get_discovery_history(run_id=result.id)
+            assert original_entry.invocations == after.invocations
+            return model, result
     assert result.discovery_id is not None, result.failures
     assert result.reconciliation_id is not None, result.failures
     return model, result
@@ -564,3 +626,79 @@ async def test_missing_admission_cannot_commit_preview(tmp_path: Path) -> None:
             (RecordCodec.encode(value=original), result.id.value),
         )
     _ = await model.record_decision(preview=preview, idempotency_key="held")
+
+
+@pytest.mark.parametrize("safety", [*dk.ReinvocationSafety, None])
+@pytest.mark.parametrize("mode", ["ordinary", "interrupted"])
+async def test_custom_reader_declaration_alone_never_reinvokes(
+    tmp_path: Path,
+    safety: dk.ReinvocationSafety | None,
+    mode: str,
+    database_backend: DatabaseBackend,
+) -> None:
+    with observe_transactions() as active:
+        scene = ReaderScenario(declaration=safety, report=None, mode=mode, active=active)
+        model, state = await _connected(tmp_path, scenario=scene, backend=database_backend)
+        await calibrate(backend=database_backend, active=active, state=state)
+    history = await model.get_discovery_history(run_id=state.id)
+    (reader,) = history.invocations
+    assert scene.entries == [reader.id]
+    assert reader.outcome == ("returned" if mode == "ordinary" else "failed")
+    assert reader.declares_safe is (safety is dk.ReinvocationSafety.SAFE)
+    assert reader.declaration_source == ("absent" if safety is None else "descriptor")
+    assert reader.declaration is safety
+    assert reader.boundary == "custom"
+    template, _ = conformance.inventory()
+    assert reader.descriptor == replace(template.descriptor, reinvocation_safety=safety)
+    assert reader.strategy.startswith("hmac-sha256:")
+    assert reader.self_report is None
+    assert not reader.requests
+    assert not scene.provider.requests
+    assert "PRIVATE-SYNTHETIC-CUSTOM-FAILURE" not in repr(state)
+    assert "PRIVATE-SYNTHETIC-CUSTOM-FAILURE" not in repr(history)
+    if mode == "interrupted":
+        assert state.status is dk.RunStatus.FAILED
+        (pending,) = history.outstanding_steps
+        assert pending.dispatch == "opaque"
+        assert pending.invocation_id == reader.id
+        assert not pending.attempt_ids
+
+
+@pytest.mark.parametrize("mode", ["observed", "foreign", "witness", "local"])
+async def test_custom_report_belongs_to_one_sealed_issuance(tmp_path: Path, mode: str) -> None:
+    report = dk.ReportedUsage(requests=19, input_tokens=0, elapsed_seconds=0.0)
+    with observe_transactions() as active:
+        scenario = ReaderScenario(
+            declaration=dk.ReinvocationSafety.SAFE, report=report, mode=mode, active=active
+        )
+        model, state = await _connected(tmp_path, scenario=scenario)
+    history = await model.get_discovery_history(run_id=state.id)
+    (entry,) = history.invocations
+    assert scenario.entries == [entry.id]
+    assert all(item.value not in repr(history) for item in scenario.witnesses)
+    if mode == "observed":
+        assert state.status is dk.RunStatus.NEEDS_REVIEW
+        assert entry.outcome == "returned"
+        assert entry.self_report is not None
+        assert entry.self_report == report
+        assert entry.self_report.output_tokens is None
+        first, second = entry.requests
+        failed, retry = first.attempts
+        (review,) = second.attempts
+        assert failed.outcome == "invalid"
+        assert retry.predecessor_id == failed.id
+        assert retry.outcome == review.outcome == "success"
+        sends = (failed, retry, review)
+        assert len(scenario.provider.requests) == len(sends)
+        assert all(send.report.input_tokens is None for send in sends)
+        assert first.issuance == second.issuance == entry.issuance
+        assert first.invocation_id == second.invocation_id == entry.id
+        assert len({send.id for send in sends}) == len(sends)
+        assert not history.outstanding_steps
+    else:
+        assert state.status is dk.RunStatus.FAILED
+        assert entry.outcome == "invalid"
+        assert entry.self_report is None
+        assert not entry.requests
+    reopened = await _reopen(tmp_path)
+    assert await reopened.get_discovery_history(run_id=state.id) == history

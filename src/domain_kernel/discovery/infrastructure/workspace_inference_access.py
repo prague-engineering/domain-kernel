@@ -18,6 +18,7 @@ from domain_kernel.shared.infrastructure.database_operation_error import Databas
 
 if TYPE_CHECKING:
     from domain_kernel.discovery.application.requests.model_request import ModelRequest
+    from domain_kernel.discovery.application.services.request_recorder import RequestRecorder
     from domain_kernel.shared.application.protocols.transaction import Transaction
     from domain_kernel.shared.application.protocols.unit_of_work_factory import UnitOfWorkFactory
 
@@ -28,7 +29,16 @@ class WorkspaceInferenceAccess(InferenceAccess):
 
     resources: UnitOfWorkFactory[Transaction] = field(repr=False)
 
-    async def reserve(self, *, request: ModelRequest, key: str) -> Invocation:
+    recorder: RequestRecorder | None = field(default=None, repr=False, compare=False)
+
+    async def reserve(
+        self,
+        *,
+        request: ModelRequest,
+        key: str,
+        content: bytes | None = None,
+        client_request_id: str | None = None,
+    ) -> Invocation:
         """Commit a non-expiring marker before allowing any provider handoff."""
         if request.scope is None:
             raise DispatchDeniedError(message="Supply a scoped workspace request.")
@@ -41,6 +51,14 @@ class WorkspaceInferenceAccess(InferenceAccess):
             key=key,
             intent=uuid4().hex,
         )
+        if self.recorder is not None:
+            await self.recorder.reserve(
+                request=request,
+                pending=attempt,
+                content=content,
+                client_request_id=client_request_id,
+            )
+            return attempt
         try:
             async with self.resources() as tx, tx.begin():
                 if not isinstance(tx.operations, PendingDispatches):
@@ -58,7 +76,10 @@ class WorkspaceInferenceAccess(InferenceAccess):
         return attempt
 
     async def resolve(self, *, attempt: Invocation) -> None:
-        """Release only this worker's marker in a separate short transaction."""
+        """Release the worker's marker with its discovery checkpoint when present."""
+        if self.recorder is not None:
+            await self.recorder.resolve(pending=attempt)
+            return
         async with self.resources() as tx, tx.begin():
             if not isinstance(tx.operations, PendingDispatches):
                 raise DispatchUncertainError(message="Restore the workspace dispatch store.")

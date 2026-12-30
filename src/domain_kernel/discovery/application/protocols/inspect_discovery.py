@@ -8,6 +8,7 @@ if TYPE_CHECKING:
     from domain_kernel.discovery.domain.identifiers.discovery_run_id import DiscoveryRunId
     from domain_kernel.discovery.domain.snapshots.discovery_result import DiscoveryResult
     from domain_kernel.discovery.domain.value_objects.discovery_coverage import DiscoveryCoverage
+    from domain_kernel.discovery.domain.value_objects.discovery_history import DiscoveryHistory
     from domain_kernel.discovery.domain.value_objects.held_relationship import HeldRelationship
     from domain_kernel.discovery.domain.value_objects.relationship_binding import (
         RelationshipBinding,
@@ -25,6 +26,11 @@ class InspectDiscovery(Protocol, metaclass=ABCMeta):
     @abstractmethod
     async def get(self, *, run_id: DiscoveryRunId) -> DiscoveryResult:
         """Return a run independently of any inference configuration."""
+        ...
+
+    @abstractmethod
+    async def history(self, *, run_id: DiscoveryRunId) -> DiscoveryHistory:
+        """Return structural evidence without requesting model inputs or outputs."""
         ...
 
     @abstractmethod

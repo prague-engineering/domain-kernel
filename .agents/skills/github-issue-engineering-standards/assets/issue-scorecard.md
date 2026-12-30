@@ -1,8 +1,10 @@
-# Issue readiness review · v1.2
+# Issue readiness review · v1.3
 
 - **Issue and revision** [URL and issue update time or version]
 - **Baseline** [repository commit, review date and relevant decision sources]
-- **Business context and expected behavior** [retell the problem and concrete example from the opening alone, including actor, input, action and observable result]
+- **Template and opening** [Identify the template by scope. From the opening alone,
+  summarize the dependency, consumer, reason, intended result and timing for
+  maintenance, or retell the actor, input, action and result for implementation.]
 
 ## Ambiguity challenge
 
@@ -22,8 +24,10 @@ For each row, give the case and observation or explain why it cannot arise. -->
 
 <!-- Use the rubric's A–D order. Replace each ? with P, F, U or permitted N.
 Give a source or gap for each row and justify exclusions. Keep one row per line.
-For ISS-001 check the exact opening heading (A) and the real-world example (D).
-The example is mandatory. A missing example is F and cannot be excluded.
+For ISS-001 check the heading required by scope (A). For D, check the update
+trigger for dependency maintenance or the concrete example for standard
+implementation. D always applies. Record a pending release or cooldown
+under Dependencies, even if the opening passes.
 The three external conditions take one P, F or U each. -->
 
 | Check | Marks | Evidence and reasons |

@@ -219,7 +219,66 @@ The SDK package release, relational revision, workspace generation, record-famil
 - Register every independently stored payload with its table, column, safe identity source, applicable row coordinates, allowed roots and reader. Test well-formed bytes moved between rows on a warmed client and a fresh client. Include tagged text and optional variants. Review the [inventory test and retained bytes](../../tests/unit/shared/infrastructure/test_workspace_format.py) when changing a binding.
 - For a nested field, change the owning family when its reader would lose meaning or reject previously supported bytes. Exercise the real encoder, decoder and public get, list and write paths. An optional default alone cannot prove compatibility. Preserve historical fixtures unchanged.
 - Update the required catalog and reserve the next schema revision for relational changes. Keep PostgreSQL setup separate. Add positive and negative [two-client checks](../../tests/integration/sdk/test_database_compatibility.py) and [initialization checks](../../tests/integration/shared/infrastructure/test_sqlite_schema.py).
-- Coordinate new provenance, review disposition and discovery receipt records in #79, #80 and #84. Requalify all families before freezing WS-1. Backup, restoration and subsequent-build reopening belong to #78.
+- Requalify all families before freezing WS-1. Include the current discovery receipt family in backup, restore and subsequent-build reopening checks.
+
+### Discovery attempts in WS-1
+
+[Discovery run revision 5](../../src/domain_kernel/shared/infrastructure/persistence/workspace_format.py)
+owns the execution history within the existing run checkpoint. SQLite keeps
+schema 16. PostgreSQL uses schema 19. The portable bundle remains at wire
+version 2.0. Preserve earlier or unrecognized workspace generations and
+open them with their producing SDK. Never edit a revision marker to enable
+a write. Within a compatible family, older readable records can lack an
+execution header. Historical draft or invocation links remain evidence of
+that local work. No attempt count or exact replay follows from a missing
+header.
+
+The [writer](../../src/domain_kernel/discovery/application/services/execution_writer.py)
+checks the run version and both the advancement and extraction grants.
+After locking both grants, it binds the attempt to the current pair of
+lease tokens through a protected fingerprint. It saves the possible
+attempt and the pending dispatch in one transaction. It confirms
+commitment and releases the transaction
+before the adapter can send. A failed or unconfirmed commit stops delivery.
+A new transaction then checks for the exact proposed checkpoint. A surviving
+reservation stays possible, including when a lost acknowledgment prevented
+the handoff. No transaction spans a reader callback or provider call.
+A stale lease cannot overwrite its successor's evidence.
+
+The SDK can save measured bytes, elapsed time and reported usage while
+delivery remains uncertain. Once the adapter returns a conclusive result
+or refusal, a second short transaction checks the run version and both
+grants again. It clears uncertainty and deletes the exact pending dispatch
+together. A missing or changed marker rolls back the checkpoint. If commit
+confirmation is lost, the writer reads the durable checkpoint and stops.
+The stage validator records its own result separately.
+
+The same fenced write saves an ordered [index](../../src/domain_kernel/discovery/domain/value_objects/invocation_index.py)
+of invocations, request positions and reservation IDs in the run. The index
+outlives removal of a resolved pending marker. Restoration checks surviving
+headers against it and never fills gaps by rebuilding it from those headers.
+Inspection compares the last reservation of each request with any pending dispatch
+in the same scope. The attempt ID binds the request key to a one-way
+commitment to the random dispatch marker. A mismatch leaves the dispatch
+unknown, including when a previous attempt is still visible.
+
+For coordinated discovery, a journal miss checks capture permission before
+reservation. Only a confirmed workspace marker, including one recovered
+by the read after a lost acknowledgment, can own a new private journal
+entry. A rollback or a stop before reservation leaves no pending journal
+entry or captured body for that attempt. On a confirmed pre-dispatch
+refusal, each enclosing journal releases its unused entry before a
+delegate retries. A retry needs its own confirmed workspace marker.
+The journal and workspace commit separately. If the worker stops
+between them, the workspace still records a possible send and the
+application must check which bodies are available.
+
+The workspace backup carries the structural history. Private journals and
+the local receipt key require [separate protection](data-handling.md#protect-discovery-receipts).
+A restored workspace still has the restored-work hold. A historical attempt
+or a replayable reply cannot lift it. Inspect the saved version with
+[`get_discovery_history()`](discovery-and-reconciliation.md#inspect-a-possible-send)
+before reconciling effects with their owners.
 
 ### Reviewed attribution in WS-1
 
@@ -230,7 +289,7 @@ decision input, endpoint or guard. Earlier digests cannot establish those
 bindings. SQLite schema 16 persists a minimum authorization policy,
 versioned grant fingerprints and a content hash for version paging.
 `definition`, `extraction_intent`, `extraction_result`, `review_receipt`
-and `validation_report` use revision 2. `discovery_run` uses revision 3.
+and `validation_report` use revision 2. `discovery_run` uses revision 5.
 `review_case`, `decision`, `candidate`, `candidate_review`, `publication`
 and `bundle` use revision 4.
 These families can carry terminal outcome history, case judgments,
@@ -251,7 +310,7 @@ previously verified. See the [two-client checks](../../tests/integration/sdk/tes
 ### Evidence commitments in WS-1
 
 SQLite requires version 2 of `source_ingestion` and `copy_intent` in
-schema 16. PostgreSQL uses its own [schema version 18](../../src/domain_kernel/shared/infrastructure/persistence/schema_version.py).
+schema 16. PostgreSQL uses its own [schema version 19](../../src/domain_kernel/shared/infrastructure/persistence/schema_version.py).
 Both adapters reject earlier workspace formats. Preserve the old workspace
 and ingest the sources into a fresh one. There is no in-place conversion.
 

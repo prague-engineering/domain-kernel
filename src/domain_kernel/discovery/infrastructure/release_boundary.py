@@ -1,12 +1,21 @@
 """One-shot access to a prepared release."""
 
-from typing import Protocol
+from __future__ import annotations
 
-from domain_kernel.discovery.infrastructure.prepared_handoff import PreparedHandoff
+from typing import TYPE_CHECKING, Protocol
+
+if TYPE_CHECKING:
+    from domain_kernel.discovery.application.services.request_recorder import RequestRecorder
+    from domain_kernel.discovery.infrastructure.prepared_handoff import PreparedHandoff
 
 
 class ReleaseBoundary(Protocol):
     """Transport-facing access to a single release."""
+
+    @property
+    def recorder(self) -> RequestRecorder | None:
+        """Observe only a coordinated discovery handoff."""
+        ...
 
     @property
     def handoff(self) -> PreparedHandoff:

@@ -85,17 +85,28 @@ class EffectGuard:
     @staticmethod
     @asynccontextmanager
     async def effect_guard(
-        *, access: InferenceAccess, request: ModelRequest
+        *,
+        access: InferenceAccess,
+        request: ModelRequest,
+        content: bytes | None = None,
+        client_request_id: str | None = None,
     ) -> AsyncGenerator[None]:
         """Commit both reservations before handoff. Hold no transaction across provider I/O."""
         if access.state_directory is None:
             yield
             return
         path = access.state_directory / "dispatch.sqlite3"
-        key = EffectGuard._key(request=request)
+        recorder = access.recorder if isinstance(access, WorkspaceInferenceAccess) else None
+        if recorder is not None:
+            await recorder.prepare(request=request, content=content)
+            key = recorder.logical.id
+        else:
+            key = EffectGuard._key(request=request)
         attempt = None
         if isinstance(access, WorkspaceInferenceAccess):
-            attempt = await access.reserve(request=request, key=key)
+            attempt = await access.reserve(
+                request=request, key=key, content=content, client_request_id=client_request_id
+            )
         resolved = False
         local = False
         try:
@@ -103,7 +114,9 @@ class EffectGuard:
             local = True
             yield
             resolved = True
-        except (DispatchDeniedError, TruncatedResponseError):
+        except (DispatchDeniedError, TruncatedResponseError) as error:
+            if recorder is not None:
+                await recorder.failed(error=error)
             resolved = True
             raise
         except InferenceError as error:
@@ -111,7 +124,11 @@ class EffectGuard:
                 raise DispatchUncertainError(
                     message="A provider attempt is unresolved. Reconcile it before retrying."
                 ) from None
-            resolved = not isinstance(error, (DispatchUncertainError, InferenceTimeoutError))
+            # Coordinated discovery needs an accepted reply, explicit refusal or truncation.
+            # A generic failure carries no conclusive disposition, even without retries.
+            resolved = recorder is None and not isinstance(
+                error, (DispatchUncertainError, InferenceTimeoutError)
+            )
             raise
         finally:
             if resolved and local:

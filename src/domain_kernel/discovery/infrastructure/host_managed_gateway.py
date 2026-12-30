@@ -7,6 +7,15 @@ from typing import TYPE_CHECKING, override
 
 from domain_kernel.data_handling import DataAction, DataCategory
 from domain_kernel.discovery.application.errors.dispatch_denied_error import DispatchDeniedError
+from domain_kernel.discovery.application.errors.dispatch_uncertain_error import (
+    DispatchUncertainError,
+)
+from domain_kernel.discovery.application.errors.inference_error import InferenceError
+from domain_kernel.discovery.application.errors.inference_timeout_error import InferenceTimeoutError
+from domain_kernel.discovery.application.errors.truncated_response_error import (
+    TruncatedResponseError,
+)
+from domain_kernel.discovery.application.policies.attempt_policy import AttemptPolicy
 from domain_kernel.discovery.application.protocols.batched_proposal_gateway import (
     BatchedProposalGateway,
 )
@@ -23,13 +32,16 @@ from domain_kernel.discovery.application.protocols.profiled_discovery_gateway im
 from domain_kernel.discovery.application.protocols.schema_discovery_gateway import (
     SchemaDiscoveryGateway,
 )
+from domain_kernel.discovery.application.results.model_response import ModelResponse
 from domain_kernel.discovery.domain.policies.schema_discovery_policy import SchemaDiscoveryPolicy
 from domain_kernel.discovery.infrastructure.inference_access import InferenceAccess
 from domain_kernel.discovery.infrastructure.replay.effect_guard import EffectGuard
+from domain_kernel.discovery.infrastructure.workspace_inference_access import (
+    WorkspaceInferenceAccess,
+)
 
 if TYPE_CHECKING:
     from domain_kernel.discovery.application.requests.model_request import ModelRequest
-    from domain_kernel.discovery.application.results.model_response import ModelResponse
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -105,4 +117,48 @@ class HostManagedGateway(ModelGateway):
                 message="Authorize the selected host processor before handoff."
             )
         async with EffectGuard.effect_guard(access=self.access, request=request):
-            return await self.gateway.generate(request=request)
+            if (
+                not isinstance(self.access, WorkspaceInferenceAccess)
+                or self.access.recorder is None
+            ):
+                return await self.gateway.generate(request=request)
+            recorder = self.access.recorder
+            try:
+                response = await self._coordinated(request=request)
+            except TruncatedResponseError as error:
+                if not AttemptPolicy.restricted_metadata(error.response):
+                    raise
+                await recorder.failed(error=error)
+                raise InferenceError(message="Remove private host response metadata.") from None
+            await recorder.received(response=response)
+            if AttemptPolicy.restricted_metadata(response):
+                raise InferenceError(message="Remove private host response metadata.")
+            return response
+
+    async def _coordinated(self, *, request: ModelRequest) -> ModelResponse:
+        """Keep host exception details out of durable discovery failures and diagnostics."""
+        try:
+            response = await self.gateway.generate(request=request)
+        except DispatchDeniedError as error:
+            raise DispatchDeniedError(
+                message="The selected host declined this request.",
+                retryable=error.retryable,
+            ) from None
+        except (InferenceTimeoutError, TimeoutError):
+            raise InferenceTimeoutError(timeout_seconds=request.timeout_seconds) from None
+        except TruncatedResponseError as error:
+            raise TruncatedResponseError(response=error.response) from None
+        except DispatchUncertainError:
+            raise DispatchUncertainError(message="The host reported unresolved delivery.") from None
+        except InferenceError as error:
+            raise InferenceError(
+                message="Inspect the selected host's response.",
+                retryable=error.retryable,
+            ) from None
+        except Exception:  # noqa: BLE001 - Host messages may contain private request fields.
+            raise DispatchUncertainError(
+                message="Inspect delivery with the selected host before retrying."
+            ) from None
+        if type(response) is not ModelResponse:
+            raise InferenceError(message="Return a typed host response.")
+        return response

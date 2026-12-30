@@ -4,7 +4,7 @@ package = "domain_kernel"
 target = "1.x"
 schema_version = 1
 python = ["3.13", "3.14"]
-returned = ["BackupReceipt", "WorkspaceOrigin", "WorkspaceInspection", "PendingRestore", "RestoredHold", "ReconciliationReceipt", "VerifiedWorkspace", "WorkspaceTarget", "JsonSchemaDocument", "JsonSchemaProjection", "LinkmlProjection", "RdfDocument", "RdfProjection", "ProjectionAssessment", "ModelDraft","ReviewImpact","ReviewClosure","ScopedReview","DiscoveryScope","DiscoveryOutcome","ReviewGap","ProposalValidator", "DiscoveryInput", "ValidatedBatch", "EvidenceReader", "DefinitionSupport", "SupportDecision", "Model", "Project", "DomainModelBundle", "ProjectInfo", "ReviewCase", "ReviewReceipt",
+returned = ["DiscoveryHistory", "DiscoveryStep", "DispatchAttempt", "JournalRead", "LogicalRequest", "ProviderReport", "ReaderInvocation", "ReplayAvailability", "BackupReceipt", "WorkspaceOrigin", "WorkspaceInspection", "PendingRestore", "RestoredHold", "ReconciliationReceipt", "VerifiedWorkspace", "WorkspaceTarget", "JsonSchemaDocument", "JsonSchemaProjection", "LinkmlProjection", "RdfDocument", "RdfProjection", "ProjectionAssessment", "ModelDraft","ReviewImpact","ReviewClosure","ScopedReview","DiscoveryScope","DiscoveryOutcome","ReviewGap","ProposalValidator", "DiscoveryInput", "ValidatedBatch", "EvidenceReader", "DefinitionSupport", "SupportDecision", "Model", "Project", "DomainModelBundle", "ProjectInfo", "ReviewCase", "ReviewReceipt",
     "PreparedPublication", "Candidate", "Approval", "ModelInfo", "ModelContent", "ConfigurationReport", "ConfigurationSetting", "DatabaseInspection"]
 checked_alpha = [
     "evaluation",
@@ -158,6 +158,12 @@ lifecycle = "Inspect the reviewed support and version through the activated read
 errors = ["InvalidBundleError", "UnsupportedBundleVersionError"]
 advanced = { "DomainModelBundle.list_relationships" = "Browse the release by endpoint." }
 
+[journeys.execution]
+primary = "Model.get_discovery_history"
+consumer = "pipeline.attempt"
+lifecycle = "Reopen a controlled delivery-policy run and inspect the original logical request and each possible handoff."
+errors = ["StaleStateError", "DatabaseCompatibilityError"]
+
 [journeys.strategy]
 primary = "ProposalValidator.validate"
 consumer = "pipeline.propose"
@@ -281,7 +287,6 @@ transmission = { owner = 76, consumer = "setup.offline", target = "Explicit perm
 restoration = { owner = 78, consumer = "setup.restore", target = "Local backup, restoration and compatible reopening" }
 workspace = { owner = 96, consumer = "setup.workspace", target = "Project and model naming, reopening and inspection" }
 documents = { owner = 95, consumer = "documents.ingest", target = "ingest_document, revisions, bulk intake and page selections" }
-execution = { owner = 84, consumer = "pipeline.attempt", target = "Effective provider and attempt identity" }
 recovery = { owner = 85, consumer = "pipeline.retry", target = "Bounded retries and uncertain effects" }
 discovery = { owner = 87, consumer = "pipeline.admission", target = "Coordinated discover with inputs, implicit preflight and common admission" }
 deferred = { owner = 87, consumer = "pipeline.deferred", target = "discover(deferred_passages_from=run) separately from resume_discovery" }
@@ -300,6 +305,7 @@ adoption = { owner = 102, consumer = "tutorial.first_use", target = "Observed ad
 
 [exports]
 candidate = [
+    "DiscoveryHistory", "DiscoveryStep", "DispatchAttempt", "JournalRead", "LogicalRequest", "ProviderReport", "ReaderInvocation", "ReplayAvailability",
     "WorkspaceMaintenance", "MaintenanceError", "WorkspaceTarget", "MaintenanceWindow", "WorkspaceOrigin", "WorkBinding", "ReconciliationDecision", "ReconciliationReceipt", "RestoredHold", "WorkspaceInspection", "BackupReceipt", "PendingRestore", "VerifiedWorkspace",
     "PreparedPublication", "AuthorizationPolicy", "PublicationAuthority", "PublicationAuthorization", "AuthorizationError",
     "AnswerStatus", "CellClaim", "ContextDefinition", "DefinitionProposal", "DiscoveryAnswer", "DiscoveryContext", "DiscoveryGap", "DiscoveryInput", "DiscoveryPipeline", "PipelineDescriptor", "ProposalAssertion", "ProposalBatch", "ProposalCitation", "ProposalGroup", "ProposalLimits", "ProposalMember", "ProposalOutcome", "ProposalValidationError", "ProposalValidator", "RecordClaim", "ReinvocationSafety", "ReportedUsage", "TextClaim", "ValidatedBatch",

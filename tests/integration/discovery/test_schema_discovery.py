@@ -7,6 +7,7 @@ import json
 import sqlite3
 from contextlib import closing
 from dataclasses import replace
+from itertools import batched
 from typing import TYPE_CHECKING, override
 
 import pytest
@@ -52,6 +53,7 @@ from domain_kernel.discovery.application.services import extract_proposals_servi
 from domain_kernel.discovery.application.services.admission_service import AdmissionService
 from domain_kernel.discovery.application.services.execution_authority import ExecutionAuthority
 from domain_kernel.discovery.application.services.run_discovery_service import RunDiscoveryService
+from domain_kernel.discovery.application.workflows import schema_mapping
 from domain_kernel.discovery.domain.snapshots.discovery_run import DiscoveryRun
 from domain_kernel.discovery.infrastructure.persistence.repositories import (
     sqlalchemy_discovery_runs,
@@ -63,6 +65,7 @@ from tests.support.discovery.admission import confirm_after_takeover, stored_run
 from tests.support.inference import CAPTURE_RESPONSES, fixture_gateway
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable, Iterator
     from pathlib import Path
 
     from domain_kernel import (
@@ -299,6 +302,13 @@ async def test_public_discovery_enforces_the_response_byte_boundary(
     model, sources = await _workspace(path=tmp_path, gateway=gateway)
     run = await model.discover(sources=sources)
     limit = 512 * 1024
+    history = await model.get_discovery_history(run_id=run.id)
+    (invocation,) = history.invocations
+    (attempt,) = invocation.requests[0].attempts
+    assert attempt.response_bytes == size
+    assert attempt.size == "exact"
+    assert attempt.ceiling_bytes == limit
+    assert attempt.outcome == ("success" if size == limit else "oversize")
     if size == limit:
         assert run.status is RunStatus.NEEDS_REVIEW
         assert gateway.stages == ["schema-compact-draft", "schema-compact-repair"]
@@ -465,6 +475,27 @@ async def test_question_led_review_reopens_only_a_grounded_missing_link(
         ),
     )
     assert gateway.stages == ["schema-compact-draft", *["schema-compact-repair"] * (1 + targeted)]
+    history = await model.get_discovery_history(run_id=run.id)
+    (invocation,) = history.invocations
+    assert [r.stage for r in invocation.requests] == gateway.stages
+    assert [r.stage_pass for r in invocation.requests] == [
+        "primary",
+        "whole-graph",
+        *(["targeted"] if targeted else []),
+    ]
+    assert [r.attempts[0].trigger for r in invocation.requests] == [
+        "initial",
+        "review",
+        *(["repair"] if targeted else []),
+    ]
+    if partial:
+        (pending,) = history.outstanding_steps
+        assert pending.request_id == invocation.requests[-1].id
+        assert pending.draft_id == run.discovery_id
+    else:
+        assert not history.outstanding_steps
+    assert {r.issuance for r in invocation.requests} == {invocation.issuance}
+    assert len({r.id for r in invocation.requests}) == len(gateway.stages)
     assert gateway.scopes == (
         [["work", "machine"], ["work"]] if targeted else [["work", "machine"]]
     )
@@ -653,6 +684,12 @@ async def test_v23_restarts_partial_review_without_losing_its_run(
         assert complete.status is RunStatus.PARTIALLY_FAILED
         assert complete.failures
     assert complete.discovery_id != partial.discovery_id
+    history = await reopened.get_discovery_history(run_id=complete.id)
+    unresolved = [history.invocations[0].requests[-1]]
+    if mode != "complete":
+        unresolved.append(history.invocations[1].requests[-1])
+    assert [s.request_id for s in history.outstanding_steps] == [r.id for r in unresolved]
+    assert all(s.dispatch == "possible" for s in history.outstanding_steps)
     assert await reopened.get_discovery_run(run_id=complete.id) == complete
     assert (await client.inspect_database()).status == "ready"
 
@@ -1431,39 +1468,38 @@ async def test_cancelled_repair_resumes_the_exact_consolidation(
     _ = await client.create_project(name="after")
 
 
-@pytest.mark.parametrize("mapping_available", [True, False])
-async def test_v23_maps_after_local_review_and_preserves_draft_if_deferred(
-    tmp_path: Path, *, mapping_available: bool
-) -> None:
-    class MappingGateway(_WholeQuestionGateway):
-        def __init__(self) -> None:
-            super().__init__(mode="default")
-            self.calls: int = 0
+class _MappingGateway(_WholeQuestionGateway):
+    def __init__(self, *, available: bool) -> None:
+        super().__init__(mode="default")
+        self.calls: int = 0
+        self.available: bool = available
 
-        @override
-        async def generate(self, *, request: ModelRequest) -> ModelResponse:
-            if request.provider_stage != "schema-mapping":
-                assert "Serialized hardware maintained at a site." not in (
-                    request.context_json or ""
-                )
-                return await super().generate(request=request)
-            self.stages.append(request.provider_stage)
-            self.calls += 1
-            frame = TypeAdapter(dict[str, object]).validate_json(request.context_json or "{}")
-            assert "pairs" in frame
-            assert request.inputs[0].text == _SAMPLE
-            if self.calls == 1 or not mapping_available:
-                raise DispatchDeniedError(
-                    message="Mapping provider unavailable before sending.", retryable=True
-                )
-            return ModelResponse(
-                model_id="test/mapping",
-                output_json=(
-                    '{"suggestions":[{"pair":1,"relation":"related",'
-                    '"reason":"The work order concerns maintained hardware."}]}'
-                ),
+    @override
+    async def generate(self, *, request: ModelRequest) -> ModelResponse:
+        if request.provider_stage != "schema-mapping":
+            assert "Serialized hardware maintained at a site." not in (request.context_json or "")
+            return await super().generate(request=request)
+        self.stages.append(request.provider_stage)
+        self.calls += 1
+        frame = TypeAdapter(dict[str, object]).validate_json(request.context_json or "{}")
+        assert "pairs" in frame
+        assert request.inputs[0].text == _SAMPLE
+        if self.calls == 1 or not self.available:
+            raise DispatchDeniedError(
+                message="Mapping provider unavailable before sending.", retryable=True
             )
+        return ModelResponse(
+            model_id="test/mapping",
+            output_json=(
+                '{"suggestions":[{"pair":1,"relation":"related",'
+                '"reason":"The work order concerns maintained hardware."}]}'
+            ),
+        )
 
+
+async def _mapping_workspace(
+    *, path: Path, gateway: _MappingGateway
+) -> tuple[Model, list[SourceRevision]]:
     build = ReferencePack.compose(
         actor="expert",
         reason="Compare with a pinned manufacturing term.",
@@ -1486,8 +1522,15 @@ async def test_v23_maps_after_local_review_and_preserves_draft_if_deferred(
         ),
     )
     assert build.pack is not None
-    gateway = MappingGateway()
-    model, sources = await _workspace(path=tmp_path, gateway=gateway, reference_pack=build.pack)
+    return await _workspace(path=path, gateway=gateway, reference_pack=build.pack)
+
+
+@pytest.mark.parametrize("mapping_available", [True, False])
+async def test_v23_maps_after_local_review_and_preserves_draft_if_deferred(
+    tmp_path: Path, *, mapping_available: bool
+) -> None:
+    gateway = _MappingGateway(available=mapping_available)
+    model, sources = await _mapping_workspace(path=tmp_path, gateway=gateway)
     run = await model.discover(sources=sources)
     assert gateway.stages[:2] == ["schema-compact-draft", "schema-compact-repair"]
     expected_mapping_calls = 2 if mapping_available else 4
@@ -1501,8 +1544,61 @@ async def test_v23_maps_after_local_review_and_preserves_draft_if_deferred(
         "machine",
         "references-machine",
     }
-    if not mapping_available:
+    history = await model.get_discovery_history(run_id=run.id)
+    if mapping_available:
+        assert not history.outstanding_steps
+    else:
         assert any("mapping" in item.issue.message for item in run.failures)
+        (mapping,) = history.outstanding_steps
+        assert mapping.request_id == history.invocations[-1].requests[-1].id
+        assert mapping.outcome == "denied"
+        assert mapping.draft_id == run.discovery_id
+        gateway.available = True
+        repaired = await model.resume_discovery(run_id=run.id)
+        assert repaired.status is RunStatus.NEEDS_REVIEW
+        complete = await model.get_discovery_history(run_id=run.id)
+        assert not complete.outstanding_steps
+        assert replace(mapping, completed=True) in complete.completed_steps
+
+
+async def test_expired_mapping_batch_does_not_reopen_the_completed_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gateway = _MappingGateway(available=True)
+    model, sources = await _mapping_workspace(path=tmp_path, gateway=gateway)
+
+    def one_pair[T](values: Iterable[T], _size: int, /, *, strict: bool) -> Iterator[tuple[T, ...]]:
+        return batched(values, 1, strict=strict)
+
+    def monotonic() -> float:
+        # The first batch was denied once, then returned a valid mapping.
+        return 3600.0 if gateway.calls > 1 else 0.0
+
+    with monkeypatch.context() as patch:
+        patch.setattr(schema_mapping, "batched", one_pair)
+        patch.setattr(extract_proposals_service, "monotonic", monotonic)
+        partial = await model.discover(sources=sources)
+    assert partial.status is RunStatus.PARTIALLY_FAILED
+    assert any("mapping" in item.issue.message for item in partial.failures)
+    history = await model.get_discovery_history(run_id=partial.id)
+    (invocation,) = history.invocations
+    request = invocation.requests[-1]
+    assert request.stage == "schema-mapping"
+    assert [item.outcome for item in request.attempts] == ["denied", "success"]
+    (pending,) = history.outstanding_steps
+    assert pending.operation == "mapping"
+    assert pending.dispatch == "unreserved"
+    assert pending.invocation_id == invocation.id
+    assert pending.request_id is None
+    assert not pending.attempt_ids
+    assert pending.draft_id == partial.discovery_id
+    (completed,) = (step for step in history.completed_steps if step.request_id == request.id)
+    assert completed.outcome == "success"
+    resumed = await model.resume_discovery(run_id=partial.id)
+    assert resumed.status is RunStatus.NEEDS_REVIEW
+    repaired = await model.get_discovery_history(run_id=partial.id)
+    assert not repaired.outstanding_steps
+    assert completed in repaired.completed_steps
 
 
 async def test_discover_rejects_a_standalone_only_gateway_before_persisting_run(
@@ -1682,3 +1778,104 @@ async def test_alignment_is_visible_but_cannot_be_approved_ahead_of_its_checkpoi
     assert not (await model.get_review_history(case_id=fresh.id)).items
     _ = await reviewer.record_decision(case=fresh, decision=decision)
     assert (await model.get_definition(name="work-order")).revision == 1
+
+
+async def test_two_outstanding_sources_remain_distinct_after_reopen(tmp_path: Path) -> None:
+    gateway = _WholeQuestionGateway(mode="default")
+    model, sources = await _workspace(
+        path=tmp_path,
+        gateway=gateway,
+        inference=InferencePolicy(max_input_bytes=16_000),
+        texts=(_SAMPLE, "First inspection.\n" * 1200, "Second inspection.\n" * 1200),
+    )
+    first = await model.discover(sources=sources, idempotency_key="three")
+    assert first.status is RunStatus.PARTIALLY_FAILED
+    calls = tuple(gateway.stages)
+    assert calls
+    original = await model.get_discovery_history(run_id=first.id)
+    (completed,) = (s for s in original.completed_steps if s.operation == "source")
+    assert completed.source_id == sources[0].source_id
+    assert completed.draft_id is not None
+    assert [s.order for s in original.outstanding_steps] == [1, 2]
+    for step, source in zip(original.outstanding_steps, sources[1:], strict=True):
+        assert step.operation == "source"
+        assert step.source_id == source.source_id
+        assert step.revision_id == source.revision_id
+        assert step.dispatch == "local"
+        assert step.outcome == "failed"
+        assert step.draft_id is None
+        assert not step.attempt_ids
+    client = Client(
+        actor="expert",
+        config=ClientConfiguration(base_dir=tmp_path, model_gateway=fixture_gateway(gateway)),
+    )
+    current = await (await client.get_project(name="maintenance")).get_model(name="work")
+    assert await current.get_discovery_history(run_id=first.id) == original
+    assert tuple(gateway.stages) == calls
+    resumed = await current.resume_discovery(run_id=first.id, idempotency_key="expand-input")
+    assert resumed.discovery_id != first.discovery_id
+    history = await current.get_discovery_history(run_id=first.id)
+    assert not history.outstanding_steps
+    assert completed in history.completed_steps
+    assert all(step in history.completed_steps for step in original.completed_steps)
+    assert {s.alignment_id for s in history.completed_steps if s.operation == "alignment"} == {
+        first.reconciliation_id,
+        resumed.reconciliation_id,
+    }
+    prior, fresh = history.invocations
+    assert prior == original.invocations[0]
+    assert fresh.id != prior.id
+    assert fresh.predecessor_id == prior.id
+    assert fresh.requests[0].attempts[0].trigger == "fresh"
+
+
+@pytest.mark.parametrize("repaired", [True, False])
+async def test_only_the_latest_unfinished_review_is_outstanding(
+    tmp_path: Path, *, repaired: bool
+) -> None:
+    class InvalidReview(_WholeQuestionGateway):
+        @override
+        async def generate(self, *, request: ModelRequest) -> ModelResponse:
+            response = await super().generate(request=request)
+            if request.provider_stage == "schema-compact-repair":
+                return replace(response, output_json="{}")
+            return response
+
+    original = InvalidReview(mode="default")
+    model, sources = await _workspace(path=tmp_path, gateway=original)
+    partial = await model.discover(sources=sources)
+    assert partial.status is RunStatus.PARTIALLY_FAILED
+    previous = await model.get_discovery_history(run_id=partial.id)
+    (first,) = previous.invocations
+    review = first.requests[-1]
+    (failed,) = review.attempts
+    assert failed.outcome == "invalid"
+    assert not failed.uncertain
+    later = _WholeQuestionGateway(mode="default") if repaired else InvalidReview(mode="default")
+    client = Client(
+        actor="expert",
+        config=ClientConfiguration(base_dir=tmp_path, model_gateway=fixture_gateway(later)),
+    )
+    reopened = await (await client.get_project(name="maintenance")).get_model(name="work")
+    result = await reopened.resume_discovery(run_id=partial.id)
+    history = await reopened.get_discovery_history(run_id=result.id)
+    assert original.stages == later.stages == ["schema-compact-draft", "schema-compact-repair"]
+    assert history.invocations[0] == first
+    assert result.status is (RunStatus.NEEDS_REVIEW if repaired else RunStatus.PARTIALLY_FAILED)
+    if repaired:
+        assert not history.outstanding_steps
+    else:
+        (remaining,) = history.outstanding_steps
+        assert remaining.request_id == history.invocations[-1].requests[-1].id
+        assert remaining.invocation_id == history.invocations[-1].id
+    (prior,) = (s for s in history.completed_steps if s.request_id == review.id)
+    assert prior.outcome == "invalid"
+    assert prior.last_attempt_id == failed.id
+    (unresolved,) = previous.outstanding_steps
+    assert unresolved.request_id == review.id
+    assert unresolved.draft_id == partial.discovery_id
+    assert replace(unresolved, completed=True) == prior
+    assert unresolved.dispatch == "observed"
+    assert unresolved.invocation_id == first.id
+    assert unresolved.last_attempt_id == failed.id
+    assert await model.get_discovery_history(run_id=partial.id) == history

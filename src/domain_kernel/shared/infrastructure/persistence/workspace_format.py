@@ -68,7 +68,7 @@ class RecordFamily:
 FAMILIES: Final = (
     RecordFamily(
         name="discovery_run",
-        version=4,
+        version=5,
         table="dk_discovery_run",
         field="content",
         identity="id",
