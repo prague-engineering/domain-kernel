@@ -7,6 +7,7 @@ import json
 import socket
 from dataclasses import replace
 from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from pydantic import TypeAdapter
@@ -495,6 +496,35 @@ async def test_unavailable_local_endpoint_never_changes_provider(
         assert (await journal.generate(request=request)).output_json == "{}"
         assert attempts == [endpoint, endpoint, endpoint]
         assert len(recipient.bodies) == 1
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_litellm_denies_a_completion_that_bypasses_the_transport(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    monkeypatch.setenv("LITELLM_MODE", "PRODUCTION")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    target = dk.InferenceDestination(
+        url="http://127.0.0.1:8080/v1/chat/completions", deployment="openai/freight"
+    )
+    gateway = dk.LiteLLMGateway(
+        api_base="http://127.0.0.1:8080/v1",
+        model=target.deployment,
+        api_key="fixture",
+        access=replace(synthetic_access(destination=target), state_directory=tmp_path),
+    )
+    request = make_request(name="doc", text="Freight.", scope="Scope", arm="checked")
+    attempts = _observe(allowed=(), monkeypatch=monkeypatch)
+    completion = AsyncMock(return_value={"choices": [{"message": {"content": "{}"}}]})
+    with (
+        patch("litellm.acompletion", completion),
+        pytest.raises(dk.DispatchDeniedError, match="Select a verifiable LiteLLM transport"),
+    ):
+        _ = await gateway.generate(request=request)
+    completion.assert_awaited_once()
+    assert attempts == []
 
 
 @pytest.mark.integration

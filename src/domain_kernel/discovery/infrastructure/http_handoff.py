@@ -162,6 +162,9 @@ class BoundTransport(httpx.AsyncBaseTransport):
             )
             call["custom_llm_provider"] = "openai"
             raw = await transport(**call)
+            if not release.released:
+                # Discard a bypassed completion. The gateway rejects it as a pre-dispatch denial.
+                return None
             provider = boundary._provider
             if provider is None:
                 raise DispatchUncertainError(message="Verify the original provider response.")
