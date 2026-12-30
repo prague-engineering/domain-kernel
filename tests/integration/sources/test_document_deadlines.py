@@ -8,6 +8,7 @@ import multiprocessing
 import os
 import tempfile
 import time
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from multiprocessing.connection import wait
 from multiprocessing.process import BaseProcess
@@ -20,10 +21,11 @@ import pytest
 import domain_kernel as dk
 from domain_kernel.configuration import FilesystemReader, Retention
 from domain_kernel.sources.application import deadlines
+from domain_kernel.sources.infrastructure.filesystem_reader import FilesystemSourceReader
 from tests.support.evidence_reader import OfflineResolver
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import AsyncGenerator, Iterator
 
 
 pytestmark = [
@@ -699,6 +701,97 @@ async def test_batch_isolates_failed_parser_preparation(
     assert [source.name for source in (await project.list_sources()).items] == ["following"]
     assert not (tmp_path / "entries").exists()
     assert (await project.ingest_document(document=file)).evidence
+
+
+@pytest.mark.parametrize("file_first", [True, False])
+async def test_cancelled_batch_setup_preserves_commits_and_keyed_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, file_first: bool
+) -> None:
+    processing = dk.InMemoryProcessing(max_concurrent_sources=1)
+    project = await _client(root=tmp_path, processing=processing).create_project(name="orders")
+    file = dk.SourceInput(source=_input(root=tmp_path), name="file", idempotency_key="read")
+    memo = dk.SourceInput(
+        source=dk.Statement(
+            text="Order received",
+            speaker=dk.Person(id=dk.PersonId("clerk"), name="Ava", role="Buyer"),
+            context="Orders",
+            form=dk.StatementForm.QUOTATION,
+            intent=dk.StatementIntent.ASSERTION,
+        ),
+        name="memo",
+        idempotency_key="record",
+    )
+    inputs = [file, memo] if file_first else [memo, file]
+
+    def interrupted(_parser: RecordingParser) -> Never:
+        raise asyncio.CancelledError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(RecordingParser, "parser_version", property(interrupted))
+        with pytest.raises(asyncio.CancelledError):
+            _ = await project.ingest_documents(documents=inputs)
+
+    reopened = await _client(root=tmp_path, processing=processing).get_project(name="orders")
+    prior = (await reopened.list_sources()).items
+    assert [item.name for item in prior] == ([] if file_first else ["memo"])
+    result = await reopened.ingest_documents(documents=inputs)
+    assert [item.input.name for item in result.successes] == [item.name for item in inputs]
+    assert not result.failures
+    if prior:
+        assert await reopened.get_source(name="memo") == prior[0]
+    assert await reopened.ingest_documents(documents=inputs) == result
+    assert len((tmp_path / "entries").read_text().splitlines()) == 1
+
+
+@pytest.mark.parametrize(
+    ("cancel", "legacy"),
+    [("first.md", False), ("second.md", False), ("first.md", True), (None, False)],
+)
+async def test_batch_drains_blocked_readers_before_propagating_cancellation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cancel: str | None, *, legacy: bool
+) -> None:
+    project = await _client(
+        root=tmp_path, processing=dk.InMemoryProcessing(parse_timeout_seconds=None)
+    ).create_project(name="orders")
+    inputs = [
+        dk.SourceInput(source=_input(root=tmp_path, name=f"{name}.md"), name=name)
+        for name in ("first", "second")
+    ]
+    pending: dict[str, asyncio.Future[dk.AcquiredSource]] = {}
+    closed: set[str] = set()
+    ready = asyncio.Event()
+
+    @asynccontextmanager
+    async def hold(
+        _reader: FilesystemSourceReader, *, location: dk.ReaderLocation, **_kwargs: object
+    ) -> AsyncGenerator[dk.AcquiredSource]:
+        pending[location.path] = asyncio.get_running_loop().create_future()
+        if len(pending) == len(inputs):
+            ready.set()
+        try:
+            yield await pending[location.path]
+        finally:
+            await asyncio.sleep(0)
+            closed.add(location.path)
+
+    monkeypatch.setattr(FilesystemSourceReader, "open", hold)
+    task = asyncio.create_task(
+        project.ingest_sources(sources=inputs, max_concurrent_sources=2)
+        if legacy
+        else project.ingest_documents(documents=inputs, max_concurrent_sources=2)
+    )
+    try:
+        async with asyncio.timeout(10):
+            _ = await ready.wait()
+            trigger = task if cancel is None else pending[cancel]
+            assert trigger.cancel()
+            _ = await asyncio.wait((task,))
+            assert task.cancelled()
+            assert closed == {"first.md", "second.md"}
+            assert not (await project.list_sources()).items
+    finally:
+        _ = task.cancel()
+        _ = await asyncio.gather(task, return_exceptions=True)
 
 
 @pytest.mark.parametrize("field", ["parser_id", "parser_version"])

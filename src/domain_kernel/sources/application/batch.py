@@ -206,6 +206,12 @@ class _Job:
     aliases: list[_Selected] = field(default_factory=list)
     result: IngestionSuccess | IngestionFailure | None = None
 
+    def outcome(self) -> IngestionSuccess | IngestionFailure:
+        """Require one outcome for every admitted job on a normal return."""
+        if self.result is None:
+            raise RuntimeError("Source ingestion finished without an item result")
+        return self.result
+
 
 @final
 class SourceBatch:
@@ -484,6 +490,13 @@ class SourceBatch:
                     observed=len(selected),
                 )
             ordered, jobs = SourceBatch._documents(selected=selected)
+        await self._run_jobs(actor=actor, jobs=jobs, parallel=parallel)
+        return BatchIngestionResult(
+            items=tuple(item.outcome() if isinstance(item, _Job) else item for item in ordered),
+        )
+
+    async def _run_jobs(self, *, actor: str, jobs: Sequence[_Job], parallel: int) -> None:
+        """Stop admitting work on cancellation and drain the fixed worker group."""
         queue = deque(jobs)
         item_errors = (
             (*_FILE_ERRORS, RetentionDeniedError)
@@ -507,6 +520,9 @@ class SourceBatch:
                             if item is not acquired
                         ),
                     )
+                except asyncio.CancelledError:
+                    queue.clear()
+                    raise
                 except item_errors as error:
                     job.result = SourceBatch._failure(
                         selection=source_input,
@@ -520,15 +536,12 @@ class SourceBatch:
                     job.result = IngestionSuccess(input=source_input, ingested_source=result)
 
         async with asyncio.TaskGroup() as tasks:
-            for _ in range(min(parallel, len(jobs))):
-                _ = tasks.create_task(worker())
-        return BatchIngestionResult(
-            items=tuple(
-                outcome
-                for item in ordered
-                if (outcome := (item.result if isinstance(item, _Job) else item)) is not None
-            ),
-        )
+            workers = [tasks.create_task(worker()) for _ in range(min(parallel, len(jobs)))]
+            # TaskGroup ignores child cancellation. Surface it inside the group so
+            # even a blocked sibling is cancelled and drained before we return.
+            async for finished in asyncio.as_completed(workers):
+                if finished.cancelled():
+                    finished.result()
 
     @staticmethod
     def _descriptor(*, location: ReaderLocation) -> FileDescriptor:
