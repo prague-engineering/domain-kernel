@@ -189,41 +189,21 @@ class Trace(Artifact):
             json.dumps(self.expected, ensure_ascii=False, separators=(",", ":")).encode()
         )
 
-    def defects(self, *, unverified: tuple[Stage, ...] | None = None) -> tuple[Defect, ...]:
-        """Report changed values once, even when they persist into later stages."""
-        if unverified is None:
-            # A bare row cannot witness the dispatch of a failed SDK edit.
-            unverified = tuple(
-                row.stage
-                for row in self.rows
-                if row.stage in (Stage.REPAIR, Stage.AUTOMATED) and row.state == "failed"
-            )
+    def defects(self, *, unverified: tuple[Stage, ...] = ()) -> tuple[Defect, ...]:
+        """Only observed values can establish a change. Failed attempts retain their rows."""
         active = tuple(row for row in self.rows if row.state != "not applicable")
         values = tuple(
             (row.stage.value, None if row.stage in unverified else _damage(row, self.expected))
             for row in active
         )
         positions = {row.stage.value: i for i, row in enumerate(active)}
-        events = list(losses(stages=values))
-        for index, row in enumerate(active):
-            if row.state == "failed" and row.stage not in unverified:
-                # A failed check is a witnessed failure but never a new semantic baseline.
-                prior = next(
-                    (
-                        r.stage.value
-                        for r in reversed(active[:index])
-                        if r.reading is not None and r.stage not in unverified
-                    ),
-                    None,
-                )
-                events.append((prior, row.stage.value))
         return tuple(
             Defect(
                 after=left,
                 by=right,
                 exact=left is not None and positions[right] == positions[left] + 1,
             )
-            for left, right in sorted(events, key=lambda event: positions[event[1]])
+            for left, right in losses(stages=values)
         )
 
 
@@ -356,12 +336,6 @@ def _outcome(
     return "changed" if reading.value else "omitted"
 
 
-def rank(witnessed: set[tuple[str, str]]) -> tuple[tuple[str, int], ...]:
-    """Count each affected family once per confirmed stage."""
-    counts = Counter(stage for _, stage in witnessed)
-    return tuple(sorted(counts.items(), key=lambda item: (-item[1], item[0])))
-
-
 class Bundle(Artifact):
     """Sealed handoff for #90, #105 and #106. Rereading has no transport."""
 
@@ -379,18 +353,6 @@ class Bundle(Artifact):
         ):
             raise ValueError("Duplicate observation key or mixed provenance")
         return self
-
-    def ranking(self) -> tuple[tuple[str, int], ...]:
-        """Triage by distinct affected families, then stage name. Exclude uncertain causes."""
-        if any(t.key.origin != "synthetic" for t in self.traces):
-            raise ValueError("Use the reconciled study for confirmed rankings")
-        witnessed = {
-            (trace.key.family, loss.by)
-            for trace in self.traces
-            for loss in trace.defects()
-            if loss.exact
-        }
-        return rank(witnessed)
 
     @classmethod
     def replay(cls, *, payload: bytes, expected_digest: str) -> Self:

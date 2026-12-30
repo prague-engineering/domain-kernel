@@ -9,6 +9,7 @@ from typing import Literal, Self
 from pydantic import model_validator
 
 import domain_kernel
+from benchmarks import evaluation
 from benchmarks.diagnostics.archive import Scorecard
 from benchmarks.diagnostics.controls import SUBJECT, controls
 from benchmarks.diagnostics.freight import (
@@ -21,19 +22,25 @@ from benchmarks.diagnostics.freight import (
     PROFILE,
     QUESTION,
     REVIEW,
+    SOURCE,
     TARGETED,
     Mode,
     Result,
     exercise,
 )
+from benchmarks.diagnostics.metrics import Reference, Rubric, checkpoint
 from benchmarks.diagnostics.trace import (
     INVENTORY,
     Arm,
     Artifact,
     Bundle,
     Digest,
+    Stage,
     fingerprint,
 )
+from benchmarks.diagnostics.views import Link, View
+from benchmarks.procurement_data import EvidenceKey, Target
+from domain_kernel import evaluation as ev
 from domain_kernel.discovery.infrastructure.checkpoints import Checkpoints
 
 ASSIGNED: tuple[tuple[Arm, Mode], ...] = (
@@ -181,6 +188,77 @@ def capture(directory: Path) -> str:
     return series.digest()
 
 
+def _freight_evidence(saved: Capture) -> str:
+    """Evaluate the two independently stipulated amount roles on the sealed terminal views."""
+    reference = Reference(
+        targets=tuple(
+            Target(
+                id=role,
+                question=QUESTION.id,
+                kind="concept",
+                meaning=meaning,
+                disposition="required",
+                evidence=(
+                    EvidenceKey(
+                        source="page",
+                        locator='{"cells": "A2:B2", "kind": "cells", "sheet": "csv"}',
+                        quote=meaning,
+                    ),
+                ),
+            )
+            for role, meaning in (value.split("=", 1) for value in EXPECTED)
+        ),
+        answers=EXPECTED,
+    )
+    rubric = Rubric.bind(reference, source=SOURCE)
+    roster = {
+        fingerprint(f"{saved.manifest.digest()}/{i}".encode())[:24]: saved.results[i]
+        for i in range(len(saved.manifest.assignments))
+    }
+
+    def inspect_saved(identity: str) -> evaluation.Evidence:
+        result = roster[identity]
+        values: dict[str, float | None] = {"calls": len(result.work.attempts)}
+        if result.terminal is None:
+            values["assigned.recall"] = rubric.missing(identity)
+        else:
+            view = View.from_blind(result.terminal)
+            stage = Stage.NORMALIZED if result.work.arm == "direct" else Stage.RECONCILED
+            marks = tuple(
+                Link(
+                    question=QUESTION.id,
+                    observable=p.title.lower(),
+                    kind=p.kind,
+                    position=i,
+                    stage=stage,
+                    value=p.meaning,
+                    quote=p.meaning,
+                )
+                for i, p in enumerate(view.proposals, 1)
+            )
+            snap = checkpoint(
+                view, rubric=rubric, links=marks, identity=identity, stage=ev.Stage.PENDING
+            )
+            if snap.unresolved:
+                raise ValueError("Unmapped freight control")
+            values.update(
+                {
+                    "assigned.recall": snap.recall.rate(),
+                    "handoff.precision": snap.precision.rate(),
+                    "handoff.evidence": snap.evidence.rate(),
+                }
+            )
+        return evaluation.Evidence(
+            identity=identity,
+            delivery=result.work.terminal,
+            assessed=result.terminal is not None,
+            measures=tuple((k, v) for k, v in values.items() if v is not None),
+        )
+
+    report = evaluation.evaluate(assigned=tuple(roster), read=inspect_saved)
+    return report.analyses[0].model_dump_json()
+
+
 def replay(directory: Path, pin: str) -> None:
     """Reread sealed bytes. Never open an SDK workspace or dispatch work."""
     data = (directory / "series.json").read_bytes()
@@ -192,6 +270,12 @@ def replay(directory: Path, pin: str) -> None:
         or (directory / "frozen.json").read_bytes() != saved.manifest.model_dump_json().encode()
     ):
         raise ValueError("Changed assignment manifest")
+    if (
+        saved.manifest.assignments != ASSIGNED
+        or saved.manifest.expected != EXPECTED
+        or saved.manifest.source != SOURCE
+    ):
+        raise ValueError("Changed synthetic roster or expectations")
     for name, digest in (
         ("rows", saved.bundle().digest()),
         ("stipulated", saved.manifest.stipulated),
@@ -199,15 +283,8 @@ def replay(directory: Path, pin: str) -> None:
         rows = Bundle.replay(
             payload=(directory / f"{name}.json").read_bytes(), expected_digest=digest
         )
-        _ = sys.stdout.write(
-            f"replayed synthetic {name} {digest} witnessed stages {rows.ranking()}\n"
-        )
-        for i, trace in enumerate(rows.traces):
-            changes = saved.results[i].losses() if name == "rows" else trace.defects()
-            gaps = [row.stage.value for row in trace.rows if row.state == "unobserved"]
-            _ = sys.stdout.write(
-                f"{trace.key.arm} {trace.key.variant} changes {changes} gaps {gaps}\n"
-            )
+        _ = sys.stdout.write(f"replayed synthetic {name} {digest} observables {len(rows.traces)}\n")
+    _ = sys.stdout.write(_freight_evidence(saved) + "\n")
 
 
 def main() -> None:

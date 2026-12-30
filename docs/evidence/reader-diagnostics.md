@@ -15,6 +15,9 @@ reproduction grants. No result here selects a method.
 ## Run the installed reader offline
 
 Prepare a private checkout with Python 3.13 and the locked dependencies.
+Pydantic Evals is a required maintainer dependency. Keep the evaluation
+environment free of telemetry exporters and deny network access.
+The separate installed comparison API belongs to #90.
 From the repository root, use a new directory for each capture. Prepare the
 wheel and environment before denying network access. The commands assume a
 POSIX shell and a checkout with the same SDK content as the pin below.
@@ -47,6 +50,14 @@ SHA-256 at integrated base `8428a58f2ea85988798d412645ae9f08fd40432f` is
 The wheel built for this control had SHA-256
 `25e095a803081fb1a500533c9a67d3cd94924d46c5abe6d8f890892869033786`.
 Requalify changed builds, captures, schemas and prompts before a comparison.
+
+Replay emits the original row digests followed by a Pydantic Evals
+`TableResult` in JSON. Match the opaque IDs in assignment order. A compact
+positive control has two calls and a direct positive control has one.
+Both recover two amounts. The reversal recovers neither. A malformed
+response retains its attempts and delivery status. A measured empty
+proposal and an absent proposal can both have zero assigned recall.
+Only the former supplies an observed inventory.
 
 Read `frozen.json` before `series.json` in each `synthetic.freight.v4` capture. The latter preserves every attempt
 including raw text, the actual serialized SDK request, elapsed nanoseconds,
@@ -133,11 +144,11 @@ checkpoints. Preserve those original bytes and report the limitation.
   separately from reversals of surviving roles. Retain the identity of
   each reversed pair across unrelated omissions and recoveries. With
   repeated values count only demonstrated reversals. Restoring a subset
-  alone adds no defect. Count a failed
-  check as a failure. Carry the last interpretable value across that
-  failure. If a new difference appears after the gap, report the last
-  observed boundary and first known change. Rank exact changes by distinct affected
-  families, breaking ties by stage name. A gap cannot confirm a cause.
+  alone adds no defect. A failed operation records work and cost. It
+  cannot establish semantic damage. Carry the last interpretable value
+  across that failure. If a new difference appears after the gap, report the last
+  observed boundary and first known change. Rank confirmed exact changes by severity,
+  distinct affected families and stage name. A gap cannot confirm a cause.
 
 The separate [stipulated controls](../../benchmarks/diagnostics/controls.py)
 hold the source, expected roles and condition fixed and vary one checkpoint
@@ -303,8 +314,11 @@ then normalize rule references. Withhold an ambiguous reference. An
 empty answer has no link. A contrary mark for the same fact at that
 checkpoint leaves the judgment unresolved. Require coverage in both
 directions, including the first response. Every delivered item needs
-a corresponding mark and every claim needs anchors. Withhold credit when
-coverage is incomplete. Keep attributable signed harm, including a
+a corresponding mark. A verified unsupported assertion with no anchor
+stays in the precision denominator. It contributes no link. With a
+resolvable but irrelevant anchor it contributes one unsupported link.
+Only a separate confirmed consequential judgment adds this veto.
+An absent judgment leaves coverage incomplete. Keep attributable signed harm, including a
 verified omission when a different observable is missing.
 These checks verify presence and identity.
 Independent assessors must still judge the semantic mapping, source
@@ -376,6 +390,17 @@ record in custody. A label match or a model suggestion gives no credit.
 Retain unsupported extras in the emitted count. Leave ambiguous claims
 unresolved. Check required abstentions and count unwarranted ones.
 
+The [SDK projection](../../benchmarks/diagnostics/metrics.py) binds an
+independent #88 case to the frozen register of source revisions, locations
+and literal excerpts. Its line numbers address that index. They cannot
+establish original document offsets or replace source verification.
+#89 measures the pending handoff, reviewed and reopened views separately.
+Keep the first answer and earlier stage checks on their actual trace.
+Record resolution, link support and sufficient claim evidence separately.
+Retain ambiguous identities and the reason for withholding a measurement.
+The negative probe record and ordered consumer answers remain separate
+checks. There is no default consumer threshold in this study.
+
 Seal a `Ledger` with the protocol digest, session receipt, batch identity,
 submissions and independently retained witnesses. Use a fresh external
 attempt ID per SDK send and check actual provider receipts when available.
@@ -388,7 +413,32 @@ unneeded targeted pass stays inapplicable.
 Call `Study.replay(payload=payload, expected_digest=pin)` with the
 custodian's independent ledger seal. It validates canonical bytes and
 calls the same `Study.reconcile` used for initial analysis. It performs
-no dispatch. Use one report per profile and batch.
+no dispatch. Use one report per profile and batch. From an asynchronous
+caller, use `await asyncio.to_thread(study.replay, payload=payload, expected_digest=pin)`.
+
+The [evaluation boundary](../../benchmarks/evaluation.py) creates one
+native case per assigned ID, including unstarted work. It allows one
+evaluation, one case at a time, with task and evaluator retries disabled.
+Only an opaque ID, delivery state, assessment coverage and approved
+measurements reach the framework. A failed task, missing check, invalid
+identity or failed report blocks evaluation. Inspect the assigned and
+affected IDs on `EvaluationError` and preserve the original ledger.
+
+Pass `export=reports.append` to `study.replay` to collect the native
+table as JSON in a private list of strings. Keep each `ProfileReport`
+with its protocol digest, SDK scoring and framework versions. Store the
+sealed ledger and independent digest separately. Without Pydantic Evals,
+read the private record using `Ledger.model_validate_json(payload)` after
+checking its external digest. Reading alone confers no verification.
+
+Full stage counts require the identities of every verified observable
+to equal the frozen scope. A transition requires both endpoints.
+Two equally incomplete sets cannot establish a tie. Confirmed omissions
+remain measurable, even if an unrelated allegation is pending. A
+contradicted failure leaves a gap. A verified failure makes all-trial
+success false even alongside unknown work. Without a failure, missing
+required evidence leaves success unknown. Only a full set of successful
+assignments makes it true.
 
 - Inspect `findings` for each trial, its limitations, raw checkpoint
   numerators and denominators, measured resources, review fixes and

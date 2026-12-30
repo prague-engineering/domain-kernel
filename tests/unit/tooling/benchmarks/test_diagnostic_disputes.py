@@ -195,9 +195,8 @@ def test_failed_repair_requires_the_actual_dispatched_exchange(status: str) -> N
     assert (Stage.REPAIR in result.gaps) == (
         status in {"returned", "resource limit", "retryable denial"}
     )
-    assert any(d.by == "repair" and d.exact for d in result.losses) == (
-        status in {"truncated", "failed"}
-    )
+    assert all(d.by != "repair" for d in result.losses)
+    assert any(r.stage == Stage.REPAIR and r.state == "failed" for r in changed.rows)
     wrong = inspect_trace(
         changed,
         sends={**sends, Stage.REPAIR: sends[Stage.AUTOMATED]},

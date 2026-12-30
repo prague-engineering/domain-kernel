@@ -128,13 +128,13 @@ async def test_observe_first_and_terminal_independently(
     tmp_path: Path, mode: Mode, onset: str, reopened: str
 ) -> None:
     result = await exercise(workspace=tmp_path / mode, arm="open", mode=mode)
-    (loss,) = result.losses()
     if mode in {"rejected", "bad-review"}:
         assert not result.trace.defects()
-        hidden = result.work.model_copy(update={"transport_identities": None})
-        assert not result.model_copy(update={"work": hidden}).losses()
-    assert loss.by == onset
-    assert loss.exact
+        assert result.work.attempts[-1].stage == "whole-graph"
+    else:
+        (loss,) = result.trace.defects()
+        assert loss.by == onset
+        assert loss.exact
     rows = {row.stage: row for row in result.trace.rows}
     assert rows[Stage.RAW].outcome == ("changed" if mode in {"reversed", "conflated"} else "ok")
     assert rows[Stage.RAW].phase == rows[Stage.NORMALIZED].phase == "first"

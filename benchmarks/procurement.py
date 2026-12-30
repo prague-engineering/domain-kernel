@@ -35,10 +35,7 @@ from benchmarks.procurement_data import (
 )
 from benchmarks.procurement_run import (
     ATTEMPTS,
-    PROFILE,
-    TOKENS,
     WORKFLOW_VERSION,
-    partial_pack,
     run_packet,
 )
 from benchmarks.procurement_score import (
@@ -48,7 +45,7 @@ from benchmarks.procurement_score import (
     Outcome,
     Submission,
     digest,
-    scorecard,
+    evaluate_procurement,
     submission_campaign,
 )
 from domain_kernel import DomainKernelError, LiteLLMGateway, ModelRequest, ModelResponse
@@ -57,10 +54,9 @@ from domain_kernel.discovery.application.errors.truncated_response_error import 
 )
 from domain_kernel.discovery.application.protocols.model_gateway import ModelGateway
 from domain_kernel.discovery.domain.policies.schema_discovery_policy import SchemaDiscoveryPolicy
+from domain_kernel.discovery.infrastructure.checkpoints import Checkpoints
 from domain_kernel.shared.domain.codecs.record_codec import RecordCodec
 from domain_kernel.shared.hashing import Hashing
-from examples.notebooks.live_campaign import CAMPAIGN_ACCESS
-from examples.notebooks.live_discovery import official_api_key
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -207,7 +203,6 @@ class Options(argparse.Namespace):
     submission: Path | None = None
     inputs_only: bool = False
     split: Split | None = None
-    backend: Backend = "api"
 
 
 def prepare(*, options: Options) -> None:
@@ -304,7 +299,7 @@ def _ontology(*, root: Path) -> GraderCapture:
 def _options() -> Options:
     parser = argparse.ArgumentParser(prog="python -m benchmarks.procurement")
     sub = parser.add_subparsers(dest="command", required=True)
-    for command in ("prepare", "validate", "run", "smoke", "submit", "score"):
+    for command in ("prepare", "validate", "smoke", "submit", "evaluate"):
         action = sub.add_parser(command)
         _ = action.add_argument("--root", type=Path, default=WORKSPACE)
         if command == "prepare":
@@ -312,16 +307,11 @@ def _options() -> Options:
         if command == "validate":
             _ = action.add_argument("--inputs-only", action="store_true")
             _ = action.add_argument("--split", choices=("development", "locked"))
-        if command in ("run", "smoke", "submit", "score"):
+        if command in ("smoke", "submit", "evaluate"):
             _ = action.add_argument("--output", required=True, type=Path)
         if command == "submit":
             _ = action.add_argument("--submission", required=True, type=Path)
-        if command == "run":
-            _ = action.add_argument(
-                "--split", choices=("development", "locked"), default="development"
-            )
-            _ = action.add_argument("--backend", choices=("api", "codex"), default="api")
-        if command == "score":
+        if command == "evaluate":
             _ = action.add_argument("--judgments", type=Path)
     return parser.parse_args(namespace=Options())
 
@@ -346,89 +336,6 @@ def _failed(*, packet: Packet, arm: RunArm, detail: str, started: float) -> tupl
             update={"arm": "late", "blind": Blind(id=token_hex(12)), "latency_seconds": 0.0}
         ),
     )
-
-
-async def _run(*, options: Options, output: Path) -> None:
-    split = options.split or "development"
-    corpus, _, public_hash, key_hash = _frozen(root=options.root, split=split)
-    ontology = _ontology(root=options.root)
-    pack = partial_pack(ontology=capture_path(root=options.root / "grader", file=ontology.file))
-    provider = MeteredLuna(
-        provider=(
-            CodexProcurementGateway()
-            if options.backend == "codex"
-            else LiteLLMGateway(
-                access=CAMPAIGN_ACCESS,
-                api_key=official_api_key(),
-                reasoning_effort=CODEX_EFFORT,
-                max_output_tokens=TOKENS,
-            )
-        )
-    )
-    profile = CODEX_PROFILE if options.backend == "codex" else PROFILE
-    await asyncio.to_thread(output.mkdir, parents=True, exist_ok=False)
-    await asyncio.to_thread((output / "blind").mkdir)
-    write_json(
-        path=output / "protocol.json",
-        value={
-            "backend": options.backend,
-            "profile": profile,
-            "model": provider.provider.model,
-            "reasoning_effort": CODEX_EFFORT,
-            "provider_output_tokens": TOKENS if options.backend == "api" else None,
-            "stage_attempts": ATTEMPTS,
-            "runner_retries": 0,
-            "review_cap": 128,
-            "workflow": WORKFLOW_VERSION,
-            "ontology": ontology.model_dump(mode="json"),
-            "reference_pack_sha256": pack.pin.content_hash.value,
-        },
-    )
-    index = Campaign(corpus_sha256=public_hash, keys_sha256=key_hash, split=split)
-    write_json(path=output / "private-index.json", value=index)
-    results: list[Outcome] = []
-    for packet in corpus.packets:
-        if packet.split != split:
-            continue
-        for arm in ("open", "direct"):
-            started = monotonic()
-            provider.calls.clear()
-            location = output / "cases" / packet.id / arm
-            try:
-                batch = await run_packet(
-                    packet=packet,
-                    arm=arm,
-                    root=options.root / "public",
-                    provider=provider,
-                    pack=pack,
-                    profile=profile,
-                    workspace=location,
-                )
-            except (DomainKernelError, OSError, ValueError) as exc:
-                batch = _failed(packet=packet, arm=arm, detail=str(exc), started=started)
-            write_json(
-                path=location / "provider-calls.json",
-                value=[call.model_dump(mode="json") for call in provider.calls],
-            )
-            batch = tuple(
-                _costed(
-                    outcome=row,
-                    backend=options.backend,
-                    calls=tuple(
-                        c
-                        for c in provider.calls
-                        if arm != "open" or (c.stage == "schema-mapping") == (row.arm == "late")
-                    ),
-                )
-                for row in batch
-            )
-            results.extend(batch)
-            for outcome in batch:
-                _write_blind(directory=output / "blind", packet=packet, blind=outcome.blind)
-            write_json(
-                path=output / "private-index.json",
-                value=index.model_copy(update={"outcomes": tuple(results)}),
-            )
 
 
 async def _smoke(*, root: Path, output: Path) -> None:
@@ -518,7 +425,7 @@ def _submit(*, root: Path, output: Path, source: Path) -> None:
     write_json(path=output / "private-index.json", value=campaign)
 
 
-def _score(*, options: Options, output: Path) -> None:
+def _evaluate(*, options: Options, output: Path) -> None:
     campaign = Campaign.model_validate_json((output / "private-index.json").read_bytes())
     corpus, keys, public_hash, key_hash = _frozen(root=options.root, split=campaign.split)
     if campaign.corpus_sha256 != public_hash or campaign.keys_sha256 != key_hash:
@@ -528,8 +435,12 @@ def _score(*, options: Options, output: Path) -> None:
         if options.judgments is not None
         else Judgments(packets=())
     )
-    report = scorecard(corpus=corpus, keys=keys, campaign=campaign, judgments=judgments)
-    write_json(path=output / "scorecard.json", value=report)
+    report = evaluate_procurement(corpus=corpus, keys=keys, campaign=campaign, judgments=judgments)
+
+    Checkpoints.write_private(
+        path=output / "evaluation.json",
+        payload=report.analyses[0].model_dump_json(indent=2).encode(),
+    )
 
 
 def main() -> None:
@@ -546,14 +457,12 @@ def main() -> None:
         _ = _ontology(root=options.root)
     elif options.output is None:
         raise ValueError("Select a campaign output directory.")
-    elif options.command == "run":
-        asyncio.run(_run(options=options, output=options.output))
     elif options.command == "smoke":
         asyncio.run(_smoke(root=options.root, output=options.output))
     elif options.command == "submit" and options.submission is not None:
         _submit(root=options.root, output=options.output, source=options.submission)
-    elif options.command == "score":
-        _score(options=options, output=options.output)
+    elif options.command == "evaluate":
+        _evaluate(options=options, output=options.output)
 
 
 if __name__ == "__main__":

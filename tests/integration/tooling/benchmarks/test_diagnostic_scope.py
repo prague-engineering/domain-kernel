@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import replace
 from datetime import date
@@ -369,7 +370,9 @@ async def test_failed_edit_rebuild_keeps_the_actual_incomplete_handoff(
     )
     assert not proof.complete
     assert [p.meaning for p in original.proposals] == ["Freight estimate USD 80"]
-    check_freight_veto(study=study, work=work, original=original, proof=proof)
+    await asyncio.to_thread(
+        check_freight_veto, study=study, work=work, original=original, proof=proof
+    )
     assert [p.meaning for p in proof.terminal.proposals] == ["Freight estimate USD 80"]
     assert not work.binding_issues(
         expected=work.conditions,

@@ -5,8 +5,8 @@ from datetime import date
 from pathlib import Path
 
 import pytest
-from pydantic import TypeAdapter
 
+from benchmarks.evaluation import EvaluationError
 from benchmarks.procurement import MeteredLuna
 from benchmarks.procurement_data import (
     Corpus,
@@ -38,11 +38,10 @@ from benchmarks.procurement_score import (
     Submission,
     SubmittedPacket,
     digest,
+    evaluate_procurement,
     fixture_passes,
-    scorecard,
     select_review,
     submission_campaign,
-    tally,
 )
 from domain_kernel import LangGraphDiscoveryGateway, LiteLLMGateway
 from tests.support.inference import fixture_gateway
@@ -82,39 +81,35 @@ def test_grade_keeps_valid_extensions_and_counts_unrecovered_targets() -> None:
     )
     required = {"required-1", "required-2"}
     proposals = {"p1", "p2", "p3"}
-    measured = tally(review=review, proposals=proposals, required=required)
-    assert measured["correct"] == measured["required"] == len(required)
-    assert measured["recovered"] == 1
-    assert measured["proposals"] == len(proposals)
+    review.verify_proposals(proposals=proposals, required=required)
+    assert [g.credited for g in review.grades] == [True, True, False]
+    assert required - {g.target for g in review.grades} == {"required-2"}
+    match = review.grades[0]
+    assert not match.model_copy(update={"unsupported_bound": True}).credited
+    assert not match.model_copy(update={"lost_critical_condition": True}).credited
 
 
 def test_grade_rejects_multi_credit() -> None:
+    review = Review(
+        reviewer="reviewer-a",
+        grades=(
+            Grade(proposal="p1", verdict="match", target="required-1"),
+            Grade(proposal="p2", verdict="match", target="required-1"),
+        ),
+    )
     with pytest.raises(ValueError, match="one-to-one"):
-        _ = tally(
-            review=Review(
-                reviewer="reviewer-a",
-                grades=(
-                    Grade(proposal="p1", verdict="match", target="required-1"),
-                    Grade(proposal="p2", verdict="match", target="required-1"),
-                ),
-            ),
-            proposals={"p1", "p2"},
-            required={"required-1"},
-        )
+        review.verify_proposals(proposals={"p1", "p2"}, required={"required-1"})
 
 
 def test_keyed_optional_extension_earns_precision_credit_only() -> None:
-    counts = tally(
-        review=Review(
-            reviewer="reviewer-a",
-            grades=(Grade(proposal="extra", verdict="extension", target="optional-meaning"),),
-        ),
-        proposals={"extra"},
-        required={"required-meaning"},
-        optional=frozenset({"optional-meaning"}),
+    grade = Grade(proposal="extra", verdict="extension", target="optional-meaning")
+    review = Review(reviewer="reviewer-a", grades=(grade,))
+    required = {"required-meaning"}
+    review.verify_proposals(
+        proposals={"extra"}, required=required, optional=frozenset({"optional-meaning"})
     )
-    assert counts["correct"] == 1
-    assert counts["recovered"] == 0
+    assert grade.credited
+    assert grade.target not in required
 
 
 def test_offline_cli_has_no_network_requirement(tmp_path: Path) -> None:
@@ -224,7 +219,7 @@ def _award_packet() -> Packet:
 
 def _clarification_score(
     *, blind: Blind, review: Review, expected: tuple[str, ...]
-) -> dict[str, object]:
+) -> dict[str, float]:
     packet = _award_packet()
     key = PacketKey(
         packet=packet.id,
@@ -248,7 +243,7 @@ def _clarification_score(
         local_sha256=digest(blind=blind),
         latency_seconds=1.0,
     )
-    report = scorecard(
+    report = evaluate_procurement(
         corpus=Corpus(packets=(packet,)),
         keys=KeySet(corpus_sha256="public", packets=(key,)),
         campaign=Campaign(
@@ -264,8 +259,12 @@ def _clarification_score(
             )
         ),
     )
-    arms = TypeAdapter(dict[str, dict[str, object]]).validate_python(report["arms"])
-    return arms["direct"]
+    arms = ("open", "late", "guided", "direct", "default-cap")
+    assert len(report.cases) == len(arms)
+    graded = [c.output for c in report.cases if c.output.assessed]
+    assert len(graded) == 1
+    assert sum(c.output.delivery == "absent" for c in report.cases) == len(arms) - 1
+    return dict(graded[0].measures)
 
 
 def test_clarification_score_penalizes_unnecessary_and_duplicate_questions() -> None:
@@ -287,26 +286,18 @@ def test_clarification_score_penalizes_unnecessary_and_duplicate_questions() -> 
         ),
     )
     score = _clarification_score(blind=blind, review=review, expected=("closure", "authority"))
-    assert score["precision"] == 0.0
-    assert score["clarifications"] == {
-        "emitted": 3,
-        "matched": 1,
-        "extensions": 0,
-        "unnecessary": 1,
-        "duplicates": 1,
-        "expected": 2,
-        "missed": 1,
-        "precision": 1 / 3,
-        "recall": 0.5,
-        "f1": 0.4,
-    }
-    assert score["joint"] == {"precision": 1 / 3, "recall": 0.5, "f1": 0.4}
+    assert score["proposals"] == 0
+    assert score["emitted_clarifications"] == len(blind.clarifications)
+    assert score["expected_clarifications"] == len(("closure", "authority"))
+    assert score["clarification_match"] == 1
+    assert score["clarification_duplicate"] == 1
+    assert score["clarification_unnecessary"] == 1
 
 
 def test_missing_clarification_judgment_cannot_hide_an_extra_question() -> None:
     blind = Blind(id="case", clarifications=("Who is the buyer?",))
     review = Review(reviewer="a", grades=())
-    with pytest.raises(ValueError, match="Every emitted clarification"):
+    with pytest.raises(EvaluationError, match="task failed"):
         _ = _clarification_score(blind=blind, review=review, expected=())
 
 
@@ -363,7 +354,7 @@ def test_external_graph_without_review_can_be_scored_on_the_same_key() -> None:
             Grade(proposal="a2", verdict="unsupported"),
         ),
     )
-    report = scorecard(
+    report = evaluate_procurement(
         corpus=corpus,
         keys=KeySet(corpus_sha256="public", packets=(key,)),
         campaign=campaign,
@@ -377,16 +368,14 @@ def test_external_graph_without_review_can_be_scored_on_the_same_key() -> None:
             )
         ),
     )
-    arms = TypeAdapter(dict[str, dict[str, object]]).validate_python(report["arms"])
-    assert set(arms) == {"external"}
-    score = arms["external"]
-    half_credit = 0.5
-    assert score["missing_packets"] == []
-    assert score["precision"] == half_credit
-    assert score["recall"] == 1.0
-    assert score["joint"] == {"precision": half_credit, "recall": half_credit, "f1": half_credit}
-    clarifications = TypeAdapter(dict[str, object]).validate_python(score["clarifications"])
-    assert clarifications["missed"] == 1
+    (case,) = report.cases
+    assert case.output.assessed
+    assert case.output.delivery == "complete"
+    score = dict(case.output.measures)
+    assert score["required"] == score["recovered"] == score["correct"] == 1
+    assert score["proposals"] == len(view.proposals)
+    assert score["expected_clarifications"] == 1
+    assert score["emitted_clarifications"] == 0
 
 
 @pytest.mark.parametrize(("bound", "passes"), [(1, True), (0, False)])

@@ -1,0 +1,119 @@
+"""Contract checks at the actual Pydantic Evals boundary, without any model or reader."""
+
+from dataclasses import replace
+from typing import Never
+
+import pytest
+from pydantic_evals.evaluators import EvaluatorContext, ReportEvaluatorContext
+from pydantic_evals.reporting import TableResult
+
+from benchmarks.evaluation import EvaluationError, Evidence, Inventory, Measurements, evaluate
+
+ASSIGNED = ("1" * 24, "2" * 24, "3" * 24)
+PRIVATE = "private-witness-quote"
+
+
+def _saved(identity: str) -> Evidence:
+    return Evidence(
+        identity=identity,
+        delivery="failed" if identity == ASSIGNED[0] else "absent",
+        assessed=False,
+        measures=(("calls", 1.0),) if identity == ASSIGNED[0] else (),
+    )
+
+
+def test_native_dataset_keeps_execution_failures_in_the_frozen_roster() -> None:
+    report = evaluate(assigned=ASSIGNED, read=_saved)
+    assert not report.failures
+    assert tuple(c.inputs for c in report.cases) == ASSIGNED
+    assert tuple(c.output for c in report.cases) == tuple(map(_saved, ASSIGNED))
+    (table,) = report.analyses
+    assert isinstance(table, TableResult)
+    assert table.rows == [
+        [ASSIGNED[0], "failed", False, 1],
+        [ASSIGNED[1], "absent", False, None],
+        [ASSIGNED[2], "absent", False, None],
+    ]
+    assert "Pydantic Evals" in table.title
+    assert "evaluation.report.v1" in table.title
+
+
+def _damage(ctx: ReportEvaluatorContext[str, Evidence, None], failure: str) -> None:
+    cases = ctx.report.cases
+    if failure == "report":
+        raise ValueError(PRIVATE)
+    if failure == "missing":
+        _ = cases.pop()
+    if failure == "check":
+        cases[0].scores.clear()
+    if failure == "duplicate":
+        cases[1] = cases[0]
+    if failure == "foreign":
+        cases[0].inputs = PRIVATE
+    if failure == "altered":
+        cases[0].output = replace(cases[0].output, identity=ASSIGNED[2])
+
+
+@pytest.mark.parametrize(
+    "failure",
+    ["task", "evaluator", "report", "check", "missing", "duplicate", "altered", "foreign"],
+)
+def test_failed_framework_cannot_pass_or_reenter_capture(
+    failure: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    visits: list[str] = []
+    calls: list[str] = []
+
+    def damaged(identity: str) -> Evidence:
+        visits.append(identity)
+        if failure == "task" and identity == ASSIGNED[1]:
+            raise RuntimeError(PRIVATE)
+        return _saved(identity)
+
+    def rejected(_self: Measurements, ctx: EvaluatorContext[str, Evidence, None]) -> Never:
+        calls.append(ctx.inputs)
+        raise RuntimeError(PRIVATE)
+
+    inventory = Inventory.evaluate
+
+    def corrupt(self: Inventory, ctx: ReportEvaluatorContext[str, Evidence, None]) -> TableResult:
+        _damage(ctx, failure)
+        return inventory(self, ctx)
+
+    if failure == "evaluator":
+        monkeypatch.setattr(Measurements, "evaluate", rejected)
+    monkeypatch.setattr(Inventory, "evaluate", corrupt)
+    with pytest.raises(EvaluationError) as caught:
+        _ = evaluate(assigned=ASSIGNED, read=damaged)
+    assert tuple(visits) == ASSIGNED
+    if failure == "evaluator":
+        assert tuple(calls) == ASSIGNED
+    assert caught.value.assigned == ASSIGNED
+    if failure == "task":
+        assert caught.value.affected == (ASSIGNED[1],)
+    assert PRIVATE not in str(caught.value) + repr(capsys.readouterr())
+
+
+def test_no_arbitrary_case_names_or_duplicate_inputs() -> None:
+    for inventory in ((PRIVATE,), (*ASSIGNED, ASSIGNED[0])):
+        with pytest.raises(EvaluationError):
+            _ = evaluate(assigned=inventory, read=_saved)
+
+
+def test_join_uses_opaque_identity_even_if_cases_finish_out_of_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    inventory = Inventory.evaluate
+
+    def reversed_results(
+        self: Inventory, ctx: ReportEvaluatorContext[str, Evidence, None]
+    ) -> TableResult:
+        ctx.report.cases.reverse()
+        return inventory(self, ctx)
+
+    monkeypatch.setattr(Inventory, "evaluate", reversed_results)
+    report = evaluate(assigned=ASSIGNED, read=_saved)
+    assert tuple(c.name for c in report.cases) == ASSIGNED
+    (table,) = report.analyses
+    assert isinstance(table, TableResult)
+    assert tuple(r[0] for r in table.rows) == ASSIGNED

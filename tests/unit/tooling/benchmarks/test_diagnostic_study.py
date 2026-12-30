@@ -214,7 +214,9 @@ def test_corrupt_fresh_record_cannot_grant_credit_or_misattribute_veto(defect: s
         row = original.model_copy(update={"work": w.model_copy(update={"arm": "direct"})})
     fresh = Submission.model_validate_json(_regrade(row).model_dump_json())
     report = study.reconcile((fresh,), witnesses=(observed_witness(study, fresh),))[0]
-    assert report.compact.all_successful is None
+    # Invalid telemetry cannot clear a separately checked required omission.
+    expected = False if defect in ("duration", "elapsed") else None
+    assert report.compact.all_successful is expected
     assert not report.compact.vetoed
     assert not report.compact.usable
     assert report.findings[0].limitations

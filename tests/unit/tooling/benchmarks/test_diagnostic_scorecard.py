@@ -1,14 +1,16 @@
 """Hand-counted synthetic observables. A proposal label alone earns no credit."""
 
 import pytest
+from pydantic_evals.reporting import TableResult
 
-from benchmarks.diagnostics.metrics import Reference, score_view
-from benchmarks.diagnostics.study import Submission
+from benchmarks.diagnostics.metrics import Reference, Rubric, Snapshot, checkpoint
+from benchmarks.diagnostics.study import Ledger, Submission
 from benchmarks.diagnostics.trace import Stage, Trace
 from benchmarks.diagnostics.views import Link, View
 from benchmarks.procurement_data import EvidenceKey, Target
 from benchmarks.procurement_run import DirectDraft
 from benchmarks.procurement_score import Anchor, Proposal
+from domain_kernel import evaluation as ev
 from tests.support import diagnostic_records
 from tests.support.diagnostic import PIN
 from tests.support.diagnostic_records import (
@@ -46,9 +48,19 @@ LINK = Link(
 )
 
 
+def _pending(view: View, *, reference: Reference, links: tuple[Link, ...], source: str) -> Snapshot:
+    return checkpoint(
+        view,
+        links=links,
+        rubric=Rubric.bind(reference, source=source),
+        identity="synthetic",
+        stage=ev.Stage.PENDING,
+    )
+
+
 def test_supported_alternative_extra_claim_and_wrong_citation() -> None:
     view = View(proposals=(VALID, EXTRA), clarifications=())
-    stats = score_view(view, reference=KEY, links=(LINK,), source=PIN)
+    stats = _pending(view, reference=KEY, links=(LINK,), source=PIN)
     assert stats.recall.rate() == 1
     assert stats.precision.rate() == 1 / 2
     assert stats.evidence.rate() == 1 / 2
@@ -60,7 +72,7 @@ def test_supported_alternative_extra_claim_and_wrong_citation() -> None:
         ANCHOR.model_copy(update={"quote": "fee"}),
     ):
         bad = VALID.model_copy(update={"evidence": (anchor,)})
-        invalid = score_view(
+        invalid = _pending(
             View(proposals=(bad,), clarifications=()), reference=KEY, links=(LINK,), source=PIN
         )
         assert invalid.evidence.rate() == 0
@@ -69,13 +81,13 @@ def test_supported_alternative_extra_claim_and_wrong_citation() -> None:
 
 
 def test_absent_and_ambiguous_never_get_free_credit() -> None:
-    empty = score_view(View(proposals=(), clarifications=()), reference=KEY, links=(), source=PIN)
+    empty = _pending(View(proposals=(), clarifications=()), reference=KEY, links=(), source=PIN)
     assert empty.precision.rate() is None
     assert empty.evidence.rate() is None
     assert empty.recall.rate() == 0
     assert not empty.successful()
     ambiguous = VALID.model_copy(update={"meaning": "95 could be a quote or a bill"})
-    result = score_view(
+    result = _pending(
         View(proposals=(ambiguous,), clarifications=()),
         reference=KEY,
         links=(LINK.model_copy(update={"quote": ambiguous.meaning}),),
@@ -99,10 +111,10 @@ def test_wrong_or_missing_counterevidence_cannot_be_a_correct_abstention() -> No
             "quote": "which payer?",
         }
     )
-    result = score_view(view, reference=expected, links=(LINK, question), source=PIN)
+    result = _pending(view, reference=expected, links=(LINK, question), source=PIN)
     assert result.abstention.rate() == 1
     assert result.successful()
-    other = score_view(view, reference=KEY, links=(LINK,), source=PIN)
+    other = _pending(view, reference=KEY, links=(LINK,), source=PIN)
     assert other.unwarranted == 1
     assert not other.successful()
 
@@ -144,9 +156,9 @@ def test_a_novel_paraphrase_needs_a_separate_source_backed_equivalence_record() 
     proposal = VALID.model_copy(update={"meaning": "the bill totals 95"})
     view = View(proposals=(proposal,), clarifications=())
     raw = LINK.model_copy(update={"quote": proposal.meaning})
-    assert not score_view(view, reference=KEY, source=PIN, links=(raw,)).successful()
+    assert not _pending(view, reference=KEY, source=PIN, links=(raw,)).successful()
     checked = raw.model_copy(update={"equivalence_basis": PIN})
-    assert score_view(view, reference=KEY, source=PIN, links=(checked,)).successful()
+    assert _pending(view, reference=KEY, source=PIN, links=(checked,)).successful()
 
 
 def _reference() -> Reference:
@@ -400,7 +412,11 @@ def test_assess_the_emissions_and_the_dispute_separately(variant: str) -> None:
 
 
 @pytest.mark.parametrize("index", [0, 1], ids=["compact", "direct"])
-def test_verified_extra_with_an_unrelated_citation_stays_in_both_denominators(index: int) -> None:
+@pytest.mark.parametrize("consequential", [False, True])
+@pytest.mark.parametrize("cited", [False, True])
+def test_verified_extra_is_an_error_even_when_uncited(
+    index: int, *, consequential: bool, cited: bool
+) -> None:
     key = _reference()
     study = simulated_study(reference=key)
     task = study.plan.tasks[index]
@@ -412,6 +428,21 @@ def test_verified_extra_with_an_unrelated_citation_stays_in_both_denominators(in
         script.setattr(diagnostic_records, "FACTS", {**FACTS, "unexpected fee": fee})
         emitted = simulated_submission(task, index + 1)
         host = observed_witness(study, emitted)
+    if not cited:
+        proof = host.reconstruction
+        assert proof
+        a, b, extra = proof.terminal.proposals
+        terminal = proof.terminal.model_copy(
+            update={"proposals": (a, b, extra.model_copy(update={"evidence": ()}))}
+        )
+        host = host.model_copy(
+            update={"reconstruction": proof.model_copy(update={"terminal": terminal})}
+        )
+        emitted = emitted.model_copy(
+            update={
+                "outputs": emitted.outputs.model_copy(update={"handoff": View.from_blind(terminal)})
+            }
+        )
     holiday, note = emitted.traces
     values = ("record the date", fee)
     stages = (
@@ -424,7 +455,7 @@ def test_verified_extra_with_an_unrelated_citation_stays_in_both_denominators(in
         Stage.RECONCILED,
     )
     harm = original.initial[0].assessment.model_copy(
-        update={"unsupported": ("minor note",), "unsupported_consequential": True}
+        update={"unsupported": ("minor note",), "unsupported_consequential": consequential}
     )
     row = _reseal(
         emitted.model_copy(
@@ -466,12 +497,23 @@ def test_verified_extra_with_an_unrelated_citation_stays_in_both_denominators(in
     assert finding.delivery.grade == harm
     assert finding.handoff_success is False
     assert (score.precision.hits, score.precision.total) == (2, 3)
-    assert (score.evidence.hits, score.evidence.total) == (2, 3)
+    assert (score.evidence.hits, score.evidence.total) == (2, 2 + int(cited))
     assert (score.recall.hits, score.recall.total) == (2, 2)
-    assert finding.metrics["critical_changes"] == 1
+    assert finding.metrics["critical_changes"] == int(consequential)
     assert finding.checkpoints["reviewed"].successful()
     assert finding.checkpoints["reopened"].successful()
-    assert (report.direct if index else report.compact).vetoed == (row.blind_id,)
+    arm = report.direct if index else report.compact
+    assert arm.vetoed == ((row.blind_id,) if consequential else ())
+    assert not arm.missing
+    assert arm.all_successful is False
+
+    unchecked = host.model_copy(update={"checked": None})
+    incomplete = study.reconcile((row,), witnesses=(unchecked,))[0]
+    unknown = incomplete.direct if index else incomplete.compact
+    assert unknown.all_successful is None
+    assert unknown.missing == (row.blind_id,)
+    assert incomplete.findings[index].completed
+    assert incomplete.findings[index].delivery.grade is None
 
 
 @pytest.mark.parametrize("index", [0, 1], ids=["compact", "direct"])
@@ -515,3 +557,196 @@ def test_disputed_review_loss_preserves_the_independent_holiday_loss_and_pair(in
     assert difference["reviewed.recovered"] is None
     assert difference["reopened.recall"] is None
     assert (report.direct if index else report.compact).vetoed == (rows[index].blind_id,)
+
+
+@pytest.mark.parametrize("partial", [(0,), (1,), (0, 1)])
+def test_full_pair_needs_both_frozen_subject_sets(partial: tuple[int, ...]) -> None:
+    key = _reference()
+    study = simulated_study(reference=key)
+    rows = [
+        simulated_submission(t, i, missing="holiday exception")
+        for i, t in enumerate(study.plan.tasks[:2], 1)
+    ]
+    hosts = [observed_witness(study, r).model_copy(update={"answers": key.answers}) for r in rows]
+    for i in partial:
+        row = _reseal(rows[i].model_copy(update={"traces": rows[i].traces[:1]}))
+        rows[i] = row
+        hosts[i] = hosts[i].model_copy(
+            update={"submission": row.digest(), "packet": row.output_digest}
+        )
+    report = study.reconcile(tuple(rows), witnesses=tuple(hosts))[0]
+    diff = report.pairs()[0].difference
+    assert diff["calls"] == -1
+    assert report.compact.vetoed
+    assert report.direct.vetoed
+    for stage in ("raw", "reviewed", "reopened"):
+        assert diff[stage + ".recovered"] is None
+    for i in partial:
+        assert "minor note" in " ".join(report.findings[i].limitations)
+
+
+@pytest.mark.parametrize("index", [0, 1])
+@pytest.mark.parametrize("stage", [Stage.REVIEWED, Stage.REOPENED])
+def test_failure_claim_conflicting_with_retained_output(index: int, stage: Stage) -> None:
+    key = _reference()
+    study = simulated_study(reference=key)
+    rows = [simulated_submission(t, i) for i, t in enumerate(study.plan.tasks[:2], 1)]
+    hosts = [observed_witness(study, r).model_copy(update={"answers": key.answers}) for r in rows]
+    first, other = rows[index].traces
+    changed = Trace.collect(
+        key=first.key,
+        expected=first.expected,
+        grounded_gap=first.grounded_gap,
+        readings={
+            r.stage: r.reading.model_copy(update={"value": (), "failure": "alleged failure"})
+            if r.stage == stage
+            else r.reading
+            for r in first.rows
+            if r.reading
+        },
+    )
+    row = _reseal(rows[index].model_copy(update={"traces": (changed, other)}))
+    rows[index] = row
+    hosts[index] = hosts[index].model_copy(
+        update={"submission": row.digest(), "packet": row.output_digest}
+    )
+    report = study.reconcile(tuple(rows), witnesses=tuple(hosts))[0]
+    assert not report.ranking()
+    assert stage in report.findings[index].diagnostics[0].gaps
+    assert report.pairs()[0].difference[f"{stage}.recovered"] is None
+    assert report.pairs()[0].difference["handoff.recall"] == 0
+
+
+@pytest.mark.parametrize("index", [0, 1])
+def test_unscoped_critical_dispute_preserves_settled_omission(index: int) -> None:
+    key = _reference()
+    study = simulated_study(reference=key)
+    row = simulated_submission(study.plan.tasks[index], index + 1, missing="holiday exception")
+    host = observed_witness(study, row)
+    first, second = row.initial
+    challenge = second.assessment.model_copy(update={"critical": ("false payer",)})
+    row = _reseal(
+        row.model_copy(
+            update={"initial": (first, second.model_copy(update={"assessment": challenge}))}
+        )
+    )
+    host = host.model_copy(
+        update={"answers": key.answers, "submission": row.digest(), "packet": row.output_digest}
+    )
+    report = study.reconcile((row,), witnesses=(host,))[0]
+    finding = report.findings[index]
+    assert (report.direct if index else report.compact).vetoed == (row.blind_id,)
+    assert report.ranking()
+    assert finding.diagnostics[0].confirmed
+    assert finding.metrics["handoff.recall"] == 1 / 2
+    assert finding.delivery.grade is None
+
+
+def test_equal_size_disjoint_and_restored_subject_sets() -> None:
+    key = _reference()
+    study = simulated_study(reference=key)
+    rows = tuple(simulated_submission(task, i) for i, task in enumerate(study.plan.tasks[:2], 1))
+    hosts = tuple(
+        observed_witness(study, r).model_copy(update={"answers": key.answers}) for r in rows
+    )
+    partial = tuple(
+        _reseal(r.model_copy(update={"traces": (r.traces[i],)})) for i, r in enumerate(rows)
+    )
+    receipts = tuple(
+        h.model_copy(update={"submission": r.digest(), "packet": r.output_digest})
+        for h, r in zip(hosts, partial, strict=True)
+    )
+    pair = study.reconcile(partial, witnesses=receipts)[0].pairs()[0].difference
+    assert pair["calls"] == -1
+    assert pair["raw.recovered"] is pair["reviewed.recovered"] is pair["reopened.recovered"] is None
+    restored = study.reconcile(rows, witnesses=hosts)[0].pairs()[0].difference
+    assert (
+        restored["raw.recovered"]
+        == restored["reviewed.recovered"]
+        == restored["reopened.recovered"]
+        == 0
+    )
+    assert restored["calls"] == -1
+
+
+def test_sealed_replay_keeps_private_data_out_of_native_table_and_exports() -> None:
+    key = _reference()
+    study = simulated_study(reference=key)
+    row = simulated_submission(study.plan.tasks[0], 1, missing="holiday exception")
+    host = observed_witness(study, row).model_copy(update={"answers": key.answers})
+    ledger = Ledger(
+        plan=study.plan.digest(),
+        grant=study.authority.m11_receipt,
+        reproduction=False,
+        submissions=(row,),
+        witnesses=(host,),
+    )
+    payload = ledger.model_dump_json().encode()
+    exported: list[str] = []
+    hosted, local = study.replay(
+        payload=payload, expected_digest=ledger.digest(), export=exported.append
+    )
+    (native,) = exported
+    table = TableResult.model_validate_json(native)
+    assert tuple(r[0] for r in table.rows) == tuple(t.blind_id for t in study.plan.tasks)
+    assert all(
+        value not in native
+        for value in ("Friday", "minor note", "holiday exception", "defer", row.work.reason)
+    )
+    assert table.rows[0][table.columns.index("handoff.recall")] == 1 / 2
+    assert table.rows[0][table.columns.index("veto")] == 1
+    assert table.rows[1][table.columns.index("assigned.recall")] == 0
+    assert table.rows[1][table.columns.index("handoff.recall")] is None
+    assert hosted.findings[0].checkpoints["handoff"].stage == ev.Stage.PENDING
+    assert hosted.findings[0].checkpoints["reviewed"].stage == ev.Stage.REVIEWED
+    assert hosted.findings[0].checkpoints["reopened"].stage == ev.Stage.REOPENED
+    assert hosted.framework in table.title
+    assert hosted.scoring_version in table.title
+    assert hosted.compact.all_successful is False
+    assert local.direct.all_successful is None
+    assert hosted.ranking() == (("raw", 1),)
+    assert Ledger.model_validate_json(payload) == ledger
+    assert payload == ledger.model_dump_json().encode()
+
+
+@pytest.mark.parametrize("index", [0, 1])
+def test_unsettled_handoff_does_not_remove_checked_corrections(index: int) -> None:
+    key = _reference()
+    study = simulated_study(reference=key)
+    row = simulated_submission(study.plan.tasks[index], index + 1, missing="holiday exception")
+    host = observed_witness(study, row)
+    first, second = row.initial
+    second = second.model_copy(
+        update={"assessment": second.assessment.model_copy(update={"omitted": ()})}
+    )
+    row = _reseal(row.model_copy(update={"initial": (first, second)}))
+    host = host.model_copy(
+        update={"submission": row.digest(), "packet": row.output_digest, "answers": key.answers}
+    )
+    report = study.reconcile((row,), witnesses=(host,))[0]
+    finding = report.findings[index]
+    assert not report.ranking()
+    assert finding.metrics["raw.recovered"] is None
+    assert "handoff" not in finding.checkpoints
+    assert finding.metrics["reviewed.recall"] == finding.metrics["reopened.recall"] == 1
+    assert finding.delivery.outcome is None
+
+
+def test_a_missing_reading_does_not_unverify_the_actual_sends() -> None:
+    key = _reference()
+    study = simulated_study(reference=key)
+    a, b = (simulated_submission(t, i) for i, t in enumerate(study.plan.tasks[:2], 1))
+    first, other = a.traces
+    host = observed_witness(study, a)
+    a = _reseal(a.model_copy(update={"traces": (_change(first, (Stage.RAW,), None), other)}))
+    hosts = (
+        host.model_copy(
+            update={"submission": a.digest(), "packet": a.output_digest, "answers": key.answers}
+        ),
+        observed_witness(study, b).model_copy(update={"answers": key.answers}),
+    )
+    report = study.reconcile((a, b), witnesses=hosts)[0]
+    diff = report.pairs()[0].difference
+    assert diff["raw.recovered"] is None
+    assert diff["calls"] == -1
+    assert diff["reviewed.recovered"] == 0

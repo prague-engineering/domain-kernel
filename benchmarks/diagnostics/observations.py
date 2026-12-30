@@ -25,7 +25,11 @@ class Diagnostic(Artifact):
     gaps: tuple[Stage, ...]
     losses: tuple[Defect, ...]
     confirmed: bool
+    question: Text
     observable: Text
+    verified: tuple[Stage, ...] = ()
+    conflicts: tuple[Stage, ...] = ()
+    omitted: bool = False
     severity: Literal["critical", "major", "minor"]
 
     def reconcile(
@@ -34,11 +38,12 @@ class Diagnostic(Artifact):
         """Remove unsupported endpoints before calculating exact or bounded losses."""
         gaps = tuple(stage for stage in Stage if stage in unsupported or stage in self.gaps)
         losses = trace.defects(unverified=gaps) if unsupported else self.losses
-        if not confirmed:
-            losses = tuple(loss.model_copy(update={"exact": False}) for loss in losses)
         return self.model_copy(
             update={
                 "gaps": gaps,
+                "verified": tuple(
+                    r.stage for r in trace.rows if r.state == "observed" and r.stage not in gaps
+                ),
                 "losses": losses,
                 "confirmed": confirmed,
                 "severity": "critical" if confirmed and critical else "major",
@@ -141,6 +146,7 @@ def inspect_trace(
             gaps.append(row.stage)
     return Diagnostic(
         trace=trace.digest(),
+        question=trace.key.question,
         observable=trace.key.observable,
         confirmed=False,
         severity="major",

@@ -3,14 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, Self
+from typing import Literal, Self
 
 from pydantic import NonNegativeInt, PositiveInt, model_validator
 
 from benchmarks.diagnostics.trace import Artifact, BlindId, Digest, Text
-
-if TYPE_CHECKING:
-    from benchmarks.diagnostics.protocol import Rule
 
 type Item = tuple[Text, Text]
 
@@ -81,15 +78,6 @@ class Assessment(Artifact):
             and ("unsupported_consequential", "*") not in disputed,
         )
 
-    def veto(self, rule: Rule) -> bool:
-        """A confirmed critical error is disqualifying even after a later correction."""
-        return bool(
-            self.critical
-            or self.integrity_regression
-            or self.unsupported_consequential
-            or set(self.omitted).intersection(rule.critical_omissions)
-        )
-
 
 class Vote(Artifact):
     """Private initial record or reasoned adjudication, tied to the blind submission."""
@@ -113,14 +101,6 @@ class Review:
     confirmed: Assessment
     pending: frozenset[Item]
     invalid_resolution: bool
-
-    def settled(self, observable: str, roster: frozenset[str]) -> bool:
-        """A category such as reversal is not an observable identifier."""
-        return all(
-            field == "reviewed_gaps"
-            or (field != "critical" and name in roster and name != observable)
-            for field, name in self.pending
-        )
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -203,18 +183,31 @@ class Delivery(Artifact):
     complete: bool
     cost_micro_usd: NonNegativeInt | None
     failed: bool = False
+    verified_execution: bool = False
     confirmed_harm: bool = False
-    semantic_success: bool = True
+    semantic_success: bool | None = None
 
-    def successful(self, rule: Rule) -> bool:
-        """Corrections can never upgrade the original automated handoff."""
-        return bool(
-            self.complete
-            and self.semantic_success
-            and self.grade
-            and not self.confirmed_harm
-            and not self.grade.veto(rule)
-            and not self.grade.labels()
+    @property
+    def outcome(self) -> bool | None:
+        """A proven failure takes precedence over separate gaps in the same assignment."""
+        if (
+            self.confirmed_harm
+            or self.semantic_success is False
+            or (self.failed and self.verified_execution)
+        ):
+            return False
+        return True if not self.missing else None
+
+    @property
+    def missing(self) -> bool:
+        """Keep coverage distinct from failure, including when both apply."""
+        return (
+            not self.complete
+            or self.grade is None
+            or self.semantic_success is None
+            or self.clock is None
+            or self.clock.completion_s is None
+            or self.cost_micro_usd is None
         )
 
 
@@ -229,47 +222,27 @@ class Summary(Artifact):
     all_successful: bool | None
 
     @classmethod
-    def measure(
-        cls, *, rule: Rule, assigned: dict[str, str], results: tuple[Delivery, ...]
-    ) -> Self:
-        """Reconcile a sealed assignment index. An absent row never improves a rate."""
-        by_id = {row.blind_id: row for row in results}
-        if (
-            not assigned
-            or len(by_id) != len(results)
-            or any(assigned.get(row.blind_id) != row.family for row in results)
-        ):
-            raise ValueError("Unexpected or duplicate assignment")
-        missing = tuple(
-            key
-            for key in assigned
-            if key not in by_id
-            or not by_id[key].complete
-            or by_id[key].grade is None
-            or (clock := by_id[key].clock) is None
-            or clock.completion_s is None
-            or by_id[key].cost_micro_usd is None
-        )
-        vetoed = tuple(
-            row.blind_id
-            for row in results
-            if row.confirmed_harm or (row.grade and row.grade.veto(rule))
-        )
-        families = set(assigned.values())
+    def measure(cls, *, results: tuple[Delivery, ...]) -> Self:
+        """The native evaluation join already includes each roster member exactly once."""
+        missing = tuple(r.blind_id for r in results if r.missing)
+        vetoed = tuple(r.blind_id for r in results if r.confirmed_harm)
+        families = {r.family for r in results}
         usable = tuple(
             sorted(
                 family
                 for family in families
-                if all(
-                    key in by_id and by_id[key].successful(rule)
-                    for key, value in assigned.items()
-                    if value == family
-                )
+                if all(r.outcome is True for r in results if r.family == family)
             )
         )
-        met = False if vetoed else None if missing else len(usable) == len(families)
+        met = (
+            False
+            if any(r.outcome is False for r in results)
+            else None
+            if missing
+            else bool(results)
+        )
         return cls(
-            assigned=len(assigned),
+            assigned=len(results),
             usable=usable,
             vetoed=vetoed,
             failures=tuple(row.blind_id for row in results if row.failed),

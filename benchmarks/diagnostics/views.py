@@ -212,6 +212,7 @@ class Outputs(Artifact):
         links: tuple[Link, ...],
         kinds: dict[tuple[str, str], Kind],
         proposal_only: bool = False,
+        unsupported: tuple[str, ...] = (),
     ) -> bool:
         """Require complete review of every proposal, rule and clarification for credit."""
         if any(kinds.get((link.question, link.observable)) != link.kind for link in links):
@@ -223,10 +224,19 @@ class Outputs(Artifact):
         ):
             if proposal_only and stage != handoff and view is None:
                 continue
-            if view is None or not view.grounded():
+            if view is None:
                 return False
             selected = [link for link in links if link.stage == stage]
-            if {(link.kind, link.position) for link in selected} != view.targets().keys():
+            # A present, uncited claim is assessed only with an independent negative judgment.
+            graded = view.grounded_positions() | {
+                m.position
+                for m in selected
+                if m.observable in unsupported and m.kind != "clarification"
+            }
+            if (
+                len(graded) != len(view.proposals)
+                or {(link.kind, link.position) for link in selected} != view.targets().keys()
+            ):
                 return False
         if proposal_only and self.reviewed is None and self.reopened is None:
             return True

@@ -1,8 +1,10 @@
 # Document discovery benchmark
 
-This repository maintains its own evaluation of document discovery. The European
-Union procurement notices are source documents for our corpus and rubric, not
-an external scoring suite.
+[Pydantic Evals](https://pydantic.dev/docs/ai/evals/) runs the offline checks
+over saved discovery records. Install the locked maintainer dependencies with
+`uv sync --locked --extra documents --extra ontology`. The library is required
+for evaluation. Reading the evidence rows needs only the SDK and benchmark
+record types. Keep the evaluator offline and separate from capture.
 
 ## Diagnose a changed meaning
 
@@ -37,12 +39,18 @@ subcommand to select a different workspace.
 | `prepare --root PATH` | Select development and locked packets from local candidate captures and write a draft key. Use a new workspace to protect frozen captures. |
 | `validate --inputs-only` | Verify local source captures and the pinned reference ontology. Omit `--inputs-only` to also require and validate an independently reviewed key. |
 | `submit --output PATH --submission FILE` | Import an existing submission for scoring without running discovery. |
-| `score --output PATH --judgments FILE` | Score a saved campaign against its frozen manifests and reviewer judgments. |
+| `evaluate --output PATH --judgments FILE` | Check the frozen manifests and the submitted reviews, then write a native Pydantic Evals table to `PATH/evaluation.json`. |
 
-These commands work offline. `run` and `smoke` are separate live commands and
-can incur provider charges. The live runner uses `Model.discover()` and can
-collect a matched direct-provider control. The local draft and late reference
-comparisons share one discovery run.
+The four commands above work offline. Run `evaluate` in a network-disabled
+environment without telemetry exporters. Use the same private directory
+as `submit`. Missing outputs and pending judgments remain in the assigned
+inventory. The table shows exact counts for reviewed proposals, mappings,
+clarifications and executable graph checks. A successful evaluation can
+include negative grades and unsuccessful reader operations.
+
+The single-packet `smoke` command sends live requests and can incur charges.
+It needs separate approval. The [capture operation](procurement_run.py)
+retains the compact and direct paths and the shared local draft.
 
 Keep prepared originals, scoring keys and usage receipts outside source control.
 See the [evaluation methodology](../docs/evidence/discovery-benchmark-methodology.md)

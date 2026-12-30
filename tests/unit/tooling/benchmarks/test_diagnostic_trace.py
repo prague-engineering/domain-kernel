@@ -55,7 +55,7 @@ def test_sealed_positive_and_adverse_replay() -> None:
         "selected",
         "issued",
     ]
-    assert {count for _, count in reopened.ranking()} == {1}
+    assert len({trace.key.family for trace in reopened.traces}) == 1
     with pytest.raises(ValueError, match="Changed"):
         _ = Bundle.replay(payload=payload + b" ", expected_digest=PIN)
 
@@ -101,7 +101,8 @@ def test_failure_cannot_create_a_second_semantic_loss_or_prove_a_cause() -> None
         changes={Stage.RAW: prior, Stage.BINDING: prior},
         failure=Stage.CITED,
     )
-    assert [loss.by for loss in same.defects()] == ["raw", "cited"]
+    assert [loss.by for loss in same.defects()] == ["raw"]
+    assert any(r.stage == Stage.CITED and r.state == "failed" for r in same.rows)
     later = control(
         variant="later",
         changes={Stage.RAW: prior, Stage.BINDING: EXPECTED[2:]},
