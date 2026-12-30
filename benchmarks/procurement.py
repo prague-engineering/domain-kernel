@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Literal, override
 
 from pydantic import TypeAdapter
 
+from benchmarks.diagnostics.metrics import procurement_credit
 from benchmarks.procurement_codex import CODEX_EFFORT, CODEX_PROFILE, CodexProcurementGateway
 from benchmarks.procurement_data import (
     DEVELOPMENT_NOTICE,
@@ -35,20 +36,18 @@ from benchmarks.procurement_data import (
 )
 from benchmarks.procurement_run import (
     ATTEMPTS,
-    PROFILE,
-    TOKENS,
     WORKFLOW_VERSION,
-    partial_pack,
     run_packet,
 )
 from benchmarks.procurement_score import (
+    ARMS,
     Blind,
     Campaign,
     Judgments,
     Outcome,
     Submission,
     digest,
-    scorecard,
+    review_counts,
     submission_campaign,
 )
 from domain_kernel import DomainKernelError, LiteLLMGateway, ModelRequest, ModelResponse
@@ -57,19 +56,104 @@ from domain_kernel.discovery.application.errors.truncated_response_error import 
 )
 from domain_kernel.discovery.application.protocols.model_gateway import ModelGateway
 from domain_kernel.discovery.domain.policies.schema_discovery_policy import SchemaDiscoveryPolicy
+from domain_kernel.discovery.infrastructure.checkpoints import Checkpoints
 from domain_kernel.shared.domain.codecs.record_codec import RecordCodec
 from domain_kernel.shared.hashing import Hashing
-from examples.notebooks.live_campaign import CAMPAIGN_ACCESS
-from examples.notebooks.live_discovery import official_api_key
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    from pydantic_evals.reporting import TableResult
+
     from benchmarks.procurement_data import Packet, Split
+    from benchmarks.procurement_score import Arm, Judgment
     from domain_kernel.discovery.application.results.truncated_response import TruncatedResponse
 
 type RunArm = Literal["open", "direct"]
 type Backend = Literal["api", "codex"]
+
+
+def _campaign_outputs(
+    *, campaign: Campaign, judgments: Judgments, packet_ids: set[str], arms: tuple[Arm, ...]
+) -> tuple[dict[tuple[str, Arm], Outcome], dict[str, Judgment]]:
+    cases: dict[tuple[str, Arm], Outcome] = {(o.packet, o.arm): o for o in campaign.outcomes}
+    reviews = {item.blind_id: item for item in judgments.packets}
+    blind_ids = {row.blind.id for row in cases.values()}
+    if (
+        len(cases) != len(campaign.outcomes)
+        or len(blind_ids) != len(cases)
+        or len(reviews) != len(judgments.packets)
+        or not reviews.keys() <= blind_ids
+        or any(p not in packet_ids or arm not in arms for p, arm in cases)
+    ):
+        raise ValueError("Use distinct, expected run outcomes and original blind review IDs.")
+    for (packet, arm), outcome in cases.items():
+        if outcome.local_sha256 != digest(blind=outcome.blind):
+            raise ValueError("Saved proposal contents differ from their run digest.")
+        if (
+            arm == "late"
+            and (open_outcome := cases.get((packet, "open"))) is not None
+            and open_outcome.local_sha256 != outcome.local_sha256
+        ):
+            raise ValueError("Late mapping must use the identical frozen draft.")
+    return cases, reviews
+
+
+def evaluate_procurement(
+    *, corpus: Corpus, keys: KeySet, campaign: Campaign, judgments: Judgments
+) -> TableResult:
+    """Grade saved outputs and preserve missing work and independent-review status."""
+    packets = {p.id: p for p in corpus.packets if p.split == campaign.split}
+    keys_by_packet = {k.packet: k for k in keys.packets}
+    expected_arms: tuple[Arm, ...] = ARMS
+    if campaign.protocol == "external":
+        expected_arms = ("external",)
+    elif campaign.split == "development":
+        expected_arms = (*ARMS, "default-cap")
+    cases, reviews = _campaign_outputs(
+        campaign=campaign, judgments=judgments, packet_ids=set(packets), arms=expected_arms
+    )
+
+    from benchmarks import evaluation  # noqa: PLC0415 -- Records are framework-independent.
+
+    roster: dict[str, tuple[str, Arm]] = {
+        sha256(f"{campaign.corpus_sha256}/{campaign.split}/{packet}/{arm}".encode()).hexdigest()[
+            :24
+        ]: (packet, arm)
+        for packet in packets
+        for arm in expected_arms
+    }
+
+    def inspect_saved(identity: str) -> evaluation.Evidence:
+        packet, arm = roster[identity]
+        outcome = cases.get((packet, arm))
+        if outcome is None:
+            return evaluation.Evidence(
+                identity=identity, delivery="absent", assessed=False, measures=()
+            )
+        review = reviews.get(outcome.blind.id)
+        base = cases.get((packet, "open")) if arm == "late" else None
+        shared = reviews.get(base.blind.id) if base else None
+        graded = review is not None and (arm != "late" or shared is not None)
+        counts = Counter[str]()
+        if review is not None and graded:
+            key = keys_by_packet[packet]
+            counts, checked = review_counts(
+                outcome=outcome, key=key, judgment=review, local_judgment=shared
+            )
+            counts.update(
+                procurement_credit(
+                    packet=packets[packet], review=checked, blind=outcome.blind, key=key
+                )
+            )
+        return evaluation.Evidence(
+            identity=identity,
+            delivery="complete" if outcome.complete else "incomplete",
+            assessed=graded,
+            measures=tuple(sorted(counts.items())),
+        )
+
+    return evaluation.evaluate(assigned=tuple(roster), read=inspect_saved)
 
 
 class ProviderCall(Record):
@@ -207,7 +291,6 @@ class Options(argparse.Namespace):
     submission: Path | None = None
     inputs_only: bool = False
     split: Split | None = None
-    backend: Backend = "api"
 
 
 def prepare(*, options: Options) -> None:
@@ -304,7 +387,7 @@ def _ontology(*, root: Path) -> GraderCapture:
 def _options() -> Options:
     parser = argparse.ArgumentParser(prog="python -m benchmarks.procurement")
     sub = parser.add_subparsers(dest="command", required=True)
-    for command in ("prepare", "validate", "run", "smoke", "submit", "score"):
+    for command in ("prepare", "validate", "smoke", "submit", "evaluate"):
         action = sub.add_parser(command)
         _ = action.add_argument("--root", type=Path, default=WORKSPACE)
         if command == "prepare":
@@ -312,16 +395,11 @@ def _options() -> Options:
         if command == "validate":
             _ = action.add_argument("--inputs-only", action="store_true")
             _ = action.add_argument("--split", choices=("development", "locked"))
-        if command in ("run", "smoke", "submit", "score"):
+        if command in ("smoke", "submit", "evaluate"):
             _ = action.add_argument("--output", required=True, type=Path)
         if command == "submit":
             _ = action.add_argument("--submission", required=True, type=Path)
-        if command == "run":
-            _ = action.add_argument(
-                "--split", choices=("development", "locked"), default="development"
-            )
-            _ = action.add_argument("--backend", choices=("api", "codex"), default="api")
-        if command == "score":
+        if command == "evaluate":
             _ = action.add_argument("--judgments", type=Path)
     return parser.parse_args(namespace=Options())
 
@@ -346,89 +424,6 @@ def _failed(*, packet: Packet, arm: RunArm, detail: str, started: float) -> tupl
             update={"arm": "late", "blind": Blind(id=token_hex(12)), "latency_seconds": 0.0}
         ),
     )
-
-
-async def _run(*, options: Options, output: Path) -> None:
-    split = options.split or "development"
-    corpus, _, public_hash, key_hash = _frozen(root=options.root, split=split)
-    ontology = _ontology(root=options.root)
-    pack = partial_pack(ontology=capture_path(root=options.root / "grader", file=ontology.file))
-    provider = MeteredLuna(
-        provider=(
-            CodexProcurementGateway()
-            if options.backend == "codex"
-            else LiteLLMGateway(
-                access=CAMPAIGN_ACCESS,
-                api_key=official_api_key(),
-                reasoning_effort=CODEX_EFFORT,
-                max_output_tokens=TOKENS,
-            )
-        )
-    )
-    profile = CODEX_PROFILE if options.backend == "codex" else PROFILE
-    await asyncio.to_thread(output.mkdir, parents=True, exist_ok=False)
-    await asyncio.to_thread((output / "blind").mkdir)
-    write_json(
-        path=output / "protocol.json",
-        value={
-            "backend": options.backend,
-            "profile": profile,
-            "model": provider.provider.model,
-            "reasoning_effort": CODEX_EFFORT,
-            "provider_output_tokens": TOKENS if options.backend == "api" else None,
-            "stage_attempts": ATTEMPTS,
-            "runner_retries": 0,
-            "review_cap": 128,
-            "workflow": WORKFLOW_VERSION,
-            "ontology": ontology.model_dump(mode="json"),
-            "reference_pack_sha256": pack.pin.content_hash.value,
-        },
-    )
-    index = Campaign(corpus_sha256=public_hash, keys_sha256=key_hash, split=split)
-    write_json(path=output / "private-index.json", value=index)
-    results: list[Outcome] = []
-    for packet in corpus.packets:
-        if packet.split != split:
-            continue
-        for arm in ("open", "direct"):
-            started = monotonic()
-            provider.calls.clear()
-            location = output / "cases" / packet.id / arm
-            try:
-                batch = await run_packet(
-                    packet=packet,
-                    arm=arm,
-                    root=options.root / "public",
-                    provider=provider,
-                    pack=pack,
-                    profile=profile,
-                    workspace=location,
-                )
-            except (DomainKernelError, OSError, ValueError) as exc:
-                batch = _failed(packet=packet, arm=arm, detail=str(exc), started=started)
-            write_json(
-                path=location / "provider-calls.json",
-                value=[call.model_dump(mode="json") for call in provider.calls],
-            )
-            batch = tuple(
-                _costed(
-                    outcome=row,
-                    backend=options.backend,
-                    calls=tuple(
-                        c
-                        for c in provider.calls
-                        if arm != "open" or (c.stage == "schema-mapping") == (row.arm == "late")
-                    ),
-                )
-                for row in batch
-            )
-            results.extend(batch)
-            for outcome in batch:
-                _write_blind(directory=output / "blind", packet=packet, blind=outcome.blind)
-            write_json(
-                path=output / "private-index.json",
-                value=index.model_copy(update={"outcomes": tuple(results)}),
-            )
 
 
 async def _smoke(*, root: Path, output: Path) -> None:
@@ -518,7 +513,7 @@ def _submit(*, root: Path, output: Path, source: Path) -> None:
     write_json(path=output / "private-index.json", value=campaign)
 
 
-def _score(*, options: Options, output: Path) -> None:
+def _evaluate(*, options: Options, output: Path) -> None:
     campaign = Campaign.model_validate_json((output / "private-index.json").read_bytes())
     corpus, keys, public_hash, key_hash = _frozen(root=options.root, split=campaign.split)
     if campaign.corpus_sha256 != public_hash or campaign.keys_sha256 != key_hash:
@@ -528,8 +523,12 @@ def _score(*, options: Options, output: Path) -> None:
         if options.judgments is not None
         else Judgments(packets=())
     )
-    report = scorecard(corpus=corpus, keys=keys, campaign=campaign, judgments=judgments)
-    write_json(path=output / "scorecard.json", value=report)
+    table = evaluate_procurement(corpus=corpus, keys=keys, campaign=campaign, judgments=judgments)
+
+    Checkpoints.write_private(
+        path=output / "evaluation.json",
+        payload=table.model_dump_json(indent=2).encode(),
+    )
 
 
 def main() -> None:
@@ -546,14 +545,12 @@ def main() -> None:
         _ = _ontology(root=options.root)
     elif options.output is None:
         raise ValueError("Select a campaign output directory.")
-    elif options.command == "run":
-        asyncio.run(_run(options=options, output=options.output))
     elif options.command == "smoke":
         asyncio.run(_smoke(root=options.root, output=options.output))
     elif options.command == "submit" and options.submission is not None:
         _submit(root=options.root, output=options.output, source=options.submission)
-    elif options.command == "score":
-        _score(options=options, output=options.output)
+    elif options.command == "evaluate":
+        _evaluate(options=options, output=options.output)
 
 
 if __name__ == "__main__":

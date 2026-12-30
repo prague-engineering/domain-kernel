@@ -1,6 +1,5 @@
 """Hand counts from the orders-07 sources and private key."""
 
-from collections import Counter
 from dataclasses import replace
 
 import pytest
@@ -8,7 +7,6 @@ from hypothesis import example, given
 from hypothesis import strategies as st
 
 import domain_kernel as dk
-from benchmarks.procurement_score import metrics
 from development.public_api.consumers import evaluation as orders
 from domain_kernel import evaluation as ev
 from tests.support.evaluation import digest
@@ -97,6 +95,11 @@ def test_scoring_order_duplicate_and_approved_inverse(
     assert sum(i.error == ev.Error.DUPLICATE for i in report.issues) == copies
 
 
-def test_scoring_historical_empty_counts_keep_their_own_convention() -> None:
-    assert metrics(counts=Counter()) == {"precision": 0.0, "recall": 0.0, "f1": 0.0}
-    assert ev.Ratio(numerator=0, denominator=0).reason == "empty denominator"
+def test_empty_delivery_has_no_precision_and_zero_required_recovery() -> None:
+    task, observed = orders.example(events=False)
+    empty = replace(observed, emissions=(), citations=())
+    report = ev.score(task=orders.reseal(task=task, observed=empty), observation=empty)
+    precision = report.counts(kind=dk.DefinitionKind.CONCEPT).precision
+    assert precision == ev.Ratio(numerator=0, denominator=0)
+    assert precision.reason == "empty denominator"
+    assert report.recall == ev.Ratio(numerator=0, denominator=3)
