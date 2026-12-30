@@ -20,12 +20,16 @@ import pytest
 
 import domain_kernel as dk
 from domain_kernel.configuration import FilesystemReader, Retention
-from domain_kernel.sources.application import deadlines
+from domain_kernel.sources.application import deadlines, service
 from domain_kernel.sources.infrastructure.filesystem_reader import FilesystemSourceReader
 from tests.support.evidence_reader import OfflineResolver
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Iterator
+
+    from domain_kernel.shared.application.protocols.transaction import Transaction
+    from domain_kernel.shared.application.protocols.unit_of_work_factory import UnitOfWorkFactory
+    from domain_kernel.sources.application.ports import SourceTransaction
 
 
 pytestmark = [
@@ -790,6 +794,82 @@ async def test_batch_drains_blocked_readers_before_propagating_cancellation(
             assert closed == {"first.md", "second.md"}
             assert not (await project.list_sources()).items
     finally:
+        _ = task.cancel()
+        _ = await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.parametrize(
+    ("legacy", "interrupt"),
+    [(False, "reader"), (True, "reader"), (False, "caller"), (False, "same-turn")],
+)
+async def test_batch_cancellation_preserves_a_concurrent_reader_fault(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, legacy: bool, interrupt: str
+) -> None:
+    project = await _client(
+        root=tmp_path, processing=dk.InMemoryProcessing(max_concurrent_sources=3)
+    ).create_project(name="orders")
+    inputs = [
+        dk.SourceInput(
+            source=_input(root=tmp_path, name=f"{name}.md"), name=name, idempotency_key=name
+        )
+        for name in ("fault", "interrupt", "blocked")
+    ]
+    pending: dict[str, asyncio.Future[dk.AcquiredSource]] = {}
+    ready = asyncio.Event()
+    unwinding = asyncio.Event()
+    drained = asyncio.Event()
+    original = service.source_transaction
+    fault = KeyError("independent reader failure")
+
+    @asynccontextmanager
+    async def hold(
+        _reader: FilesystemSourceReader, *, location: dk.ReaderLocation, **_kwargs: object
+    ) -> AsyncGenerator[dk.AcquiredSource]:
+        pending[location.path] = asyncio.get_running_loop().create_future()
+        if len(pending) == len(inputs):
+            ready.set()
+        try:
+            yield await pending[location.path]
+        finally:
+            if location.path == "blocked.md":
+                drained.set()
+
+    @asynccontextmanager
+    async def delayed_close(
+        *, resources: UnitOfWorkFactory[Transaction]
+    ) -> AsyncGenerator[SourceTransaction]:
+        async with original(resources=resources) as transaction:
+            try:
+                yield transaction
+            except KeyError:
+                # Keep the failed reader's session open until a blocked sibling is cancelled.
+                unwinding.set()
+                _ = await drained.wait()
+                raise
+
+    monkeypatch.setattr(FilesystemSourceReader, "open", hold)
+    monkeypatch.setattr(service, "source_transaction", delayed_close)
+    task = asyncio.create_task(
+        project.ingest_sources(sources=inputs)
+        if legacy
+        else project.ingest_documents(documents=inputs)
+    )
+    try:
+        async with asyncio.timeout(10):
+            _ = await ready.wait()
+            pending["fault.md"].set_exception(fault)
+            if interrupt != "same-turn":
+                _ = await unwinding.wait()
+            trigger = pending["interrupt.md"] if interrupt == "reader" else task
+            assert trigger.cancel()
+            with pytest.raises(ExceptionGroup) as raised:
+                _ = await task
+            assert raised.value.exceptions == (fault,)
+            assert unwinding.is_set()
+            assert drained.is_set()
+            assert not (await project.list_sources()).items
+    finally:
+        drained.set()
         _ = task.cancel()
         _ = await asyncio.gather(task, return_exceptions=True)
 

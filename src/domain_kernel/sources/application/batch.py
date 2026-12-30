@@ -490,7 +490,9 @@ class SourceBatch:
                     observed=len(selected),
                 )
             ordered, jobs = SourceBatch._documents(selected=selected)
-        await self._run_jobs(actor=actor, jobs=jobs, parallel=parallel)
+        # A TaskGroup can reissue cancellation when reporting concurrent errors.
+        # Keep that cancellation inside the coordinator, away from caller cleanup.
+        await asyncio.create_task(self._run_jobs(actor=actor, jobs=jobs, parallel=parallel))
         return BatchIngestionResult(
             items=tuple(item.outcome() if isinstance(item, _Job) else item for item in ordered),
         )
@@ -498,42 +500,25 @@ class SourceBatch:
     async def _run_jobs(self, *, actor: str, jobs: Sequence[_Job], parallel: int) -> None:
         """Stop admitting work on cancellation and drain the fixed worker group."""
         queue = deque(jobs)
-        item_errors = (
-            (*_FILE_ERRORS, RetentionDeniedError)
-            if self._document_limits is not None
-            else _FILE_ERRORS
-        )
 
         async def worker() -> None:
-            while queue:
-                job = queue.popleft()
-                items = (job.selected, *job.aliases)
-                acquired = next((item for item in items if item.entry is not None), job.selected)
-                source_input = job.selected.input
-                try:
-                    result = await self._sources.ingest(
-                        actor=actor,
-                        request=acquired.capture(limits=self._document_limits),
-                        aliases=tuple(
-                            item.capture(limits=self._document_limits)
-                            for item in items
-                            if item is not acquired
-                        ),
-                    )
-                except asyncio.CancelledError:
-                    queue.clear()
-                    raise
-                except item_errors as error:
-                    job.result = SourceBatch._failure(
-                        selection=source_input,
-                        stage=IngestionStage.INGESTION,
-                        error=error,
-                        location=None
-                        if isinstance(source_input.source, (ParsedSource, Statement))
-                        else source_input.source.resolved_location(),
-                    )
-                else:
-                    job.result = IngestionSuccess(input=source_input, ingested_source=result)
+            releasing = asyncio.Event()
+            work = asyncio.create_task(self._consume(actor=actor, queue=queue, releasing=releasing))
+            try:
+                _ = await asyncio.wait((work,))
+            except asyncio.CancelledError:
+                queue.clear()
+                # An error can already be unwinding through lease release and session
+                # close. Interrupt only live work, then surface any independent fault.
+                if not releasing.is_set():
+                    _ = work.cancel()
+                while not work.done():
+                    with suppress(asyncio.CancelledError):
+                        _ = await asyncio.wait((work,))
+                if not work.cancelled():
+                    work.result()
+                raise
+            work.result()
 
         async with asyncio.TaskGroup() as tasks:
             workers = [tasks.create_task(worker()) for _ in range(min(parallel, len(jobs)))]
@@ -542,6 +527,46 @@ class SourceBatch:
             async for finished in asyncio.as_completed(workers):
                 if finished.cancelled():
                     finished.result()
+
+    async def _consume(self, *, actor: str, queue: deque[_Job], releasing: asyncio.Event) -> None:
+        """Process one item at a time until the shared queue closes."""
+        item_errors = (
+            (*_FILE_ERRORS, RetentionDeniedError)
+            if self._document_limits is not None
+            else _FILE_ERRORS
+        )
+
+        while queue:
+            releasing.clear()
+            job = queue.popleft()
+            items = (job.selected, *job.aliases)
+            acquired = next((item for item in items if item.entry is not None), job.selected)
+            source_input = job.selected.input
+            try:
+                result = await self._sources.ingest(
+                    actor=actor,
+                    releasing=releasing,
+                    request=acquired.capture(limits=self._document_limits),
+                    aliases=tuple(
+                        item.capture(limits=self._document_limits)
+                        for item in items
+                        if item is not acquired
+                    ),
+                )
+            except asyncio.CancelledError:
+                queue.clear()
+                raise
+            except item_errors as error:
+                job.result = SourceBatch._failure(
+                    selection=source_input,
+                    stage=IngestionStage.INGESTION,
+                    error=error,
+                    location=None
+                    if isinstance(source_input.source, (ParsedSource, Statement))
+                    else source_input.source.resolved_location(),
+                )
+            else:
+                job.result = IngestionSuccess(input=source_input, ingested_source=result)
 
     @staticmethod
     def _descriptor(*, location: ReaderLocation) -> FileDescriptor:

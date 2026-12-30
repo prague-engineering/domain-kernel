@@ -752,12 +752,38 @@ async def with_source_lease[T](
     return await LeaseRenewal.run(work=work, renew=renew, interval=_SOURCE_HEARTBEAT_SECONDS)
 
 
+async def _release_claims(
+    *,
+    transaction: SourceTransaction,
+    claims: Sequence[tuple[Invocation, Lease]],
+    releasing: asyncio.Event | None,
+) -> None:
+    """Mark failure before the first cleanup await, including the session close that follows."""
+    if releasing is not None:
+        releasing.set()
+    async with transaction.begin():
+        for invocation, lease in claims:
+            with suppress(StaleStateError):
+                await transaction.operations.release(invocation=invocation, lease=lease)
+
+
 @dataclass(kw_only=True)
 class _FileClaims:
     """Current fenced leases and the local lock used during journal setup."""
 
     items: tuple[tuple[Invocation, Lease], ...]
+    releasing: asyncio.Event | None
     mutation: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+    @asynccontextmanager
+    async def track_acquisition(self) -> AsyncGenerator[None]:
+        """Signal a failed acquisition before its lease owner resumes to collect the error."""
+        try:
+            yield
+        except BaseException:
+            if self.releasing is not None:
+                self.releasing.set()
+            raise
 
 
 @final
@@ -950,13 +976,16 @@ class Sources:
         actor: str,
         request: CaptureRequest,
         aliases: Sequence[CaptureRequest] = (),
+        releasing: asyncio.Event | None = None,
     ) -> IngestedSource:
         """Replay before opening a file and commit the outcome under every equivalent key."""
         self._runtime.require_capture(request=request, aliases=aliases)
         if request.document_limits is None:
             if isinstance(request.source, PDF) and isinstance(request.source.pages, range):
                 _ = request.source.selected_pages(max_pages=self._runtime.limits.max_pages)
-            return await self._ingest(actor=actor, request=request, aliases=aliases)
+            return await self._ingest(
+                actor=actor, request=request, aliases=aliases, releasing=releasing
+            )
         try:
             if request.inspected is not None and request.inspected.project_id != self._project_id:
                 raise ScopeMismatchError
@@ -984,7 +1013,9 @@ class Sources:
                     document_limits=report,
                     implementation=implementation,
                 )
-            return await self._ingest(actor=actor, request=request, aliases=aliases)
+            return await self._ingest(
+                actor=actor, request=request, aliases=aliases, releasing=releasing
+            )
         except BoundExceededError as error:
             raise error.reported(
                 limits=request.document_limits or self._runtime.source_limits
@@ -998,11 +1029,18 @@ class Sources:
             ) from None
 
     async def _ingest(
-        self, *, actor: str, request: CaptureRequest, aliases: Sequence[CaptureRequest]
+        self,
+        *,
+        actor: str,
+        request: CaptureRequest,
+        aliases: Sequence[CaptureRequest],
+        releasing: asyncio.Event | None,
     ) -> IngestedSource:
         if isinstance(request.source, (ParsedSource, Statement)):
             async with self._runtime.gate:
-                return await self._ingest_payload(actor=actor, request=request, aliases=aliases)
+                return await self._ingest_payload(
+                    actor=actor, request=request, aliases=aliases, releasing=releasing
+                )
         reader = self._runtime.reader(name=request.file().resolved_location().reader)
         store_name = (
             self._runtime.default_original_store
@@ -1062,7 +1100,7 @@ class Sources:
                     raise MissingCapabilityError(
                         message="Configure the selected immutable original store",
                     )
-            active = _FileClaims(items=claims)
+            active = _FileClaims(items=claims, releasing=releasing)
 
             async def renew() -> None:
                 async with active.mutation:
@@ -1106,10 +1144,9 @@ class Sources:
                     excerpts=acquired.excerpts,
                 )
             except BaseException:
-                async with transaction.begin():
-                    for invocation, lease in active.items:
-                        with suppress(StaleStateError):
-                            await transaction.operations.release(invocation=invocation, lease=lease)
+                await _release_claims(
+                    transaction=transaction, claims=active.items, releasing=releasing
+                )
                 raise
 
     async def _acquire_original(  # noqa: PLR0913 - Preserve the exact capture and journal bindings.
@@ -1124,7 +1161,7 @@ class Sources:
         transaction: SourceTransaction,
         store_name: str | None,
     ) -> tuple[AcquiredRevision, Artifact | None, OriginalWriteIntent | None]:
-        async with self._runtime.gate:
+        async with self._runtime.gate, active.track_acquisition():
             if intent is None or destination is None:
                 acquired = await self._acquire(request=request, source=source, reader=reader)
             else:
@@ -1182,6 +1219,7 @@ class Sources:
         actor: str,
         request: CaptureRequest,
         aliases: Sequence[CaptureRequest],
+        releasing: asyncio.Event | None,
     ) -> IngestedSource:
         if any(item.retain_original is not None for item in (request, *aliases)):
             raise SourceUnavailableError
@@ -1262,10 +1300,7 @@ class Sources:
                     excerpts=excerpts,
                 )
             except BaseException:
-                async with transaction.begin():
-                    for invocation, lease in claims:
-                        with suppress(StaleStateError):
-                            await transaction.operations.release(invocation=invocation, lease=lease)
+                await _release_claims(transaction=transaction, claims=claims, releasing=releasing)
                 raise
 
     @asynccontextmanager
