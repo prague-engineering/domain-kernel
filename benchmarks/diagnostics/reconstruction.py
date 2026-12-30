@@ -53,6 +53,20 @@ def _raw(work: Work) -> dict[tuple[Kind, int], str]:
     return result
 
 
+def checkpoint_targets(work: Work, outputs: Outputs) -> dict[Stage, dict[tuple[Kind, int], str]]:
+    """Index the actual replies. An unavailable projection differs from an empty one."""
+    result = {Stage.RAW: _raw(work)}
+    handoff = Stage.NORMALIZED if work.arm == "direct" else Stage.RECONCILED
+    for stage, view in (
+        (handoff, outputs.handoff),
+        (Stage.REVIEWED, outputs.reviewed),
+        (Stage.REOPENED, outputs.reopened),
+    ):
+        if view is not None:
+            result[stage] = view.targets()
+    return result
+
+
 class Reconstruction(Artifact):
     """Host-provided independent rebuild of the requests and visible terminal projection."""
 
@@ -85,13 +99,7 @@ class Reconstruction(Artifact):
         terminal = outputs.handoff
         if not terminal or not self.same_output(work=work, outputs=outputs):
             return False
-        handoff = Stage.NORMALIZED if self.arm == "direct" else Stage.RECONCILED
-        answers = {
-            Stage.RAW: _raw(work),
-            handoff: terminal.targets(),
-            Stage.REVIEWED: outputs.reviewed.targets() if outputs.reviewed else {},
-            Stage.REOPENED: outputs.reopened.targets() if outputs.reopened else {},
-        }
+        answers = checkpoint_targets(work, outputs)
         requested = tuple(
             (trace.key.question, trace.key.observable, row.stage, value)
             for trace in traces

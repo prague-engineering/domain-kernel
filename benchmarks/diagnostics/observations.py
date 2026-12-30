@@ -1,6 +1,6 @@
 """Identify supported observations without rewriting the assigned evidence."""
 
-from typing import Literal
+from typing import Literal, Self
 
 from benchmarks.diagnostics.parity import repair_questions
 from benchmarks.diagnostics.recording import Attempt, Work
@@ -27,6 +27,23 @@ class Diagnostic(Artifact):
     confirmed: bool
     observable: Text
     severity: Literal["critical", "major", "minor"]
+
+    def reconcile(
+        self, trace: Trace, unsupported: frozenset[Stage], *, confirmed: bool, critical: bool
+    ) -> Self:
+        """Remove unsupported endpoints before calculating exact or bounded losses."""
+        gaps = tuple(stage for stage in Stage if stage in unsupported or stage in self.gaps)
+        losses = trace.defects(unverified=gaps) if unsupported else self.losses
+        if not confirmed:
+            losses = tuple(loss.model_copy(update={"exact": False}) for loss in losses)
+        return self.model_copy(
+            update={
+                "gaps": gaps,
+                "losses": losses,
+                "confirmed": confirmed,
+                "severity": "critical" if confirmed and critical else "major",
+            }
+        )
 
 
 def receipts(work: Work) -> dict[Stage, Attempt]:

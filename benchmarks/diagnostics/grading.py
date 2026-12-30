@@ -114,9 +114,13 @@ class Review:
     pending: frozenset[Item]
     invalid_resolution: bool
 
-    def settled(self, observable: str) -> bool:
-        """Global uncertainty withholds attribution across all observables."""
-        return all(name not in (observable, "*") for _, name in self.pending)
+    def settled(self, observable: str, roster: frozenset[str]) -> bool:
+        """A category such as reversal is not an observable identifier."""
+        return all(
+            field == "reviewed_gaps"
+            or (field != "critical" and name in roster and name != observable)
+            for field, name in self.pending
+        )
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -200,11 +204,13 @@ class Delivery(Artifact):
     cost_micro_usd: NonNegativeInt | None
     failed: bool = False
     confirmed_harm: bool = False
+    semantic_success: bool = True
 
     def successful(self, rule: Rule) -> bool:
         """Corrections can never upgrade the original automated handoff."""
         return bool(
             self.complete
+            and self.semantic_success
             and self.grade
             and not self.confirmed_harm
             and not self.grade.veto(rule)

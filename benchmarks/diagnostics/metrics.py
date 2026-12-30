@@ -91,6 +91,7 @@ def score_view(
     recovered: set[str] = set()
     unknown: list[str] = []
     correct = issued = 0
+    grounded = view.grounded_positions()
     for i, p in enumerate(view.proposals, 1):
         candidates = [m for m in links if m.position == i and m.kind == p.kind]
         matched = {
@@ -114,7 +115,12 @@ def score_view(
         valid = len({j for j, _ in pairs})
         correct += valid
         issued += len(p.evidence)
-        supported = bool(matched) and {e for _, e in pairs} == expected and valid == len(p.evidence)
+        supported = (
+            i in grounded
+            and bool(matched)
+            and {e for _, e in pairs} == expected
+            and valid == len(p.evidence)
+        )
         if supported:
             recovered.update(matched)
         # One emitted proposal can combine several independently keyed facts.

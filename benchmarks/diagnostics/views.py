@@ -171,8 +171,12 @@ class View(Artifact):
 
     def grounded(self) -> bool:
         """Screen empty support and broken references. People check entailment."""
+        return len(self.grounded_positions()) == len(self.proposals)
+
+    def grounded_positions(self) -> frozenset[int]:
+        """Keep independently grounded proposals visible even beside an unsupported extra."""
         kinds = {item.id: item.kind for item in self.proposals}
-        return all(_grounded(item, kinds) for item in self.proposals)
+        return frozenset(i for i, item in enumerate(self.proposals, 1) if _grounded(item, kinds))
 
     def targets(self) -> dict[tuple[Kind, int], str]:
         """Distinguish a proposal from a clarification even when their text is identical."""

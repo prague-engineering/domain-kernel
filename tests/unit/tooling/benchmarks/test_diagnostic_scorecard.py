@@ -1,10 +1,15 @@
 """Hand-counted synthetic observables. A proposal label alone earns no credit."""
 
+import pytest
+
 from benchmarks.diagnostics.metrics import Reference, score_view
+from benchmarks.diagnostics.study import Submission
 from benchmarks.diagnostics.trace import Stage, Trace
 from benchmarks.diagnostics.views import Link, View
 from benchmarks.procurement_data import EvidenceKey, Target
+from benchmarks.procurement_run import DirectDraft
 from benchmarks.procurement_score import Anchor, Proposal
+from tests.support import diagnostic_records
 from tests.support.diagnostic import PIN
 from tests.support.diagnostic_records import (
     FACTS,
@@ -205,3 +210,308 @@ def test_handoff_remains_measurable_when_review_and_reopen_are_unavailable() -> 
     invalid = study.reconcile((row,), witnesses=(missing,))[0].findings[1]
     assert invalid.handoff_success is None
     assert "handoff.recall" not in invalid.metrics
+
+
+def _reseal(row: Submission) -> Submission:
+    row = row.model_copy(update={"output_digest": row.packet().digest()})
+    return row.model_copy(
+        update={
+            "initial": tuple(
+                v.model_copy(update={"output_digest": row.evidence_digest()}) for v in row.initial
+            )
+        }
+    )
+
+
+def _change(trace: Trace, stages: tuple[Stage, ...], value: tuple[str, ...] | None) -> Trace:
+    return Trace.collect(
+        key=trace.key,
+        expected=trace.expected,
+        grounded_gap=trace.grounded_gap,
+        readings={
+            r.stage: r.reading.model_copy(update={"value": value})
+            if r.stage in stages
+            else r.reading
+            for r in trace.rows
+            if r.reading and (value is not None or r.stage not in stages)
+        },
+    )
+
+
+@pytest.mark.parametrize("index", [0, 1])
+@pytest.mark.parametrize(
+    ("stage", "value", "keep_mark"),
+    [
+        (Stage.RAW, (), True),
+        (Stage.RAW, (), False),
+        (Stage.REVIEWED, ("deliver",), True),
+        (Stage.REOPENED, ("deliver",), True),
+    ],
+)
+def test_conflicting_reading_cannot_move_a_pair_or_rank(
+    index: int, stage: Stage, value: tuple[str, ...], *, keep_mark: bool
+) -> None:
+    key = _reference()
+    study = simulated_study(reference=key)
+    rows = [simulated_submission(t, i) for i, t in enumerate(study.plan.tasks[:2], 1)]
+    hosts = [observed_witness(study, r).model_copy(update={"answers": key.answers}) for r in rows]
+    first, other = rows[index].traces
+    changed = _change(first, (stage,), value)
+    row = _reseal(rows[index].model_copy(update={"traces": (changed, other)}))
+    rows[index] = row
+    links = tuple(
+        m
+        for m in hosts[index].links
+        if keep_mark or m.stage != stage or m.observable != first.key.observable
+    )
+    hosts[index] = hosts[index].model_copy(
+        update={"links": links, "submission": row.digest(), "packet": row.output_digest}
+    )
+    report = study.reconcile(tuple(rows), witnesses=tuple(hosts))[0]
+    finding = report.findings[index]
+    assert finding.matched
+    assert not report.ranking()
+    assert stage in finding.diagnostics[0].gaps
+    assert not any(loss.exact for loss in finding.diagnostics[0].losses)
+    assert report.pairs()[0].difference[f"{stage}.recovered"] is None
+    assert report.pairs()[0].difference["handoff.recall"] == 0
+    assert not finding.successful
+
+
+@pytest.mark.parametrize("index", [0, 1])
+@pytest.mark.parametrize("fault", ["omission", "wrong answer"])
+def test_observed_handoff_failure_is_not_missing(index: int, fault: str) -> None:
+    key = _reference()
+    study = simulated_study(reference=key)
+    missing = "minor note" if fault == "omission" else None
+    row = simulated_submission(study.plan.tasks[index], index + 1, missing=missing)
+    answers = key.answers if missing else ("deliver", "no")
+    host = observed_witness(study, row).model_copy(update={"answers": answers})
+    report = study.reconcile((row,), witnesses=(host,))[0]
+    arm = report.direct if index else report.compact
+    finding = report.findings[index]
+    assert finding.completed
+    assert finding.handoff_success is False
+    assert finding.checkpoints["handoff"].recall.hits == (1 if missing else len(FACTS))
+    assert finding.checkpoints["reviewed"].successful()
+    assert not finding.successful
+    assert arm.assigned == 1
+    assert not arm.missing
+    assert not arm.usable
+    assert not arm.vetoed
+    assert arm.all_successful is False
+
+
+@pytest.mark.parametrize("index", [0, 1])
+def test_missing_reopening_preserves_both_prior_measurements(index: int) -> None:
+    key = _reference()
+    study = simulated_study(reference=key)
+    row = simulated_submission(study.plan.tasks[index], index + 1)
+    row = _reseal(
+        row.model_copy(
+            update={
+                "traces": tuple(_change(t, (Stage.REOPENED,), None) for t in row.traces),
+                "outputs": row.outputs.model_copy(update={"reopened": None}),
+            }
+        )
+    )
+    host = observed_witness(study, row).model_copy(update={"answers": key.answers})
+    report = study.reconcile((row,), witnesses=(host,))[0]
+    finding = report.findings[index]
+    assert set(finding.checkpoints) == {"handoff", "reviewed"}
+    assert finding.handoff_success is True
+    assert not finding.successful
+    assert (report.direct if index else report.compact).missing == (row.blind_id,)
+
+
+@pytest.mark.parametrize("variant", ["fee", "disputed reversal"])
+def test_assess_the_emissions_and_the_dispute_separately(variant: str) -> None:
+    key = _reference()
+    study = simulated_study(reference=key)
+    row = simulated_submission(study.plan.tasks[1], 2)
+    host = observed_witness(study, row)
+    proof = host.reconstruction
+    assert proof
+    first, second = proof.terminal.proposals
+    (send,) = row.work.attempts
+    assert send.raw
+    raw = DirectDraft.model_validate_json(send.raw)
+    a, b = raw.proposals
+    v, w = row.initial
+    links = host.links
+    traces = row.traces
+    if variant == "fee":
+        extra = {"id": "fee", "title": "unexpected fee", "meaning": "Charge USD 500"}
+        proposals = (first, second, first.model_copy(update={**extra, "evidence": ()}))
+        raw = raw.model_copy(update={"proposals": (a, b, a.model_copy(update=extra))})
+        harm = v.assessment.model_copy(update={"unsupported_consequential": True})
+        votes = tuple(vote.model_copy(update={"assessment": harm}) for vote in row.initial)
+        host = host.model_copy(update={"checked": harm})
+    else:
+        stages = (Stage.RAW, Stage.NORMALIZED)
+        proposals = (first.model_copy(update={"meaning": "deliver"}), second)
+        raw = raw.model_copy(update={"proposals": (a.model_copy(update={"meaning": "deliver"}), b)})
+        traces = (_change(traces[0], stages, ("deliver",)), traces[1])
+        links = tuple(
+            m.model_copy(update={"value": "deliver", "quote": "deliver"})
+            if m.observable == traces[0].key.observable and m.stage in stages
+            else m
+            for m in links
+        )
+        critical = v.assessment.model_copy(update={"critical": ("reversal",)})
+        votes = (v, w.model_copy(update={"assessment": critical}))
+    send = send.model_copy(update={"raw": raw.model_dump_json()})
+    terminal = proof.terminal.model_copy(update={"proposals": proposals})
+    proof = proof.model_copy(update={"terminal": terminal, "exchanges": (send.exchange(),)})
+    row = _reseal(
+        row.model_copy(
+            update={
+                "work": row.work.model_copy(update={"attempts": (send,)}),
+                "outputs": row.outputs.model_copy(update={"handoff": View.from_blind(terminal)}),
+                "traces": traces,
+                "initial": votes,
+            }
+        )
+    )
+    host = host.model_copy(
+        update={
+            "reconstruction": proof,
+            "answers": key.answers,
+            "links": links,
+            "submission": row.digest(),
+            "packet": row.output_digest,
+        }
+    )
+    report = study.reconcile((row,), witnesses=(host,))[0]
+    finding = report.findings[1]
+    assert finding.completed
+    assert not finding.successful
+    if variant == "fee":
+        assert report.direct.vetoed == (row.blind_id,)
+        assert finding.metrics["critical_changes"] == 1
+        score = finding.checkpoints["handoff"]
+        assert score.precision.rate() == 2 / 3
+        assert score.evidence.hits == score.evidence.total == len(FACTS)
+        assert score.recall.rate() == 1
+        assert finding.checkpoints["reopened"].successful()
+    else:
+        assert not report.ranking()
+        assert not finding.diagnostics[0].confirmed
+
+
+@pytest.mark.parametrize("index", [0, 1], ids=["compact", "direct"])
+def test_verified_extra_with_an_unrelated_citation_stays_in_both_denominators(index: int) -> None:
+    key = _reference()
+    study = simulated_study(reference=key)
+    task = study.plan.tasks[index]
+    original = simulated_submission(task, index + 1)
+    fee = "Charge USD 500"
+    # Extend only the scripted replies and their dependent review request.
+    # The source, frozen key and corrected views still contain just two facts.
+    with pytest.MonkeyPatch.context() as script:
+        script.setattr(diagnostic_records, "FACTS", {**FACTS, "unexpected fee": fee})
+        emitted = simulated_submission(task, index + 1)
+        host = observed_witness(study, emitted)
+    holiday, note = emitted.traces
+    values = ("record the date", fee)
+    stages = (
+        Stage.RAW,
+        Stage.CITED,
+        Stage.BINDING,
+        Stage.NORMALIZED,
+        Stage.AUTOMATED,
+        Stage.ADMITTED,
+        Stage.RECONCILED,
+    )
+    harm = original.initial[0].assessment.model_copy(
+        update={"unsupported": ("minor note",), "unsupported_consequential": True}
+    )
+    row = _reseal(
+        emitted.model_copy(
+            update={
+                "traces": (holiday, _change(note, stages, values)),
+                "outputs": original.outputs.model_copy(update={"handoff": emitted.outputs.handoff}),
+                "initial": tuple(
+                    v.model_copy(update={"assessment": harm}) for v in original.initial
+                ),
+            }
+        )
+    )
+    links: list[Link] = []
+    for mark in host.links:
+        links.append(mark)
+        if mark.observable == "minor note" and mark.stage in stages:
+            links.append(mark.model_copy(update={"position": 3, "quote": fee, "value": fee}))
+    edits = tuple(
+        edit.model_copy(update={"before": values, "proposed": values})
+        if edit.observable == "minor note"
+        else edit
+        for edit in host.edits
+        if edit.observable in FACTS
+    )
+    host = host.model_copy(
+        update={
+            "links": tuple(links),
+            "edits": edits,
+            "answers": key.answers,
+            "checked": harm,
+            "packet": row.output_digest,
+            "submission": row.digest(),
+        }
+    )
+
+    report = study.reconcile((row,), witnesses=(host,))[0]
+    finding = report.findings[index]
+    score = finding.checkpoints["handoff"]
+    assert finding.delivery.grade == harm
+    assert finding.handoff_success is False
+    assert (score.precision.hits, score.precision.total) == (2, 3)
+    assert (score.evidence.hits, score.evidence.total) == (2, 3)
+    assert (score.recall.hits, score.recall.total) == (2, 2)
+    assert finding.metrics["critical_changes"] == 1
+    assert finding.checkpoints["reviewed"].successful()
+    assert finding.checkpoints["reopened"].successful()
+    assert (report.direct if index else report.compact).vetoed == (row.blind_id,)
+
+
+@pytest.mark.parametrize("index", [0, 1], ids=["compact", "direct"])
+def test_disputed_review_loss_preserves_the_independent_holiday_loss_and_pair(index: int) -> None:
+    key = _reference()
+    study = simulated_study(reference=key)
+    rows = [simulated_submission(t, i) for i, t in enumerate(study.plan.tasks[:2], 1)]
+    task = study.plan.tasks[index]
+    original = simulated_submission(task, index + 1, missing="holiday exception")
+    # Review restores the holiday but drops the note. Only the latter is disputed.
+    later = simulated_submission(task, index + 1, missing="minor note").outputs.handoff
+    holiday, note = original.traces
+    first, second = original.initial
+    challenge = second.assessment.model_copy(update={"reviewed_gaps": ("minor note",)})
+    rows[index] = _reseal(
+        original.model_copy(
+            update={
+                "outputs": original.outputs.model_copy(
+                    update={"reviewed": later, "reopened": later}
+                ),
+                "traces": (holiday, _change(note, (Stage.REVIEWED, Stage.REOPENED), ())),
+                "initial": (first, second.model_copy(update={"assessment": challenge})),
+            }
+        )
+    )
+    hosts = tuple(
+        observed_witness(study, row).model_copy(update={"answers": key.answers}) for row in rows
+    )
+
+    report = study.reconcile(tuple(rows), witnesses=hosts)[0]
+    finding = report.findings[index]
+    difference = report.pairs()[0].difference
+    assert finding.completed
+    assert finding.delivery.grade is None
+    assert finding.delivery.confirmed_harm
+    assert report.ranking() == (("raw", 1),)
+    assert finding.metrics["critical_changes"] == 1
+    assert finding.checkpoints["handoff"].recall.rate() == 1 / 2
+    assert difference["handoff.recall"] == (0.5 if index == 0 else -0.5)
+    assert difference["raw.recovered"] == (1 if index == 0 else -1)
+    assert difference["reviewed.recovered"] is None
+    assert difference["reopened.recall"] is None
+    assert (report.direct if index else report.compact).vetoed == (rows[index].blind_id,)
