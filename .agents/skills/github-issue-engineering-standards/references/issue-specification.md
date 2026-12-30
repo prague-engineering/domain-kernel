@@ -11,44 +11,56 @@
 ### Requirements
 
 - The title MUST name the change and the affected task or behavior.
-- The first visible line of the issue body MUST be
-  `## Business context and expected behavior`. Explain the change in plain
-  language for a junior engineer with no prior knowledge of this area.
-  Keep identifiers, status, dependencies, links, code and checklists below
-  the opening. Preserve hidden tracking markers.
-- The opening MUST identify who is trying to do what, how the relevant part
-  of the system works today and why the current result causes a problem.
-  For a new capability, describe the unmet need.
-- It MUST walk through the finished behavior from the triggering action or
-  event to the observable result. Explain the important difference from today
-  and any limit essential to understanding success.
-- Explain unfamiliar terms at first use. The reader MUST be able to follow
-  the explanation without opening another issue or consulting a glossary.
-- Every opening MUST include at least one concrete, real-world example.
-  Identify the actor, a specific starting situation or input, the action or
-  event and an observable result. A single story can explain the entire change.
-- Use a logistics company by default. Choose a situation relevant to the
-  issue, such as a dispatcher checking delivery times or a developer
-  installing the package for a depot. Use another setting when requested
-  or when logistics would misrepresent the work. The example remains
-  mandatory, including for internal changes.
+- Authors and reviewers MUST [choose the template](../SKILL.md#choose-a-template)
+  by scope. The first visible line MUST be the corresponding heading below.
+  Preserve hidden tracking markers. Put administrative metadata, detailed
+  evidence and checklists after the opening.
+- Explain unfamiliar terms at first use. A junior engineer MUST be able to
+  follow the opening without consulting another issue or a glossary.
+
+#### Dependency maintenance
+
+Open with `## Overview`. Name the dependency and the tools or runtime
+features that use it. Explain why the current version or exception needs
+attention and what a successful update will achieve. The opening MUST
+state when work can proceed, such as a confirmed fix clearing the cooldown,
+or say that it can start now. No user scenario is required.
+
+#### Standard implementation
+
+Open with `## Business context and expected behavior`. Identify who needs
+what, how the system works today and why the current result is a problem.
+Explain the finished behavior and its essential limits. The opening MUST
+include a concrete real-world example with an actor, a specific situation
+or input, an action and an observable result. Use a logistics company by
+default. Choose another setting when requested or more accurate. This
+example is required for internal implementation work too.
 
 ### Verification
 
-Check the exact heading and its position. Read only the title and opening.
-In your own words, answer the following.
+Check the heading and its position against the requested work. From the
+title and opening alone, answer the questions for that template.
 
-1. Who needs this, what are they doing and why is it difficult today?
-2. What starts the new behavior, what happens next and what will they observe?
-3. In the example, who does what with which input, and what result do they see?
+- **Dependency maintenance** — Which package affects which consumer? Why
+  change it, what should the update achieve and what makes it eligible?
+- **Standard implementation** — Who needs the change and why? In the example,
+  who does what with which input, and what result do they see?
 
-Fail the relevant check if any answer requires guessing, unexplained project
-vocabulary or the technical sections. A company name alone, a placeholder
-or an example found only in the acceptance criteria fails ISS-001.D.
-Compare the example with the requirements and acceptance criteria. Resolve
-any contradiction or unsupported promise.
+Fail the relevant check if any answer requires guessing or reading later
+sections. Compare the opening with the requirements and acceptance criteria.
+Resolve any contradiction or unsupported promise.
 
-### Example
+### Examples
+
+Illustrative opening for a dependency update awaiting an upstream fix.
+
+> ## Overview
+>
+> Our optional document tools install Pillow through Docling. A bug in
+> Pillow’s image arithmetic can crash the process. Once a fix is available
+> and the required files clear the seven-day cooldown, update Pillow and
+> remove the temporary exception. Both locked and fresh installations
+> should then pass the strict audit.
 
 Illustrative opening for “Verify offline recovery of a delivery policy definition”.
 
