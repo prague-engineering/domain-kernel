@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    from domain_kernel.discovery.domain.snapshots.discovery_result import DiscoveryResult
     from domain_kernel.discovery.domain.types.progress_callback import ProgressCallback
     from domain_kernel.discovery.domain.value_objects.interpretation_context import (
         InterpretationContext,
@@ -30,3 +31,4 @@ class StartDiscoveryCommand:
     idempotency_key: str | None
     on_progress: ProgressCallback | None
     schema_options: SchemaDiscoveryOptions | None = None
+    experiment_from: DiscoveryResult | None = None

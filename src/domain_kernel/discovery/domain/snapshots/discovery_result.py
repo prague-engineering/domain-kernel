@@ -36,6 +36,7 @@ class DiscoveryResult:
     context: InterpretationContext
     prompt: DiscoveryPrompt
     parent_run_id: DiscoveryRunId | None = None
+    experiment_from_id: DiscoveryRunId | None = None
 
     def __post_init__(self) -> None:
         """Bind output and failures to the captured run context."""
@@ -53,6 +54,13 @@ class DiscoveryResult:
         RuntimeTypeValidation.require_exact(
             value=self.prompt, expected=DiscoveryPrompt, field="Prompt"
         )
+        if self.experiment_from_id is not None:
+            RuntimeTypeValidation.require_exact(
+                value=self.experiment_from_id, expected=DiscoveryRunId, field="Experiment parent"
+            )
+            if self.experiment_from_id == self.id or self.parent_run_id is not None:
+                raise ValueError("Select exactly one earlier experiment or continuation.")
+
         if self.parent_run_id is not None:
             RuntimeTypeValidation.require_exact(
                 value=self.parent_run_id, expected=DiscoveryRunId, field="Parent discovery run"

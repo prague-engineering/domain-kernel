@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from domain_kernel.data_handling import DataAuthority
+    from domain_kernel.discovery.application.protocols.history_access import HistoryAccess
     from domain_kernel.discovery.application.protocols.model_gateway import ModelGateway
 
 
@@ -20,6 +21,7 @@ class ExtractionSettings:
     max_input_bytes: int
     max_output_bytes: int
     max_proposals: int
+    history: HistoryAccess | None = None
     retain_guidance: bool = True
     actor: str = "local"
     authority: DataAuthority | None = field(default=None, repr=False)

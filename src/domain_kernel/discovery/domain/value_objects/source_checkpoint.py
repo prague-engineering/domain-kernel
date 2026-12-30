@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from domain_kernel.discovery.domain.identifiers.discovery_draft_id import DiscoveryDraftId
 from domain_kernel.discovery.domain.value_objects.discovery_failure import DiscoveryFailure
@@ -19,6 +19,7 @@ class SourceCheckpoint:
     draft_id: DiscoveryDraftId | None = None
     alignment_id: AlignmentId | None = None
     failure: DiscoveryFailure | None = None
+    completed_processing: str | None = field(default=None, metadata={"omit_none": True})
 
     def __post_init__(self) -> None:
         """Keep each checkpoint attached to its exact source and ordered effects."""

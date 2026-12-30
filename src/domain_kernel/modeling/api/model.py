@@ -116,6 +116,7 @@ if TYPE_CHECKING:
     from domain_kernel.discovery.domain.snapshots.discovery_result import DiscoveryResult
     from domain_kernel.discovery.domain.types.progress_callback import ProgressCallback
     from domain_kernel.discovery.domain.value_objects.discovery_coverage import DiscoveryCoverage
+    from domain_kernel.discovery.domain.value_objects.discovery_history import DiscoveryHistory
     from domain_kernel.discovery.domain.value_objects.held_relationship import HeldRelationship
     from domain_kernel.discovery.domain.value_objects.relationship_binding import (
         RelationshipBinding,
@@ -744,6 +745,7 @@ class Model:
         """Bind run inspection independently of any configured gateway."""
         return InspectDiscoveryService(
             scope=self.scope,
+            captures=None if self._extraction is None else self._extraction.history,
             guidance=self._guidance,
             resources=DiscoveryResources(resources=self._resources).discovery,
         )
@@ -757,6 +759,7 @@ class Model:
         idempotency_key: str | None = None,
         on_progress: ProgressCallback | None = None,
         schema_options: SchemaDiscoveryOptions | None = None,
+        experiment_from: DiscoveryResult | None = None,
     ) -> DiscoveryResult:
         """Discover and prepare review of one or more exact ingested source revisions."""
         return await self._discovery_workflow().discover(
@@ -769,6 +772,7 @@ class Model:
                 idempotency_key=idempotency_key,
                 on_progress=on_progress,
                 schema_options=schema_options,
+                experiment_from=experiment_from,
             ),
         )
 
@@ -788,6 +792,10 @@ class Model:
                 on_progress=on_progress,
             ),
         )
+
+    async def get_discovery_history(self, *, run_id: DiscoveryRunId) -> DiscoveryHistory:
+        """Inspect saved progress and possible sends without invoking a reader or provider."""
+        return await self._inspect_discovery().history(run_id=run_id)
 
     async def get_discovery_run(self, *, run_id: DiscoveryRunId) -> DiscoveryResult:
         """Inspect the current checkpoint for a run in this model."""

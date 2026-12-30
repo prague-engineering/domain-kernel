@@ -11,8 +11,12 @@ from domain_kernel.discovery.application.errors.dispatch_uncertain_error import 
     DispatchUncertainError,
 )
 from domain_kernel.discovery.infrastructure.connected_peer import ConnectedPeer
+from domain_kernel.discovery.infrastructure.workspace_inference_access import (
+    WorkspaceInferenceAccess,
+)
 
 if TYPE_CHECKING:
+    from domain_kernel.discovery.application.services.request_recorder import RequestRecorder
     from domain_kernel.discovery.infrastructure.inference_access import InferenceAccess
     from domain_kernel.discovery.infrastructure.prepared_handoff import PreparedHandoff
 
@@ -25,6 +29,11 @@ class Release:
     access: InferenceAccess
     released: bool = False
     connected: bool = False
+
+    @property
+    def recorder(self) -> RequestRecorder | None:
+        """Expose a recorder only to the SDK-owned HTTP boundary."""
+        return self.access.recorder if isinstance(self.access, WorkspaceInferenceAccess) else None
 
     def require_storage(self) -> None:
         """Direct callers must bind durable uncertainty state just like a configured client."""

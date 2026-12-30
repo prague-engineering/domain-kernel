@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     )
     from domain_kernel.discovery.application.requests.extraction_request import ExtractionRequest
     from domain_kernel.discovery.application.requests.inference_input import InferenceInput
+    from domain_kernel.discovery.application.services.reader_recorder import ReaderRecorder
     from domain_kernel.discovery.domain.snapshots.extraction_intent import ExtractionIntent
     from domain_kernel.discovery.domain.value_objects.proposal_submission import ProposalSubmission
 
@@ -49,9 +50,12 @@ async def coordinated_observations(
         request: ExtractionRequest,
         intent: ExtractionIntent,
         inputs: tuple[InferenceInput, ...],
+        recorder: ReaderRecorder | None,
     ) -> DiscoveryDraft | ProposalSubmission:
         if request.schema_sources is None:
             return await schema(self, request=request, intent=intent, inputs=inputs)
+        assert recorder is not None
+        await recorder.compact(intent=intent)
         return await self.capture_observations(
             request=request,
             intent=intent,
