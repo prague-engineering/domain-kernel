@@ -128,7 +128,11 @@ class HostManagedGateway(ModelGateway):
                 not isinstance(self.access, WorkspaceInferenceAccess)
                 or self.access.recorder is None
             ):
-                return await self.gateway.generate(request=frozen)
+                # Standalone SDK expiry cancels this await. A host timeout originates inside it.
+                try:
+                    return await self.gateway.generate(request=frozen)
+                except TimeoutError:
+                    raise InferenceTimeoutError(timeout_seconds=None) from None
             recorder = self.access.recorder
             timeout = await recorder.release()
             try:

@@ -552,7 +552,10 @@ async def test_standalone_handoff_has_only_its_call_timer(
     assert request.timeout_seconds == seconds
 
 
-async def test_untimed_external_timeout_survives_journal_reopen(tmp_path: Path) -> None:
+@pytest.mark.parametrize("seconds", [None, 300])
+async def test_external_timeout_survives_journal_reopen(
+    tmp_path: Path, seconds: int | None
+) -> None:
     entries: list[ModelRequest] = []
 
     class Timeout:
@@ -562,7 +565,7 @@ async def test_untimed_external_timeout_survives_journal_reopen(tmp_path: Path) 
 
     path = tmp_path / "response.db"
     recorder = LocalReplayGateway(
-        path=path, profile="untimed", retain_responses=True, gateway=fixture_gateway(Timeout())
+        path=path, profile="external", retain_responses=True, gateway=fixture_gateway(Timeout())
     )
     model, source = await create_discovery_workspace(
         path=tmp_path,
@@ -570,14 +573,14 @@ async def test_untimed_external_timeout_survives_journal_reopen(tmp_path: Path) 
         config=ClientConfiguration(
             base_dir=tmp_path,
             retention=CAPTURE_RESPONSES,
-            inference=dk.InferencePolicy(call_timeout_seconds=None),
+            inference=dk.InferencePolicy(call_timeout_seconds=seconds),
         ),
     )
     with pytest.raises(InferenceTimeoutError) as failure:
         _ = await model.extract_proposals(source_revisions=[source])
     (request,) = entries
-    assert request.timeout_seconds is None
-    offline = LocalReplayGateway(path=path, profile="untimed", retain_responses=True)
+    assert request.timeout_seconds == seconds
+    offline = LocalReplayGateway(path=path, profile="external", retain_responses=True)
     with pytest.raises(InferenceTimeoutError) as replay:
         _ = await offline.generate(request=request)
     for error in (failure.value, replay.value):

@@ -244,12 +244,99 @@ async def test_refusal_then_verified_resolution(
     )
 
 
+@pytest.mark.parametrize("journaled", [False, True])
+async def test_external_timeout_precedes_active_sdk_deadlines(
+    tmp_path: Path, database_backend: DatabaseBackend, *, journaled: bool
+) -> None:
+    sent: list[dk.ModelRequest] = []
+
+    class Host:
+        supports_schema_discovery: bool = True
+
+        async def generate(self, *, request: dk.ModelRequest) -> dk.ModelResponse:
+            sent.append(request)
+            async with asyncio.timeout(0.025):
+                _ = await asyncio.Event().wait()
+            raise AssertionError("Expected the independent host timer to expire.")
+
+    policy = dk.InferencePolicy(
+        call_timeout_seconds=300, stage_timeout_seconds=600, run_timeout_seconds=2400
+    )
+    config = database_backend.config.model_copy(
+        update={
+            "inference": policy,
+            "retention": dk.DataRetentionPolicy(model_responses=journaled),
+        }
+    )
+    gateway = (
+        dk.LocalReplayGateway(
+            path=tmp_path / "private" / "replies.db",
+            profile="external",
+            gateway=Host(),
+            retain_responses=True,
+        )
+        if journaled
+        else Host()
+    )
+    model, source = await create_discovery_workspace(path=tmp_path, config=config, gateway=gateway)
+    result = await model.discover(sources=[source])
+    other = await reopen(config, gateway)
+    history = await other.get_discovery_history(run_id=result.id)
+    (request,) = sent
+    (attempt,) = history.invocations[0].requests[0].attempts
+    assert request.timeout_seconds == policy.call_timeout_seconds
+    assert attempt.timeout_seconds == request.timeout_seconds
+    assert attempt.controlling_timeout == "inference.call_timeout_seconds"
+    assert attempt.outcome == "timeout"
+    assert attempt.uncertain
+    assert history.limits
+    assert history.limits["inference.max_calls_per_run"].used == 1
+    assert history.recovery[0].next_action is dk.RecoveryAction.CHECK_PREVIOUS_ATTEMPT
+    _ = await other.resume_discovery(run_id=result.id)
+    assert sent == [request]
+    assert attempt.diagnostic
+    assert "gateway timeout" in attempt.diagnostic
+    assert "seconds" not in attempt.diagnostic
+    assert "Inspect recovery" in attempt.diagnostic
+
+
+async def _expire_handoff(
+    model: dk.Model,
+    source: dk.SourceRevision,
+    receiver: Receiver,
+    monkeypatch: pytest.MonkeyPatch,
+    expected: float | None,
+) -> dk.DiscoveryResult:
+    """Expire the real SDK timer after entry. Only the untimed case needs a host failure."""
+    if expected is None:
+        receiver.release.set()
+        return await model.discover(sources=[source])
+
+    timers: list[asyncio.Timeout] = []
+    timeout = asyncio.timeout
+
+    def observe(delay: float | None) -> asyncio.Timeout:
+        timer = timeout(delay)
+        if delay == expected:
+            timers.append(timer)
+        return timer
+
+    with monkeypatch.context() as patch:
+        patch.setattr(asyncio, "timeout", observe)
+        async with timeout(15), asyncio.TaskGroup() as group:
+            job = group.create_task(model.discover(sources=[source]))
+            _ = await receiver.accepted.wait()
+            handoff = timers[-1]
+            handoff.reschedule(asyncio.get_running_loop().time())
+        assert handoff.expired()
+        return job.result()
+
+
 @pytest.mark.parametrize("mask", range(8))
 async def test_independent_clocks(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mask: int
 ) -> None:
     receiver = Receiver()
-    receiver.release.set()
     now = datetime(2026, 12, 30, tzinfo=UTC)
     monkeypatch.setattr(execution_clock.ExecutionClock, "utc_now", lambda: now)
     monkeypatch.setattr(execution_clock, "monotonic", lambda: 0.0)
@@ -271,8 +358,8 @@ async def test_independent_clocks(
     configured = dk.inspect_limits(operation=model.discover)
     assert configured == dk.inspect_limits(operation=model.resume_discovery)
     assert not receiver.sends
-    result = await model.discover(sources=[source])
     expected = run or stage or call
+    result = await _expire_handoff(model, source, receiver, monkeypatch, expected)
     assert configured.call_timeout.effective == expected
     (request,) = receiver.sends
     assert request.timeout_seconds == expected
@@ -291,6 +378,8 @@ async def test_independent_clocks(
         now += timedelta(days=1)
     else:
         assert f"{expected:g} seconds" in attempt.diagnostic
+        setting = "run" if run else "stage" if stage else "call"
+        assert f"inference.{setting}_timeout_seconds" in attempt.diagnostic
     _ = await other.resume_discovery(run_id=result.id)
     assert len(receiver.sends) == 1
 
@@ -568,10 +657,9 @@ async def test_untrusted_or_elapsed_run_refuses(
 
 @pytest.mark.parametrize(("seconds", "expected"), [(120, 45), (300, 45), (30, 30), (None, 45)])
 async def test_gateway_clock_matches_handoff_on_reopen(
-    tmp_path: Path, seconds: int | None, expected: int
+    tmp_path: Path, seconds: int | None, expected: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     receiver = Receiver()
-    receiver.release.set()
     gateway = dk.LangGraphDiscoveryGateway(
         directory=tmp_path / "journal",
         gateway=fixture_gateway(receiver),
@@ -589,7 +677,7 @@ async def test_gateway_clock_matches_handoff_on_reopen(
     settings = dk.Client(config=config).inspect_configuration()
     assert settings.limits["discovery.call_timeout"].effective == expected
     model, source = await create_discovery_workspace(path=tmp_path, config=config, gateway=gateway)
-    run = await model.discover(sources=[source])
+    run = await _expire_handoff(model, source, receiver, monkeypatch, expected)
     other = await reopen(config, gateway)
     history = await other.get_discovery_history(run_id=run.id)
     (request,) = receiver.sends

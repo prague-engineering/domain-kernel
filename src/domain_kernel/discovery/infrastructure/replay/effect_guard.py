@@ -172,10 +172,14 @@ class EffectGuard:
             yield request
             return
         frozen = await recorder.handoff(request=request)
+        deadline = asyncio.timeout(frozen.timeout_seconds)
         try:
-            async with asyncio.timeout(frozen.timeout_seconds):
+            async with deadline:
                 yield frozen
         except TimeoutError:
+            # A nested transport may time out while the SDK still has time left.
+            if not deadline.expired():
+                raise InferenceTimeoutError(timeout_seconds=None) from None
             current = recorder.attempt
             raise InferenceTimeoutError(
                 timeout_seconds=frozen.timeout_seconds,
