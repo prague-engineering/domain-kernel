@@ -349,6 +349,14 @@ async def test_uncertainty_follows_the_database_across_worker_roots(
             assert (await client.inspect_database()).status == "ready"
 
 
+async def _check_unspent(*, model: dk.Model, attempts: int) -> None:
+    (blocked,) = (await model.list_discovery_runs()).items
+    history = await model.get_discovery_history(run_id=blocked.id)
+    assert history.limits
+    assert history.limits["inference.max_calls_per_run"].used == 0
+    assert history.limits["discovery.max_attempts"].remaining == attempts
+
+
 @pytest.mark.integration
 @pytest.mark.asyncio
 @pytest.mark.parametrize("compact", [False, True])
@@ -418,6 +426,7 @@ async def test_uncertainty_reaches_the_public_caller(
         denied = await open_model(approved=False)
         if compact:
             await run(model=denied, reopen=False)
+            await _check_unspent(model=denied, attempts=attempts)
         else:
             with pytest.raises(dk.DispatchDeniedError):
                 _ = await denied.extract_proposals(

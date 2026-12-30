@@ -68,6 +68,9 @@ class ManagedInferenceGateway(ModelGateway):
             raise DispatchDeniedError(
                 message="Supply a valid request schema and context."
             ) from None
+        # A route that is already denied cannot consume a reservation. The release
+        # boundary checks the same immutable bytes again after the marker commits.
+        self.access.authorize(destination=handoff.destination, content=handoff.content)
         client_request_id = uuid4().hex
         async with EffectGuard.effect_guard(
             access=self.access,
