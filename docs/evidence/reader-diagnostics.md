@@ -46,12 +46,19 @@ local/installed/bin/python -B -m benchmarks.diagnostics scorecard
 The [capture command](../../benchmarks/diagnostics/__main__.py) checks a
 digest of the installed SDK before and after the cases. For each file in
 path order it hashes the UTF-8 relative path, a zero byte and the binary
-SHA-256 of the file. It excludes Python cache directories. The aggregate
-SHA-256 at integrated base `763b9c7b3a409ed1cf55167fc3a11766c15a6dfe` is
+SHA-256 of the file. It excludes Python cache directories. The SDK with
+[#85 execution limits](https://github.com/prague-engineering/domain-kernel/issues/85)
+has aggregate SHA-256
+`d8b44b519e476eda23fc8e1d780bf1cb99688b1d20654fc24bb07b823377e0c1`.
+The wheel used to requalify the synthetic requests has SHA-256
+`c569b69a4e29bc7c2e41c5f26315085c87566eebae6376af7531196db7879303`.
+
+For historical captures, the aggregate SHA-256 at
+`763b9c7b3a409ed1cf55167fc3a11766c15a6dfe` was
 `d8c5b0a7f4d531e522f4e60a8a7aafa239207e25f152e92a3a905bac3628a251`.
 The installed CSV parser in `sources/infrastructure/docling_tables.py`
 has SHA-256 `fcf0d085a812bb3263d27fe3ad1d077ba71ded0de91be951421fc16d89649a51`.
-The wheel built for this control had SHA-256
+That earlier wheel had SHA-256
 `ae0653372c3ce6d1b94248b62173b1c018f89679cc1a236c5f24028c29369ab0`.
 Requalify changed builds, captures, schemas and prompts before a comparison.
 
@@ -97,10 +104,11 @@ one on a separate request. A journal read adds no send.
 No observation establishes an HTTP request, provider-side retry count or
 live cost. Zero scripted charges and zero reported input tokens are
 distinct from unknown output tokens and unknown provider context usage.
-The direct SDK request allows 65,536 tokens. The compact path leaves the
-per-request maximum to the provider. The synthetic profile accommodates
-the direct ceiling. It measures no provider limit. Missing effective
-per-send limits preclude a matched claim.
+The synthetic compact requests carry a 300-second timeout and a 2,048-token
+output ceiling. The direct request retains 600 seconds and 65,536 tokens.
+The earlier compact templates used 600 seconds and left the output ceiling
+to the provider. These SDK settings establish no provider limit. Missing
+effective per-send limits preclude a matched claim.
 
 The [long-table control](../../tests/integration/tooling/benchmarks/test_diagnostic_selection.py)
 issues 19 parsed records to orientation. Only the first two reach the
@@ -161,7 +169,9 @@ checkpoints. Preserve those original bytes and report the limitation.
 
 The separate [stipulated controls](../../benchmarks/diagnostics/controls.py)
 hold the source, expected roles and condition fixed and vary one checkpoint
-or a declared combination. Their canonical v3 bundle has SHA-256
+or a declared combination. The v3 bundle for the requalified reader has
+SHA-256 `5cc4bbc7bd4c518364c9631a200f2107731111d590a83bb5acb0499a55b64ea9`.
+Only its SDK digest changed. The earlier bundle has SHA-256
 `01fbb79a9e3121a7b268b9afd99e2d8467848af97cce3206eeb9ef8a3dd9ca07`.
 Compare the positive row with the selection, adjacent and gap variants.
 Selection drops a holiday condition. The adjacent case also reverses roles

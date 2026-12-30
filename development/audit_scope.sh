@@ -14,7 +14,7 @@ approved_scope() {
           "$GITHUB_RUN_ATTEMPT" != 1 ]]; then
     return 1
   fi
-  [[ "$(git rev-parse HEAD:benchmarks)" == d93fc48f43919057d20984c05d6980afcaf29dc8 ]] || return 1
+  [[ "$(git rev-parse HEAD:benchmarks)" == b09224fbde88ca7b066c135d33ed923a39cc65ab ]] || return 1
   shasum -a 256 -c <<'HASHES' || return 1
 ba76b0d0df90189a80f69950b4677502c8720c8afe96658c569eaabb14353e3e  pyproject.toml
 c96a44ac0fd677d17a0cf6a1fd69975ef7f106e16fad0b1b4e7366ccab9a6d4d  uv.lock

@@ -168,6 +168,9 @@ uv() {
         pytest.param({"HEAD_SHA": "b" * 40}, False, id="other-head"),
         pytest.param({"CHANGED": "1"}, False, id="changed-inputs"),
         pytest.param({"TREE": "a" * 40}, False, id="other-tree"),
+        pytest.param(
+            {"TREE": "d93fc48f43919057d20984c05d6980afcaf29dc8"}, False, id="previous-tree"
+        ),
         pytest.param({**_MERGE, "MERGED_SHA": "d" * 40}, False, id="unconfirmed"),
         pytest.param({**_MERGE, "GITHUB_RUN_ATTEMPT": "2"}, False, id="rerun"),
         pytest.param({"TODAY": "2027-01-07"}, False, id="expired"),
@@ -197,7 +200,7 @@ def test_locked_pillow_scope(tmp_path: Path, change: dict[str, str], *, accepted
         "BASE_SHA": _BASE,
         "HEAD_SHA": _SHA,
         "ISSUE": "85",
-        "TREE": "d93fc48f43919057d20984c05d6980afcaf29dc8",
+        "TREE": "b09224fbde88ca7b066c135d33ed923a39cc65ab",
         "CHANGED": "0",
         "MERGED_SHA": _SHA,
         "TODAY": "2027-01-06",

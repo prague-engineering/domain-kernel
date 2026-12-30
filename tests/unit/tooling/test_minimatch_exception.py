@@ -89,6 +89,7 @@ def _audit(case: str) -> str:
         "no-pr",
         "wrong-head",
         "wrong-tree",
+        "previous-tree",
         "wrong-issue",
         "wrong-owner",
         "other-branch",
@@ -172,7 +173,7 @@ def test_minimatch_disposition(tmp_path: Path, case: str) -> None:
         else "8e1410a98868a88e6ba4a32cf1ffa3b7b3fe9807",
         "NOW": {"expired": "1798838953", "missing-time": ""}.get(case, "1798838952"),
         "HEAD_SHA": "a" * 40 if case == "wrong-head" else _SHA,
-        "TREE": "a" * 40 if case == "wrong-tree" else "d93fc48f43919057d20984c05d6980afcaf29dc8",
+        "TREE": "a" * 40 if case == "wrong-tree" else "b09224fbde88ca7b066c135d33ed923a39cc65ab",
         "PULLS": json.dumps([pull] * {"no-pr": 0, "second-pr": 2}.get(case, 1)),
         "OSV": "" if case == "unavailable" else json.dumps(osv),
         "NPM": json.dumps(npm),
@@ -180,6 +181,8 @@ def test_minimatch_disposition(tmp_path: Path, case: str) -> None:
         "REPORT": _audit(case),
         "STATUS": {"clean": "0", "audit-error": "2"}.get(case, "1"),
     }
+    if case == "previous-tree":
+        env["TREE"] = "d93fc48f43919057d20984c05d6980afcaf29dc8"
     if case in {"other-pr", "tag"}:
         env["GITHUB_REF"] = "refs/pull/165/merge" if case == "other-pr" else "refs/tags/v0.1.0a1"
     if case in {"schedule", "manual"}:
