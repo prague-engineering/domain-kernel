@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from io import BytesIO
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
+from domain_kernel.configuration_error import ConfigurationError
 from domain_kernel.shared.domain.codecs.record_codec import RecordCodec
 from domain_kernel.shared.errors.missing_capability_error import MissingCapabilityError
 from domain_kernel.shared.errors.source_read_error import SourceReadError
@@ -27,6 +29,8 @@ from domain_kernel.sources.domain.table_coordinates import require_table_coordin
 from domain_kernel.sources.domain.table_selection import require_table_selection
 
 if TYPE_CHECKING:
+    from collections.abc import Generator
+
     from domain_kernel.limits import LimitReport
     from domain_kernel.shared.identifiers.content_hash import ContentHash
     from domain_kernel.sources.application.contracts import FileDescriptor
@@ -42,8 +46,19 @@ if TYPE_CHECKING:
 
 
 DOCUMENT_FINGERPRINT = "document-v1/"
-_INSPECTION_ERRORS = (OSError, EOFError, ImportError, ValueError)
 _RESTORE_PARSER = "Check the configured parser and restore its approved local assets."
+
+
+@contextmanager
+def parser_setup(*, remedy: str = _RESTORE_PARSER) -> Generator[None]:
+    """Translate local configuration failures only while preparing a parser."""
+    try:
+        yield
+    except (NotImplementedError, RecursionError):
+        # Both derive from RuntimeError but indicate programming faults.
+        raise
+    except (ConfigurationError, OSError, EOFError, ImportError, ValueError, RuntimeError):
+        raise MissingCapabilityError(message=remedy) from None
 
 
 @runtime_checkable
@@ -54,10 +69,8 @@ class _ParserClock(Protocol):
 
 def parser_identity(*, parser: FormatParser) -> tuple[str, str]:
     """Identify a registered implementation before acquisition and at use."""
-    try:
+    with parser_setup():
         name, version = parser.parser_id, parser.parser_version
-    except _INSPECTION_ERRORS:
-        raise MissingCapabilityError(message=_RESTORE_PARSER) from None
     try:
         TextValidation.require_text(value=name, field="Parser ID")
         TextValidation.require_text(value=version, field="Parser version")
@@ -72,10 +85,8 @@ def profile_limits(
     *, parser: FormatParser | None, descriptor: FileDescriptor, limits: LimitReport
 ) -> LimitReport:
     """Preserve both independent clocks, including ties and explicit SDK disablement."""
-    try:
+    with parser_setup():
         ceiling = parser.parse_timeout_seconds if isinstance(parser, _ParserClock) else None
-    except _INSPECTION_ERRORS:
-        raise MissingCapabilityError(message=_RESTORE_PARSER) from None
     if ceiling is not None and (type(ceiling) is not int or ceiling <= 0):
         raise MissingCapabilityError(
             message="Declare a positive parser.parse_timeout_seconds ceiling or None."

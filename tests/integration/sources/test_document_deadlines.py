@@ -630,19 +630,28 @@ async def test_authored_inputs_wait_for_the_shared_processing_slot(tmp_path: Pat
 
 
 @pytest.mark.parametrize(
-    ("field", "checkpoint"),
+    ("field", "checkpoint", "failure"),
     [
-        ("__getstate__", 1),
-        ("__getstate__", 2),
-        ("parse_timeout_seconds", 1),
-        ("parser_id", 1),
-        ("parser_version", 1),
-        ("parser_id", 2),
-        ("parser_version", 2),
+        ("__getstate__", 1, OSError),
+        ("__getstate__", 2, ValueError),
+        ("parse_timeout_seconds", 1, OSError),
+        ("parser_id", 1, OSError),
+        ("parser_version", 1, OSError),
+        ("parser_id", 2, OSError),
+        ("parser_version", 2, OSError),
+        ("parse_timeout_seconds", 1, RuntimeError),
+        ("parser_id", 1, RuntimeError),
+        ("parser_version", 1, RuntimeError),
+        ("parser_id", 2, RuntimeError),
+        ("parser_version", 2, RuntimeError),
     ],
 )
 async def test_batch_isolates_failed_parser_preparation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str, checkpoint: int
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    field: str,
+    checkpoint: int,
+    failure: type[Exception],
 ) -> None:
     project = await _client(
         root=tmp_path, processing=dk.InMemoryProcessing(max_concurrent_sources=1)
@@ -661,16 +670,14 @@ async def test_batch_isolates_failed_parser_preparation(
         nonlocal visits
         visits += 1
         if visits == checkpoint:
-            if checkpoint == 1:
-                raise OSError(_PRIVATE)
-            raise ValueError(_PRIVATE)
+            raise failure(_PRIVATE)
         return object.__getstate__(parser)
 
     def inspect(_parser: RecordingParser) -> str:
         nonlocal visits
         visits += 1
         if visits == checkpoint:
-            raise OSError(_PRIVATE)
+            raise failure(_PRIVATE)
         return "clock-control" if field == "parser_id" else "1"
 
     with monkeypatch.context() as patch:
@@ -756,8 +763,9 @@ async def test_local_parser_failure_preserves_citations_and_retry(
     assert len(journal.read_text().splitlines()) == before + 1
 
 
+@pytest.mark.parametrize("reason", [PermissionError, RuntimeError])
 async def test_unavailable_parser_scratch_precedes_dispatch_and_allows_retry(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reason: type[Exception]
 ) -> None:
     project = await _client(root=tmp_path, processing=dk.InMemoryProcessing()).create_project(
         name="orders"
@@ -765,7 +773,7 @@ async def test_unavailable_parser_scratch_precedes_dispatch_and_allows_retry(
     document = _input(root=tmp_path)
 
     def unavailable(*_args: object, **_kwargs: object) -> Never:
-        raise PermissionError(_PRIVATE)
+        raise reason(_PRIVATE)
 
     with monkeypatch.context() as patch:
         patch.setattr(tempfile, "mkdtemp", unavailable)
@@ -775,3 +783,121 @@ async def test_unavailable_parser_scratch_precedes_dispatch_and_allows_retry(
     assert not (tmp_path / "entries").exists()
     assert not (await project.list_sources()).items
     assert (await project.ingest_document(document=document, idempotency_key="work")).evidence
+
+
+@pytest.mark.parametrize("fault", [AssertionError, KeyError, NotImplementedError, RecursionError])
+async def test_unexpected_parser_programming_fault_is_not_a_setup_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: type[Exception]
+) -> None:
+    project = await _client(root=tmp_path, processing=dk.InMemoryProcessing()).create_project(
+        name="orders"
+    )
+
+    def broken(_parser: RecordingParser) -> Never:
+        raise fault("incorrect parser invariant")
+
+    monkeypatch.setattr(RecordingParser, "parser_version", property(broken))
+    with pytest.raises(fault, match="incorrect parser invariant"):
+        _ = await project.ingest_document(document=_input(root=tmp_path))
+    assert not (await project.list_sources()).items
+    assert not (tmp_path / "entries").exists()
+
+
+async def test_parser_setup_preserves_typed_limits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = await _client(root=tmp_path, processing=dk.InMemoryProcessing()).create_project(
+        name="orders"
+    )
+    error = dk.ResourceLimitError(message="Reduce the input size.", observed=42)
+
+    def limited(_parser: RecordingParser) -> Never:
+        raise error
+
+    monkeypatch.setattr(RecordingParser, "parser_id", property(limited))
+    with pytest.raises(dk.ResourceLimitError) as caught:
+        _ = await project.ingest_document(document=_input(root=tmp_path))
+    assert caught.value is error
+    assert not (tmp_path / "entries").exists()
+
+
+@pytest.mark.parametrize(
+    ("field", "checkpoint"),
+    [
+        ("parser_id", 1),
+        ("parser_version", 1),
+        ("parser_version", 2),
+        ("parse_timeout_seconds", 1),
+        ("__getstate__", 1),
+        ("__getstate__", 2),
+    ],
+)
+async def test_missing_parser_configuration_allows_guarded_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str, checkpoint: int
+) -> None:
+    project = await _client(
+        root=tmp_path, processing=dk.InMemoryProcessing(max_concurrent_sources=1)
+    ).create_project(name="orders")
+    file = dk.SourceInput(
+        source=_input(root=tmp_path),
+        name="record",
+        display_name="Order record",
+        idempotency_key="saved",
+    )
+    sibling = dk.SourceInput(
+        source=dk.Statement(
+            text="Order received",
+            speaker=dk.Person(id=dk.PersonId("clerk"), name="Ava", role="Buyer"),
+            context="Orders",
+            form=dk.StatementForm.QUOTATION,
+            intent=dk.StatementIntent.ASSERTION,
+        ),
+        name="statement",
+        display_name="Order statement",
+        idempotency_key="prior",
+    )
+    settings = tmp_path / "parser-profile.toml"
+    visits = 0
+
+    def load_profile() -> None:
+        nonlocal visits
+        visits += 1
+        if visits >= checkpoint:
+            _ = dk.ClientConfiguration.from_toml(path=settings)
+
+    def transfer(parser: RecordingParser) -> object:
+        load_profile()
+        return object.__getstate__(parser)
+
+    def setting(_parser: RecordingParser) -> str | int:
+        load_profile()
+        if field == "parse_timeout_seconds":
+            return 600
+        return "clock-control" if field == "parser_id" else "1"
+
+    monkeypatch.setattr(
+        RecordingParser,
+        field,
+        transfer if field == "__getstate__" else property(setting),
+        raising=field != "parse_timeout_seconds",
+    )
+    failed = await project.ingest_documents(documents=[sibling, file])
+    (error,) = failed.failures
+    (committed,) = failed.successes
+    assert failed.items == (committed, error)
+    assert committed.input == sibling
+    assert error.input == file
+    assert error.code == "missing_capability"
+    assert "parser" in error.message
+    assert settings.name not in error.message
+    assert visits == checkpoint
+    assert not (tmp_path / "entries").exists()
+    assert [item.name for item in (await project.list_sources()).items] == ["statement"]
+
+    _ = settings.write_text("[processing]\nparse_timeout_seconds = 600\n")
+    recovered = await project.ingest_documents(documents=[sibling, file])
+    original, restored = recovered.successes
+    assert original == committed
+    assert restored.input == file
+    assert await project.ingest_documents(documents=[sibling, file]) == recovered
+    assert len((tmp_path / "entries").read_text().splitlines()) == 1

@@ -125,6 +125,12 @@ before expanding ranges. Conversion checks physical existence. A folder
 always requests the full PDF. Exclude it from the folder when using an
 explicit subset.
 
+Document operations normalize page order before deriving the request
+and processing identities. The older source operations preserve the
+order of integer lists in parser options and keyed requests. This lets
+an existing citation reparse the original with its recorded options.
+Retry an earlier source request with the same page order.
+
 The [document receipt](../../src/domain_kernel/sources/domain/models.py)
 distinguishes four questions.
 
@@ -265,8 +271,12 @@ and in the worker. Both fields must be nonblank text. The parsing clock
 starts at submission to the worker. Cancellation waits for an active
 asset check to release its slot.
 
-A local I/O failure during parser inspection, transfer or worker setup
-produces `MissingCapabilityError`. If the SDK cannot read the provider
+An unreadable profile, unavailable local runtime or local I/O failure
+during parser inspection, transfer or worker setup produces
+`MissingCapabilityError`. A parser that rejects its configuration in the
+worker can also report `ConfigurationError` to trigger this diagnosis.
+The host retains typed limit failures and cancellation separately.
+If the SDK cannot read the provider
 scope, list a page or open a selected file, it reports `SourceReadError`
 for the access failure.
 A batch records the affected item and continues with independent work.

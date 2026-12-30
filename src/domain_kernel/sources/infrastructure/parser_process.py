@@ -8,18 +8,23 @@ import pickle
 import signal
 import sys
 import tempfile
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from math import isfinite
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, final
 
+from domain_kernel.configuration_error import ConfigurationError
 from domain_kernel.shared.domain.codecs.record_codec import RecordCodec
 from domain_kernel.shared.errors.missing_capability_error import MissingCapabilityError
 from domain_kernel.shared.errors.resource_limit_error import ResourceLimitError
 from domain_kernel.shared.errors.source_read_error import SourceReadError
 from domain_kernel.sources.application.deadlines import run_blocking
-from domain_kernel.sources.application.document_parsing import NormalizedFile, normalize_document
+from domain_kernel.sources.application.document_parsing import (
+    NormalizedFile,
+    normalize_document,
+    parser_setup,
+)
 from domain_kernel.sources.domain.bounds import MAX_REPLY_BYTES, BoundExceededError, check_bound
 from domain_kernel.sources.infrastructure.local_tokenizer import (
     MissingVocabularyError,
@@ -35,6 +40,7 @@ if TYPE_CHECKING:
     from domain_kernel.sources.application.ports import FormatParser
 
 
+_CHECK_WORKER = "Check local parser process and temporary directory access."
 _INCAPABLE = (
     "Configure an importable, spawn-compatible local parser. The SDK must be able "
     "to stop it on cancellation or expiry, even with no SDK timer."
@@ -108,7 +114,7 @@ def _reply(*, job: DocumentJob, content: bytes) -> bytes:
         return frame_result(wire=wire)
     except MissingVocabularyError:
         return b"vocabulary"
-    except MissingCapabilityError:
+    except (MissingCapabilityError, ConfigurationError):
         return b"missing"
     except ResourceLimitError as error:
         notice = _limit_notice(error=error, job=job)
@@ -157,7 +163,7 @@ def _decode(*, reply: bytes) -> NormalizedFile:
         raise MissingVocabularyError
     if reply == b"missing":
         raise MissingCapabilityError(
-            message="Install the selected local parser backend and its approved assets."
+            message="Check the local parser configuration and restore its approved assets."
         )
     if reply.startswith(b"!"):
         try:
@@ -219,17 +225,9 @@ def _reap(*, process: BaseProcess, dispatched: bool) -> None:
 def _transfer_errors() -> Generator[None]:
     """Preflight and spawn each serialize the host configuration independently."""
     try:
-        yield
-    except (
-        pickle.PickleError,
-        TypeError,
-        ValueError,
-        AttributeError,
-        RuntimeError,
-        OSError,
-        EOFError,
-        ImportError,
-    ):
+        with parser_setup(remedy=_INCAPABLE):
+            yield
+    except (pickle.PickleError, TypeError, AttributeError):
         raise MissingCapabilityError(message=_INCAPABLE) from None
 
 
@@ -241,9 +239,7 @@ def _worker_resources(*, context: BaseContext) -> Generator[tuple[_Transport, _T
         with parent, child, tempfile.TemporaryDirectory(prefix="dk-parser-") as directory:
             yield parent, child, directory
     except OSError:
-        raise MissingCapabilityError(
-            message="Check local parser process and temporary directory access."
-        ) from None
+        raise MissingCapabilityError(message=_CHECK_WORKER) from None
 
 
 @final
@@ -261,33 +257,36 @@ class ParserProcess:
 
     async def normalize(self, *, job: DocumentJob, content: bytes) -> NormalizedFile:
         """Reap the process before releasing the slot, including on repeated cancellation."""
-        context = multiprocessing.get_context("spawn")
-        with _worker_resources(context=context) as (parent, child, directory):
-            process = context.Process(
-                target=_worker,
-                kwargs={
-                    "job": job,
-                    "channel": child,
-                    "directory": directory,
-                    "cache": vocabulary_cache(),
-                },
-            )
+        with ExitStack() as resources:
+            with parser_setup(remedy=_CHECK_WORKER):
+                context = multiprocessing.get_context("spawn")
+                parent, child, directory = resources.enter_context(
+                    _worker_resources(context=context)
+                )
+                process = context.Process(
+                    target=_worker,
+                    kwargs={
+                        "job": job,
+                        "channel": child,
+                        "directory": directory,
+                        "cache": vocabulary_cache(),
+                    },
+                )
             dispatched = False
             try:
                 with _transfer_errors():
                     await run_blocking(call=process.start)
                 child.close()
                 dispatched = True
-                reply = await run_blocking(
-                    call=lambda: _exchange(channel=parent, content=content),
-                    stop=lambda: _stop(process=process),
-                )
-            except (OSError, EOFError, RuntimeError):
-                if dispatched:
+                try:
+                    reply = await run_blocking(
+                        call=lambda: _exchange(channel=parent, content=content),
+                        stop=lambda: _stop(process=process),
+                    )
+                except (OSError, EOFError, RuntimeError):
                     raise MissingCapabilityError(
                         message="Check that the local parser worker can return a bounded reply."
                     ) from None
-                raise MissingCapabilityError(message=_INCAPABLE) from None
             finally:
                 await run_blocking(call=lambda: _reap(process=process, dispatched=dispatched))
             return _decode(reply=reply)

@@ -77,13 +77,17 @@ def test_processing_limits_reject_invalid_settings(bad: object) -> None:
                     _ = type(model).model_validate({key: bad})
 
 
-def test_pdf_selection_is_ordered_and_owned() -> None:
+def test_pdf_selection_keeps_source_order_and_normalizes_document_pages() -> None:
     assert dk.PDF(path="one.pdf", pages=4).pages == (4,)
     assert dk.PDF(path="all.pdf").pages is None
     original = [8, 4]
     selection = dk.PDF(path="two.pdf", pages=original)
     original.clear()
-    assert selection.pages == (4, 8)
+    assert selection.selected_pages(max_pages=8) == (4, 8)
+    assert selection.pages == (8, 4)
+    assert dk.PDF.model_validate_json(selection.model_dump_json()).pages == (8, 4)
+    with pytest.raises(dk.ResourceLimitError):
+        _ = selection.selected_pages(max_pages=7)
     interval = dk.PageRange(start=4, end=8)
     pdf = dk.PDF(path="five.pdf", pages=interval)
     assert dk.PDF.model_validate_json(pdf.model_dump_json()) == pdf

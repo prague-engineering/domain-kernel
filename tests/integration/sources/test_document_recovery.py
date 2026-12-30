@@ -22,7 +22,7 @@ from domain_kernel.sources.infrastructure.sqlite_sources import SQLiteSources
 from tests.support.document_parser import ObservedOfficeParser, TextParser, office_input
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import Generator, Iterator
     from typing import BinaryIO
 
 pytestmark = [
@@ -561,3 +561,115 @@ async def test_cancelled_archive_operation_drains_before_retry(
     assert archived.read_bytes() == _FIRST
     assert _inventory(root=tmp_path) == (1, 1, 0, 0, 1)
     assert await intake(project=reopened) == recovered
+
+
+_SECOND_ORDER_PAGE = 8
+
+
+class _OrderedPages:
+    parser_id: str = "ordered-pages"
+    parser_version: str = "1"
+
+    def __init__(self) -> None:
+        self.observed: list[tuple[int, ...]] = []
+
+    def parse(
+        self,
+        *,
+        content: dk.AcquiredSource,
+        descriptor: dk.FileDescriptor,
+        limits: dk.ProcessingLimits,
+    ) -> Iterator[dk.ParsedText]:
+        assert content.byte_length <= limits.max_source_bytes
+        assert content.stream.read() == ledger.report_pdf()
+        assert isinstance(descriptor, dk.PDF)
+        assert descriptor.pages is not None
+        order: list[int] = []
+        for page in descriptor.pages:
+            assert isinstance(page, int)
+            order.append(page)
+            text = ledger.PAGES[page - 1]
+            yield dk.ParsedText(
+                text=text, locator=dk.DocumentSpan(page=page, start=0, end=len(text))
+            )
+        self.observed.append(tuple(order))
+
+
+def _ordered_client(*, root: Path, parser: _OrderedPages) -> dk.Client:
+    return dk.Client(
+        actor="clerk",
+        config=dk.ClientConfiguration(
+            base_dir=root,
+            readers=[dk.FilesystemReader(name="inputs", root="inputs")],
+            retention=dk.DataRetentionPolicy(extracted_text=False, evidence_excerpts=False),
+        ),
+        integrations=dk.ClientIntegrations(format_parsers={"pdf": parser}),
+    )
+
+
+@pytest.mark.parametrize(
+    ("pages", "fingerprint"),
+    [
+        ((4, 8), "sha256:7f6bd064ab30c9d6f6e68631621fdec9ce3d956c632f351d0fbf6bb520a41298"),
+        ((8, 4), "sha256:aed66c24f6f5f27594969dc99a0473e39c142064df95b259533aeea4675c18e5"),
+        ((5, 4, 8), "sha256:897529b8a53733100a82397357b4e56a84a50174ec982e76775a4311ba592cab"),
+    ],
+)
+async def test_legacy_pdf_order_preserves_historical_processing_and_replay(
+    tmp_path: Path, pages: tuple[int, ...], fingerprint: str
+) -> None:
+    # Recorded by the earlier source API on the same ledger, parser ID and version.
+    root = tmp_path / "inputs"
+    root.mkdir()
+    _ = (root / "orders.pdf").write_bytes(ledger.report_pdf())
+    parser = _OrderedPages()
+    project = await _ordered_client(root=tmp_path, parser=parser).create_project(name="orders")
+    file = dk.PDF(path="orders.pdf", pages=pages)
+    first = await project.ingest_source(source=file, name="orders", idempotency_key="saved")
+    assert first.processing_fingerprint == fingerprint
+    assert parser.observed == [pages]
+    assert (
+        tuple(
+            entry.locator.page
+            for entry in first.evidence
+            if isinstance(entry.locator, dk.DocumentSpan)
+        )
+        == pages
+    )
+    (second,) = (
+        entry
+        for entry in first.evidence
+        if isinstance(entry.locator, dk.DocumentSpan) and entry.locator.page == _SECOND_ORDER_PAGE
+    )
+    reopened = await _ordered_client(root=tmp_path, parser=parser).get_project(name="orders")
+    hit = await reopened.get_evidence(evidence=second)
+    assert hit.evidence == second
+    assert hit.excerpt == ledger.DUPLICATE
+    assert parser.observed == [pages, pages]
+    same = await reopened.ingest_source(source=file, name="orders", idempotency_key="saved")
+    assert same == first
+    for changed in (pages[::-1], (4, 6)):
+        with pytest.raises(dk.IdempotencyConflictError):
+            _ = await reopened.ingest_source(
+                source=dk.PDF(path="orders.pdf", pages=changed),
+                name="orders",
+                idempotency_key="saved",
+            )
+    assert parser.observed == [pages, pages]
+
+
+async def test_legacy_pdf_order_distinguishes_overlapping_batch_requests(tmp_path: Path) -> None:
+    root = tmp_path / "inputs"
+    root.mkdir()
+    _ = (root / "orders.pdf").write_bytes(ledger.report_pdf())
+    parser = _OrderedPages()
+    project = await _ordered_client(root=tmp_path, parser=parser).create_project(name="orders")
+    with pytest.raises(ValueError, match="equivalent"):
+        _ = await project.ingest_sources(
+            sources=[
+                dk.SourceInput(source=dk.PDF(path="orders.pdf", pages=pages), name="same")
+                for pages in ([4, 8], [8, 4])
+            ]
+        )
+    assert not parser.observed
+    assert not (await project.list_sources()).items

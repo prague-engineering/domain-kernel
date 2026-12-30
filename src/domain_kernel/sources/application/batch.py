@@ -761,9 +761,10 @@ class SourceBatch:
                 },
             )
         if isinstance(current, PDF) and isinstance(existing, PDF):
-            return current.expected_hash == existing.expected_hash and current.selected_pages(
-                max_pages=processing.max_pages
-            ) == existing.selected_pages(max_pages=processing.max_pages)
+            # Only the legacy planner aliases requests. Its parser options are ordered.
+            return (
+                current.expected_hash == existing.expected_hash and current.pages == existing.pages
+            )
         return current.model_dump_json(exclude={"path", "location"}) == existing.model_dump_json(
             exclude={"path", "location"},
         )

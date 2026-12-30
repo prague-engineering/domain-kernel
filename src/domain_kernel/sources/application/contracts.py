@@ -191,13 +191,14 @@ class PDF(FileInput):
     def _pages(cls, value: Sequence[int | PageRange] | None) -> tuple[int | PageRange, ...] | None:
         if value is None:
             return None
-        pages = tuple(sorted(value, key=_page_start))
+        # Legacy source requests pin the caller's order, including on JSON reload.
+        # A sorted view is enough to detect intersections without expanding ranges.
         end = 0
-        for choice in pages:
+        for choice in sorted(value, key=_page_start):
             if _page_start(choice) <= end:
                 raise ValueError("Select distinct pages without overlapping ranges")
             end = choice if isinstance(choice, int) else choice.end
-        return pages
+        return tuple(value)
 
     @field_validator("pages", mode="wrap")
     @classmethod
@@ -225,7 +226,10 @@ class PDF(FileInput):
             raise ValueError("Supply a positive PDF page limit")
         if self.pages is None:
             return None
-        last = self.pages[-1]
+        # Document operations identify a physical selection independently of input order.
+        # _lazy_pages already made a Python range ascending in constant space.
+        pages = self.pages if isinstance(self.pages, range) else sorted(self.pages, key=_page_start)
+        last = pages[-1]
         if (last if isinstance(last, int) else last.end) > max_pages:
             raise BoundExceededError(
                 path="processing.max_pages",
@@ -234,7 +238,7 @@ class PDF(FileInput):
             )
         return tuple(
             page
-            for choice in self.pages
+            for choice in pages
             for page in (
                 (choice,) if isinstance(choice, int) else range(choice.start, choice.end + 1)
             )

@@ -150,6 +150,11 @@ you have independently verified the bytes, supply
 `expected_hash=dk.ContentHash(value=original_sha256)` including the
 `sha256:` prefix.
 
+For document intake, `[8, 4]` and `[4, 8]` identify the same selection.
+When retrying an older `ingest_source` or `ingest_source_revision`
+request, keep the original page order. Its key and parser options
+include that order.
+
 A successful `IngestedSource` carries the original `revision`,
 `processing_fingerprint` and exact `evidence`. Its `intake` records the
 parser ID, version and options in `processing`, effective `limits`,
@@ -293,6 +298,9 @@ Use trusted, importable, spawn-compatible `FormatParser` implementations.
 Supply stable, nonblank text for `parser_id` and `parser_version`. Check
 that the host can read the parser configuration and transfer it to a
 fresh process, including any independent `parse_timeout_seconds` ceiling.
+If an item reports an unavailable parser, restore the local configuration
+or assets and retry with the same key and settings. The batch keeps the
+other items in order, including successes already committed.
 Extensions receive the SDK value in `limits.parse_timeout_seconds` and must
 respect limits inside their own libraries and report physical positions
 and unavailable portions accurately. Report all physical pages for a full
