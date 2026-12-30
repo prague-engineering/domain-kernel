@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from hashlib import file_digest
 from importlib import import_module
 from importlib.metadata import PackageNotFoundError, version
@@ -20,12 +21,15 @@ from domain_kernel.shared.hashing import Hashing
 from domain_kernel.shared.validators.runtime_type_validation import RuntimeTypeValidation
 from domain_kernel.sources.application.contracts import CSV, PDF, Document, Excel, document_kind
 from domain_kernel.sources.application.ports import FormatParser
+from domain_kernel.sources.domain.bounds import BoundExceededError, read_size
 from domain_kernel.sources.domain.coverage import CoverageStatus, CoverageUnit
 from domain_kernel.sources.domain.document_formats import (
     DOCUMENT_EXTENSIONS,
     DocumentFormat,
     document_extension,
 )
+from domain_kernel.sources.domain.normalized_budget import NormalizedBudget
+from domain_kernel.sources.domain.parsed import DocumentSpan, ExternalLocation
 from domain_kernel.sources.infrastructure.docling.conversion import _Conversion
 from domain_kernel.sources.infrastructure.docling_tables import (
     check_workbook,
@@ -55,7 +59,6 @@ _MISSING_EXTRA = "Install the Domain Kernel documents extra."
 _MISSING_MODELS = (
     "Provision the selected Docling models in the configured local artifacts directory."
 )
-_CONVERSION_TIMEOUT = 60
 
 
 class _Converter(Protocol):
@@ -90,14 +93,14 @@ class _PipelineOptions(Protocol):
         self,
         *,
         parser_threads: int,
-        document_timeout: int,
+        document_timeout: int | None,
     ) -> object: ...
     def PdfPipelineOptions(  # noqa: N802, PLR0913 - Exact upstream constructor.
         self,
         *,
         artifacts_path: Path,
         accelerator_options: object,
-        document_timeout: int,
+        document_timeout: int | None,
         enable_remote_services: bool,
         do_ocr: bool,
         do_table_structure: bool,
@@ -160,13 +163,25 @@ def _assets_digest(*, directory: Path, ocr: bool) -> str:
     return _directory_digest(directory=directory, folders=folders, missing=_MISSING_MODELS)
 
 
+def _read_document(*, content: AcquiredSource, maximum: int) -> bytes:
+    payload = content.stream.read(size=read_size(extent=content.byte_length, maximum=maximum))
+    if len(payload) > maximum:
+        raise BoundExceededError(
+            path="processing.max_source_bytes",
+            observed=len(payload),
+            message="Select a smaller document.",
+        )
+    if len(payload) != content.byte_length:
+        raise SourceReadError(message="Supply the complete inspected document.")
+    return payload
+
+
 def _page_range(*, descriptor: FileDescriptor, limits: ProcessingLimits) -> tuple[int, int]:
-    if not isinstance(descriptor, PDF) or descriptor.pages is None:
-        return (1, limits.max_pages)
-    end = max(descriptor.pages)
-    if end > limits.max_pages:
-        raise ResourceLimitError(message="Select PDF pages within the configured limit.")
-    return min(descriptor.pages), end
+    if isinstance(descriptor, PDF):
+        pages = descriptor.selected_pages(max_pages=limits.max_pages)
+        if pages is not None:
+            return pages[0], pages[-1]
+    return (1, limits.max_pages)
 
 
 def _convert(  # noqa: PLR0913 - One bounded conversion request.
@@ -185,7 +200,11 @@ def _convert(  # noqa: PLR0913 - One bounded conversion request.
             result = converter.convert(
                 source=docling.DocumentStream(name=name, stream=stream),
                 max_file_size=max(limits.max_source_bytes, len(payload)),
-                max_num_pages=limits.max_pages,
+                # Docling applies max_num_pages to the entire input, even for an
+                # explicitly bounded interval. In that case page_range is the limit.
+                max_num_pages=sys.maxsize
+                if isinstance(descriptor, PDF) and descriptor.pages is not None
+                else limits.max_pages,
                 page_range=page_range,
                 raises_on_error=False,
             )
@@ -224,9 +243,15 @@ def _conversion(
     )
     if result.status.value != "success" and not partial:
         categories = {error.category.value for error in result.errors if error.category is not None}
-        if result.input.page_count > limits.max_pages or categories.intersection(
-            {"timeout", "capacity"}
-        ):
+        if result.input.page_count > limits.max_pages:
+            raise BoundExceededError(
+                path="processing.max_pages",
+                observed=result.input.page_count,
+                message="Select fewer Excel worksheets."
+                if kind is DocumentFormat.XLSX
+                else "Select fewer physical PDF pages.",
+            )
+        if categories.intersection({"timeout", "capacity"}):
             raise ResourceLimitError(
                 message="Keep the document within the configured parser limits."
             )
@@ -235,10 +260,15 @@ def _conversion(
         )
     start, end = page_range
     last = min(end, result.input.page_count) if paginated else 0
-    if isinstance(descriptor, PDF) and descriptor.pages is not None and last < end:
-        raise SourceReadError(message="Select existing PDF pages.")
-    if isinstance(descriptor, PDF) and descriptor.pages is not None:
-        selected = tuple(sorted(descriptor.pages))
+    pages = (
+        descriptor.selected_pages(max_pages=limits.max_pages)
+        if isinstance(descriptor, PDF)
+        else None
+    )
+    if pages is not None:
+        if last < end:
+            raise SourceReadError(message="Select existing PDF pages.")
+        selected = pages
     elif paginated:
         selected = tuple(range(start, last + 1))
     else:
@@ -247,6 +277,7 @@ def _conversion(
         raise ResourceLimitError(message="Keep the document within the configured page limit.")
     return _Conversion(
         document=result.document,
+        page_count=result.input.page_count if kind is DocumentFormat.PDF else None,
         selected_pages=selected,
         page_status=(
             DoclingDocumentMapper.page_status(result=result, selected=selected)
@@ -255,6 +286,23 @@ def _conversion(
         ),
         deferred_media=partial and kind in (DocumentFormat.AUDIO, DocumentFormat.VIDEO),
     )
+
+
+def _omitted_pages(
+    *, converted: _Conversion, total: int, limits: ProcessingLimits
+) -> Iterator[CoverageUnit]:
+    """Describe the omitted tail as an interval without expanding beyond the page cap."""
+    selected = set(converted.selected_pages)
+    for page in range(1, min(total, limits.max_pages) + 1):
+        if page not in selected:
+            yield CoverageUnit(
+                locator=DocumentSpan(page=page, start=0, end=1), status=CoverageStatus.OMITTED
+            )
+    if total > limits.max_pages:
+        yield CoverageUnit(
+            locator=ExternalLocation(key=f"pdf/pages/{limits.max_pages + 1}-{total}"),
+            status=CoverageStatus.OMITTED,
+        )
 
 
 def _validate_custom_chunker(*, chunker: object, fingerprint: str | None) -> None:
@@ -310,7 +358,7 @@ def _xbrl_options(*, taxonomy: Path | None) -> object:
     )
 
 
-def _media_options(*, checkpoint: Path | None) -> object:
+def _media_options(*, checkpoint: Path | None, timeout: int | None) -> object:
     if checkpoint is None or not checkpoint.is_file():
         raise MissingCapabilityError(
             message="Configure a local Whisper checkpoint for audio or video."
@@ -327,7 +375,7 @@ def _media_options(*, checkpoint: Path | None) -> object:
         pipeline_options=AsrPipelineOptions(
             asr_options=WHISPER_TINY_NATIVE.model_copy(update={"repo_id": str(checkpoint)}),
             enable_remote_services=False,
-            document_timeout=_CONVERSION_TIMEOUT,
+            document_timeout=timeout,
         )
     )
 
@@ -499,6 +547,7 @@ class DoclingParser(FormatParser):
         *,
         document: object,
         selected_pages: Sequence[int],
+        budget: NormalizedBudget,
     ) -> Iterator[ParsedText]:
         from docling_core.transforms.chunker.hierarchical_chunker import HierarchicalChunker  # noqa: PLC0415 -- lazy optional chunking adapter
         from docling_core.types.doc.document import DoclingDocument  # noqa: PLC0415 -- lazy optional chunking adapter
@@ -524,9 +573,10 @@ class DoclingParser(FormatParser):
         yield from DoclingDocumentMapper.from_chunks(
             chunks=chunker.chunk(dl_doc=document),
             selected_pages=selected_pages,
+            budget=budget,
         )
 
-    def _pdf_options(self, *, docling: _Docling) -> object:
+    def _pdf_options(self, *, docling: _Docling, timeout: int | None) -> object:
         options = _load(module="docling.datamodel.pipeline_options")
         if not isinstance(options, _PipelineOptions):
             raise MissingCapabilityError(message=_MISSING_EXTRA)
@@ -534,12 +584,12 @@ class DoclingParser(FormatParser):
             return docling.NativePdfFormatOption(
                 pipeline_options=options.NativePdfPipelineOptions(
                     parser_threads=1,
-                    document_timeout=_CONVERSION_TIMEOUT,
+                    document_timeout=timeout,
                 ),
             )
-        return docling.PdfFormatOption(pipeline_options=self._layout_options())
+        return docling.PdfFormatOption(pipeline_options=self._layout_options(timeout=timeout))
 
-    def _layout_options(self) -> object:
+    def _layout_options(self, *, timeout: int | None) -> object:
         if self._artifacts_path is None:
             raise MissingCapabilityError(message=_MISSING_MODELS)
         options = _load(module="docling.datamodel.pipeline_options")
@@ -551,7 +601,7 @@ class DoclingParser(FormatParser):
         return options.PdfPipelineOptions(
             artifacts_path=self._artifacts_path,
             accelerator_options=accelerator.AcceleratorOptions(num_threads=1, device="cpu"),
-            document_timeout=_CONVERSION_TIMEOUT,
+            document_timeout=timeout,
             enable_remote_services=False,
             do_ocr=self._ocr,
             do_table_structure=True,
@@ -572,14 +622,13 @@ class DoclingParser(FormatParser):
         if kind is None:
             raise TypeError("Select a Docling document descriptor.")
         _prerequisites(kind=kind)
-        payload = content.stream.read(size=limits.max_source_bytes + 1)
-        if len(payload) > limits.max_source_bytes:
-            raise ResourceLimitError
+        payload = _read_document(content=content, maximum=limits.max_source_bytes)
         docling = _load(module="docling.document_converter")
         if not isinstance(docling, _Docling):
             raise MissingCapabilityError(message=_MISSING_EXTRA)
         selected = docling.InputFormat(kind.value)
         tables: list[ParsedTable] = []
+        coverage: list[CoverageUnit] = []
         if kind is DocumentFormat.CSV:
             csv = (
                 descriptor
@@ -587,7 +636,7 @@ class DoclingParser(FormatParser):
                 else CSV(location=descriptor.resolved_location())
             )
             payload = csv_payload(raw=payload, descriptor=csv, limits=limits)
-            option = csv_options(descriptor=csv, limits=limits, tables=tables)
+            option = csv_options(descriptor=csv, limits=limits, tables=tables, coverage=coverage)
         else:
             option = self._format_options(
                 kind=kind,
@@ -596,6 +645,7 @@ class DoclingParser(FormatParser):
                 limits=limits,
                 payload=payload,
                 tables=tables,
+                coverage=coverage,
             )
         converter = docling.DocumentConverter(
             allowed_formats=[selected],
@@ -614,15 +664,29 @@ class DoclingParser(FormatParser):
             limits=limits,
             kind=kind,
         )
-        if kind in (DocumentFormat.CSV, DocumentFormat.XLSX, DocumentFormat.XLS):
+        if kind is DocumentFormat.CSV:
+            yield from tables
+            yield from coverage
+            return
+        if kind in (DocumentFormat.XLSX, DocumentFormat.XLS):
+            yield from coverage
             for table in tables:
                 yield table
-                yield from empty_table_unit(table=table)
+                yield from empty_table_unit(
+                    table=table,
+                    header_row=descriptor.header_row if isinstance(descriptor, Excel) else 1,
+                )
             return
-        yield from DoclingDocumentMapper.from_document(converted=converted, limits=limits)
+        # Account for the native conversion before the mapper discards unselected pages.
+        budget = NormalizedBudget(limits=limits)
+        yield from DoclingDocumentMapper.from_document(converted=converted, budget=budget)
+        if converted.page_count is not None:
+            yield from _omitted_pages(
+                converted=converted, total=converted.page_count, limits=limits
+            )
         if self._chunking is not None and kind not in _TRANSCRIPTS:
             yield from self._chunks(
-                document=converted.document, selected_pages=converted.selected_pages
+                document=converted.document, selected_pages=converted.selected_pages, budget=budget
             )
 
     def _format_options(  # noqa: PLR0913 - Configuration for a selected conversion.
@@ -634,11 +698,12 @@ class DoclingParser(FormatParser):
         limits: ProcessingLimits,
         payload: bytes,
         tables: list[ParsedTable],
+        coverage: list[CoverageUnit],
     ) -> object | None:
         if kind is DocumentFormat.PDF:
-            return self._pdf_options(docling=docling)
+            return self._pdf_options(docling=docling, timeout=limits.parse_timeout_seconds)
         if kind in (DocumentFormat.IMAGE, DocumentFormat.METS_GBS):
-            return self._visual_options(kind=kind)
+            return self._visual_options(kind=kind, timeout=limits.parse_timeout_seconds)
         if kind in (DocumentFormat.XLSX, DocumentFormat.XLS):
             if kind is DocumentFormat.XLSX:
                 try:
@@ -650,18 +715,21 @@ class DoclingParser(FormatParser):
                 header_row=descriptor.header_row if isinstance(descriptor, Excel) else 1,
                 limits=limits,
                 tables=tables,
+                coverage=coverage,
             )
         if kind in (DocumentFormat.AUDIO, DocumentFormat.VIDEO, DocumentFormat.XML_XBRL):
             return (
                 _xbrl_options(taxonomy=self._xbrl_taxonomy_path)
                 if kind is DocumentFormat.XML_XBRL
-                else _media_options(checkpoint=self._asr_model_path)
+                else _media_options(
+                    checkpoint=self._asr_model_path, timeout=limits.parse_timeout_seconds
+                )
             )
         if isinstance(descriptor, Document) and kind is DocumentFormat.EBCDIC:
             return _ebcdic_options(descriptor=descriptor)
         return None
 
-    def _visual_options(self, *, kind: DocumentFormat) -> object:
+    def _visual_options(self, *, kind: DocumentFormat, timeout: int | None) -> object:
         if kind is DocumentFormat.IMAGE and not self._ocr:
             raise MissingCapabilityError(
                 message="Configure local Docling layout and OCR assets for images."
@@ -669,7 +737,7 @@ class DoclingParser(FormatParser):
         from docling.datamodel.pipeline_options import PdfPipelineOptions  # noqa: PLC0415
         from docling.document_converter import ImageFormatOption, MetsGbsFormatOption  # noqa: PLC0415
 
-        options = self._layout_options()
+        options = self._layout_options(timeout=timeout)
         if not isinstance(options, PdfPipelineOptions):
             raise MissingCapabilityError(message=_MISSING_EXTRA)
         if kind is DocumentFormat.METS_GBS:

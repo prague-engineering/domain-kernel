@@ -20,7 +20,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 _ADVISORY = "GHSA-rr9w-vmjp-9cg9"
-_BASE = "9f626823bbe1eeb040b150197686ccbfc992d204"
+_BASE = "763b9c7b3a409ed1cf55167fc3a11766c15a6dfe"
 _REPO = "prague-engineering/domain-kernel"
 _BRANCH = "feat/104-reader-diagnostic-baseline"
 _SHA = "c" * 40
@@ -185,7 +185,7 @@ def test_locked_pillow_scope(tmp_path: Path, change: dict[str, str], *, accepted
         "GITHUB_ACTIONS": "true",
         "GITHUB_REPOSITORY": _REPO,
         "GITHUB_EVENT_NAME": "pull_request",
-        "GITHUB_REF": "refs/pull/777/merge",
+        "GITHUB_REF": "refs/pull/172/merge",
         "GITHUB_BASE_REF": "main",
         "GITHUB_HEAD_REF": _BRANCH,
         "GITHUB_RUN_ATTEMPT": "1",
@@ -195,7 +195,7 @@ def test_locked_pillow_scope(tmp_path: Path, change: dict[str, str], *, accepted
         "BASE_SHA": _BASE,
         "HEAD_SHA": _SHA,
         "ISSUE": "171",
-        "TREE": "e9b5f4e52718d8692b0b11c9ba8e5976ba922159",
+        "TREE": "d93fc48f43919057d20984c05d6980afcaf29dc8",
         "CHANGED": "0",
         "MERGED_SHA": _SHA,
         "TODAY": "2027-01-06",
@@ -216,7 +216,7 @@ def test_locked_pillow_scope(tmp_path: Path, change: dict[str, str], *, accepted
     env["PULLS"] = json.dumps(
         [
             {
-                "number": 777,
+                "number": 172,
                 "user": {"login": "matejpalenik"},
                 "body": f"Closes #{env['ISSUE']}\nRefs #104",
                 "state": "closed" if push else "open",

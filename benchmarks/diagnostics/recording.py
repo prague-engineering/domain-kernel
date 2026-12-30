@@ -41,6 +41,9 @@ def _stable_source(source: JsonValue) -> None:
         if isinstance(origin, dict):
             fields = origin.get("fields", origin)
             if isinstance(fields, dict):
+                # FileOrigin omits a null listing version in the SDK record.
+                if fields.get("listing_version") is None:
+                    _ = fields.pop("listing_version", None)
                 for key in ("acquired_at", "provider_scope", "provider_version"):
                     _ = fields.pop(key, None)
 

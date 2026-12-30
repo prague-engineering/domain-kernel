@@ -141,7 +141,9 @@
     "test_graph_download_keeps_credentials_at_graph[True]",
     "test_s3_artifact_recovers_only_the_exact_conditional_write",
     "test_s3_graph_read_requires_exact_manifest",
-    "test_s3_pages_and_reads_the_inspected_version",
+    "test_s3_pages_and_reads_the_inspected_version[configured]",
+    "test_s3_pages_and_reads_the_inspected_version[exact-size]",
+    "test_s3_pages_and_reads_the_inspected_version[platform-maximum]",
 ]
 "tests.integration.sources.test_docling_sources" = [
     "test_chunk_parser_preserves_physical_page_evidence[custom]",

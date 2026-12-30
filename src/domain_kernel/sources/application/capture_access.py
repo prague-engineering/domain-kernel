@@ -9,7 +9,6 @@ from domain_kernel.shared.domain.codecs.record_codec import RecordCodec
 from domain_kernel.shared.errors.resource_limit_error import ResourceLimitError
 from domain_kernel.shared.hashing import Hashing
 from domain_kernel.sources.application.evidence_integrity import evidence_digest
-from domain_kernel.sources.application.file_parsing import check_retained_expansion
 from domain_kernel.sources.application.parsed_sources import capture_excerpts
 from domain_kernel.sources.application.statements import resolve_statement
 from domain_kernel.sources.domain.errors.evidence_unavailable_error import EvidenceUnavailableError
@@ -17,6 +16,7 @@ from domain_kernel.sources.domain.errors.source_revision_mismatch_error import (
     SourceRevisionMismatchError,
 )
 from domain_kernel.sources.domain.models import RetainedDocument, RetainedExcerpt
+from domain_kernel.sources.domain.normalized_budget import check_retained_expansion
 from domain_kernel.sources.domain.parsed import (
     CellRange,
     ParsedPayload,
@@ -62,6 +62,13 @@ def matches_profile(*, result: IngestedSource, profile: SourceProfile | None) ->
     return (
         result.normalized_evidence_digest is not None
         and profile.source == result.revision
+        and (
+            result.intake is None
+            or (
+                result.intake.processing == profile.processing
+                and result.intake.coverage == profile.coverage
+            )
+        )
         and profile.processing.fingerprint == result.processing_fingerprint
         and all(item.processing == profile.processing for item in result.evidence)
         # Without citations the profile alone commits the whole coverage inventory.

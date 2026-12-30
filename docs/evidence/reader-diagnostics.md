@@ -47,10 +47,12 @@ The [capture command](../../benchmarks/diagnostics/__main__.py) checks a
 digest of the installed SDK before and after the cases. For each file in
 path order it hashes the UTF-8 relative path, a zero byte and the binary
 SHA-256 of the file. It excludes Python cache directories. The aggregate
-SHA-256 at integrated base `9f626823bbe1eeb040b150197686ccbfc992d204` is
-`e68e7e1ebf728c9dce6b3fe9134b2aabd17b8bd9eb43d37f789427cc3ecc4791`.
+SHA-256 at integrated base `763b9c7b3a409ed1cf55167fc3a11766c15a6dfe` is
+`d8c5b0a7f4d531e522f4e60a8a7aafa239207e25f152e92a3a905bac3628a251`.
+The installed CSV parser in `sources/infrastructure/docling_tables.py`
+has SHA-256 `fcf0d085a812bb3263d27fe3ad1d077ba71ded0de91be951421fc16d89649a51`.
 The wheel built for this control had SHA-256
-`8a8db108d7e93cbf990165253c9e9230f4ebe59b22cf364ff7ca32a73cb9cf32`.
+`ae0653372c3ce6d1b94248b62173b1c018f89679cc1a236c5f24028c29369ab0`.
 Requalify changed builds, captures, schemas and prompts before a comparison.
 
 Replay emits the original row digests followed by a Pydantic Evals
@@ -160,7 +162,7 @@ checkpoints. Preserve those original bytes and report the limitation.
 The separate [stipulated controls](../../benchmarks/diagnostics/controls.py)
 hold the source, expected roles and condition fixed and vary one checkpoint
 or a declared combination. Their canonical v3 bundle has SHA-256
-`13d0cc86bbc4d7d2bac600b40f0590c2563c839b32e8ee66265d81e7537d289e`.
+`01fbb79a9e3121a7b268b9afd99e2d8467848af97cce3206eeb9ef8a3dd9ca07`.
 Compare the positive row with the selection, adjacent and gap variants.
 Selection drops a holiday condition. The adjacent case also reverses roles
 at issue. With selection unavailable, attribution spans parse to issue.
@@ -251,6 +253,9 @@ numbers and selected groups to the approved SDK and material checks.
 Use exact groups for orientation, direct and fixed retrieval. Never use
 a variable template for extraction-only claims. Preserve the complete
 envelope and independent arrival record even for changing fields.
+The SDK omits a null file listing version from its record. The comparison
+does the same for the evidence and its processing source. It retains any
+supplied listing version and keeps the original request bytes intact.
 For each returned or truncated response, retain the SHA-256
 of the reported endpoint's exact UTF-8 bytes separately from the authorized
 endpoint. Record a separate transport endpoint digest for each observed
@@ -541,11 +546,13 @@ remain historical evidence. The supported SDK retains wire 2.0.
 
 ## Audit decisions for the offline tooling PR
 
-On 30 December 2026 the maintainer accepted two existing dependency
-findings for [#171](https://github.com/prague-engineering/domain-kernel/issues/171).
-The [scope check](../../development/audit_scope.sh) requires the single
-same-repository PR for `feat/104-reader-diagnostic-baseline` against
-`9f626823bbe1eeb040b150197686ccbfc992d204`, or the first main run
+On 30 December 2026 the maintainer renewed the two existing dependency
+decisions for [#171](https://github.com/prague-engineering/domain-kernel/issues/171)
+after the document intake change merged. The
+[scope check](../../development/audit_scope.sh) requires
+[PR #172](https://github.com/prague-engineering/domain-kernel/pull/172)
+from the same repository's `feat/104-reader-diagnostic-baseline` branch against
+`763b9c7b3a409ed1cf55167fc3a11766c15a6dfe`, or the first main run
 for its verified merge. It checks the benchmark tree and Python inputs.
 Raw local audits remain strict. Neither decision changes a version pin,
 release cooldown, publication permission or study authorization.

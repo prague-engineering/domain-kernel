@@ -3,6 +3,9 @@
 Use these recipes to configure the SDK in TOML or Python. For the public types and
 signatures, see the [SDK reference](https://matejpalenik.github.io/domain-kernel/reference/).
 
+For document intake, [reopen the second order after restart](document-intake.md).
+The example uses a local parser, controlled records and no inference gateway.
+
 ## Client and project selection
 
 Load the configuration once, then open existing projects by name.

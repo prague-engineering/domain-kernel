@@ -6,6 +6,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Literal
 
+from domain_kernel.limits import LimitReport
 from domain_kernel.projects.domain.identifiers.project_id import ProjectId
 from domain_kernel.shared.diagnostics.issue import Issue
 from domain_kernel.shared.domain.entities.artifact import Artifact
@@ -21,11 +22,13 @@ from domain_kernel.sources.domain.identifiers.evidence_id import EvidenceId
 from domain_kernel.sources.domain.identifiers.source_id import SourceId
 from domain_kernel.sources.domain.identifiers.source_revision_id import SourceRevisionId
 from domain_kernel.sources.domain.parsed import (
+    CellRange,
     EvidenceLocator,
     ParsedGraph,
     ParsedSourceOrigin,
     ParsedTable,
     ParsedText,
+    cell_offset,
     require_locator,
 )
 from domain_kernel.sources.domain.statements import StatementOrigin
@@ -34,18 +37,19 @@ from domain_kernel.sources.domain.tables import TableProfile
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from domain_kernel.sources.domain.parsed import ParsedPart
+    from domain_kernel.sources.domain.parsed import CellValue, ParsedPart
 
 
 @dataclass(frozen=True, kw_only=True)
 class FileOrigin:
-    """Provider metadata captured with the verified original bytes."""
+    """Acquisition pin and, when distinct, the verified version from the listing."""
 
     reader: str
     provider_scope: str
     location: str
     provider_version: str | None
     acquired_at: datetime
+    listing_version: str | None = field(default=None, metadata={"omit_none": True})
     kind: Literal["file"] = field(default="file", init=False)
 
     def __post_init__(self) -> None:
@@ -55,6 +59,10 @@ class FileOrigin:
         TextValidation.require_text(value=self.location, field="Relative source path")
         if self.provider_version is not None:
             TextValidation.require_text(value=self.provider_version, field="Provider version")
+        if self.listing_version is not None:
+            TextValidation.require_text(value=self.listing_version, field="Listing version")
+            if self.provider_version is None:
+                raise ValueError("Record the acquired version alongside a listing version")
         RuntimeTypeValidation.require_exact(
             value=self.acquired_at, expected=datetime, field="Acquisition time"
         )
@@ -143,9 +151,14 @@ class ProcessingLimits:
     max_pages: int
     max_table_cells: int = 1_000_000
     max_tables: int = 128
+    parse_timeout_seconds: int | None = 300
 
     def __post_init__(self) -> None:
         """Require independent positive exact limits."""
+        if self.parse_timeout_seconds is not None and (
+            type(self.parse_timeout_seconds) is not int or self.parse_timeout_seconds < 1
+        ):
+            raise ValueError("Set a positive parsing timeout or disable it with None")
         for title, value in (
             ("Raw bytes", self.max_source_bytes),
             ("Concurrent sources", self.max_concurrent_sources),
@@ -192,6 +205,44 @@ class OriginalCopy:
             raise ValueError("Retain the exact verified original with an attributed time zone")
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class DocumentIntake:
+    """The actual parser, policy and normalized locations of one document capture."""
+
+    processing: ProcessingRecord
+    limits: LimitReport
+    policy_fingerprint: ContentHash
+    coverage: tuple[CoverageUnit, ...]
+    selected_pages: tuple[int, ...] = ()
+    omitted: tuple[EvidenceLocator, ...] = ()
+
+    def __post_init__(self) -> None:
+        """Keep coverage immutable, distinct and separate from omitted locations."""
+        RuntimeTypeValidation.require_exact(
+            value=self.processing, expected=ProcessingRecord, field="Processing"
+        )
+        RuntimeTypeValidation.require_exact(value=self.limits, expected=LimitReport, field="Limits")
+        RuntimeTypeValidation.require_exact(
+            value=self.policy_fingerprint, expected=ContentHash, field="Policy"
+        )
+        units = SequenceValidation.snapshot_sequence(
+            items=self.coverage, item_type=CoverageUnit, field="Coverage"
+        )
+        pages = SequenceValidation.snapshot_sequence(
+            items=self.selected_pages, item_type=int, field="Selected pages"
+        )
+        if pages != tuple(sorted(set(pages))) or (pages and pages[0] < 1):
+            raise ValueError("Record unique positive physical pages in order")
+        omitted = tuple(self.omitted)
+        for locator in omitted:
+            require_locator(locator=locator)
+        if len({*(unit.locator for unit in units), *omitted}) != len(units) + len(omitted):
+            raise ValueError("Report each selected or omitted location once")
+        object.__setattr__(self, "coverage", units)
+        object.__setattr__(self, "selected_pages", pages)
+        object.__setattr__(self, "omitted", omitted)
+
+
 @dataclass(frozen=True, kw_only=True)
 class IngestedSource:
     """The immutable acquired revision and the outcome of its selected processing."""
@@ -201,6 +252,7 @@ class IngestedSource:
     normalized_evidence_digest: ContentHash | None
     retained_original: OriginalCopy | None = None
     evidence: Sequence[Evidence] = ()
+    intake: DocumentIntake | None = field(default=None, metadata={"omit_none": True})
 
     def __post_init__(self) -> None:
         """Bind retained content to the inspected source digest."""
@@ -237,6 +289,16 @@ class IngestedSource:
             for item in evidence
         ):
             raise ValueError("Bind citations to the exact captured source and processing record")
+        if self.intake is not None:
+            RuntimeTypeValidation.require_exact(
+                value=self.intake, expected=DocumentIntake, field="Intake"
+            )
+            if (
+                self.intake.processing.source != self.revision
+                or self.intake.processing.fingerprint != self.processing_fingerprint
+                or any(item.processing != self.intake.processing for item in evidence)
+            ):
+                raise ValueError("Report the exact processing that issued the citations")
         object.__setattr__(self, "evidence", evidence)
 
     @property
@@ -419,6 +481,32 @@ class EvidenceContent:
     excerpt: str = field(repr=False)
     origin: Origin
     part: ParsedPart = field(repr=False)
+
+    def cell(self, *, locator: CellRange) -> CellValue:
+        """Return a single value only within this exact resolved row citation."""
+        RuntimeTypeValidation.require_exact(value=locator, expected=CellRange, field="Cell")
+        part = self.part
+        if (
+            not isinstance(part, ParsedTable)
+            or len(part.rows) != 1
+            or not isinstance(part.locator, CellRange)
+            or part.locator != self.evidence.locator
+        ):
+            raise ValueError("Resolve an exact spreadsheet row citation before selecting a cell")
+        offset = cell_offset(record=part.locator, width=len(part.columns), locator=locator)
+        return part.rows[0][offset]
+
+    def occurrences(self, *, text: str) -> tuple[int, ...]:
+        """Return every zero-based character offset in the resolved text, including overlaps."""
+        if not isinstance(self.part, ParsedText):
+            raise TypeError("Resolve a text citation before selecting a passage")
+        TextValidation.require_text(value=text, field="Passage")
+        offsets: list[int] = []
+        start = 0
+        while (position := self.part.text.find(text, start)) >= 0:
+            offsets.append(position)
+            start = position + 1
+        return tuple(offsets)
 
 
 @dataclass(frozen=True, kw_only=True)

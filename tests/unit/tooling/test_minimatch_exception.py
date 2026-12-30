@@ -127,7 +127,7 @@ def test_minimatch_disposition(tmp_path: Path, case: str) -> None:
         pytest.skip("The GitHub runner uses bash and jq")
     push = case in {"merge", "other-merge", "rerun", "unconfirmed", "tag"}
     pull = {
-        "number": 777,
+        "number": 172,
         "user": {"login": "another" if case == "wrong-owner" else "matejpalenik"},
         "state": "closed" if push else "open",
         "body": "Refs #171" if case == "wrong-issue" else "Closes #171\r\nRefs #104",
@@ -160,7 +160,7 @@ def test_minimatch_disposition(tmp_path: Path, case: str) -> None:
         "GITHUB_ACTIONS": "false" if case == "local" else "true",
         "GITHUB_REPOSITORY": "other/repo" if case == "other-repository" else _REPO,
         "GITHUB_EVENT_NAME": "push" if push else "pull_request",
-        "GITHUB_REF": "refs/heads/main" if push else "refs/pull/777/merge",
+        "GITHUB_REF": "refs/heads/main" if push else "refs/pull/172/merge",
         "GITHUB_BASE_REF": "other" if case == "other-target" else "main",
         "GITHUB_HEAD_REF": "other" if case == "other-branch" else _BRANCH,
         "GITHUB_RUN_ATTEMPT": "2" if case == "rerun" else "1",
@@ -168,10 +168,10 @@ def test_minimatch_disposition(tmp_path: Path, case: str) -> None:
         "HEAD_REPOSITORY": "other/repo" if case == "fork" else _REPO,
         "BASE_SHA": "d" * 40
         if case == "other-base"
-        else "9f626823bbe1eeb040b150197686ccbfc992d204",
+        else "763b9c7b3a409ed1cf55167fc3a11766c15a6dfe",
         "NOW": {"expired": "1798838953", "missing-time": ""}.get(case, "1798838952"),
         "HEAD_SHA": "a" * 40 if case == "wrong-head" else _SHA,
-        "TREE": "a" * 40 if case == "wrong-tree" else "e9b5f4e52718d8692b0b11c9ba8e5976ba922159",
+        "TREE": "a" * 40 if case == "wrong-tree" else "d93fc48f43919057d20984c05d6980afcaf29dc8",
         "PULLS": json.dumps([pull] * {"no-pr": 0, "second-pr": 2}.get(case, 1)),
         "OSV": "" if case == "unavailable" else json.dumps(osv),
         "NPM": json.dumps(npm),

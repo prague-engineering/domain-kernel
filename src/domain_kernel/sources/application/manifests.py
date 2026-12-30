@@ -12,7 +12,7 @@ from domain_kernel.configuration import ConfigurationModel
 from domain_kernel.projects.domain.identifiers.project_id import ProjectId  # noqa: TC001 - Runtime manifest schema.
 from domain_kernel.shared.diagnostics.issue import Issue  # noqa: TC001 - Runtime manifest schema.
 from domain_kernel.shared.hashing import Hashing
-from domain_kernel.shared.identifiers.content_hash import ContentHash  # noqa: TC001 - Runtime manifest schema.
+from domain_kernel.shared.identifiers.content_hash import ContentHash
 from domain_kernel.sources.application.contracts import (
     IngestionStage,
     ParsedSource,
@@ -23,6 +23,19 @@ from domain_kernel.sources.application.contracts import (
     Statement,
 )
 from domain_kernel.sources.domain.identifiers.source_manifest_id import SourceManifestId  # noqa: TC001 - Runtime manifest schema.
+
+_DOCUMENT_KEY = "dk-document-entry-"
+
+
+def is_document_child_key(*, key: str) -> bool:
+    """Recognize the complete generated shape, leaving ordinary text keys available."""
+    if not key.startswith(_DOCUMENT_KEY):
+        return False
+    try:
+        _ = ContentHash(value=key.removeprefix(_DOCUMENT_KEY))
+    except ValueError:
+        return False
+    return True
 
 
 class ManifestItem(ConfigurationModel):
@@ -100,7 +113,7 @@ class SourceManifest(ManifestPayload):
 
 def child_request_key(*, manifest_id: SourceManifestId, entry: SourceEntry) -> str:
     """Bind one child request to its manifest and exact selected provider entry."""
-    return Hashing.hash_json(
+    digest = Hashing.hash_json(
         value=(
             "source-manifest-entry-v1",
             manifest_id.value,
@@ -110,3 +123,4 @@ def child_request_key(*, manifest_id: SourceManifestId, entry: SourceEntry) -> s
             entry.provider_version,
         )
     ).value
+    return _DOCUMENT_KEY + digest if manifest_id.value.startswith("document-") else digest

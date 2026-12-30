@@ -7,7 +7,7 @@ from base64 import b64decode
 from hashlib import sha256
 from pathlib import Path
 from tempfile import gettempdir
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, final
 
 from domain_kernel.shared.errors.missing_capability_error import MissingCapabilityError
 
@@ -51,22 +51,37 @@ _DIGEST = "446a9538cb6c348e3516120d7c08b09f57c36495e2acfffe59a5bf8b0cfb1a2d"
 _MISSING = "Provision the pinned o200k_base vocabulary locally or select hierarchical chunking."
 
 
+@final
+class MissingVocabularyError(MissingCapabilityError):
+    """Identify a missing local vocabulary without transferring paths or parser messages."""
+
+    def __init__(self) -> None:
+        """Suggest an offline recovery for the pinned component."""
+        super().__init__(message=_MISSING)
+
+
+def vocabulary_cache() -> str:
+    """Resolve the host cache before worker scratch isolation and preserve opt-out."""
+    configured = os.environ.get("TIKTOKEN_CACHE_DIR")
+    return str(Path(gettempdir()) / "data-gym-cache") if configured is None else configured
+
+
 def vocabulary(*, path: Path | None) -> bytes:
     """Verify local bytes at use and leave a missing or substituted cache untouched."""
     if path is None:
-        cache = os.environ.get("TIKTOKEN_CACHE_DIR")
+        cache = vocabulary_cache()
         if cache == "":
-            raise MissingCapabilityError(message=_MISSING)
-        path = (Path(cache) if cache else Path(gettempdir()) / "data-gym-cache") / _NAME
+            raise MissingVocabularyError
+        path = Path(cache) / _NAME
     try:
         if path.is_symlink() or not path.is_file():
-            raise MissingCapabilityError(message=_MISSING)
+            raise MissingVocabularyError
         with path.open("rb") as stream:
             data = stream.read(4 * 1024 * 1024)
     except OSError:
-        raise MissingCapabilityError(message=_MISSING) from None
+        raise MissingVocabularyError from None
     if sha256(data).hexdigest() != _DIGEST:
-        raise MissingCapabilityError(message=_MISSING)
+        raise MissingVocabularyError
     return data
 
 

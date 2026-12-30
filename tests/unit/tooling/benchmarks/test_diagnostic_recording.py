@@ -2,9 +2,17 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
-from benchmarks.diagnostics.recording import Attempt, Conditions, Specification, Work
+from benchmarks.diagnostics.recording import (
+    Attempt,
+    Conditions,
+    Specification,
+    Work,
+    request_digest,
+)
 from benchmarks.diagnostics.trace import fingerprint
 from tests.support.diagnostic import PIN, plan, request_payload
 
@@ -20,6 +28,24 @@ EXPECTED = Conditions(
     order=1,
     work="cold",
 )
+
+
+@pytest.mark.parametrize("static", [True, False])
+def test_request_preserves_distinct_listing_versions(*, static: bool) -> None:
+    """A missing listing pin has the same meaning as the SDK's omitted null field."""
+
+    def digest(origin: dict[str, str | None]) -> str:
+        source = {"origin": origin}
+        citation = {"source": source, "processing": {"source": source}}
+        payload = json.dumps({"inputs": [{"evidence": [citation]}]})
+        return request_digest(payload, static=static)
+
+    absent = digest({})
+    first = digest({"listing_version": "v1"})
+    second = digest({"listing_version": "v2"})
+    assert digest({"listing_version": None}) == absent
+    assert first != second
+    assert absent not in (first, second)
 
 
 def _work() -> Work:

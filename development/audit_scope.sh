@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# The maintainer approved one PR for #171 and the first run on its verified squash.
-base=9f626823bbe1eeb040b150197686ccbfc992d204
+# The maintainer approved PR #172 and the first run on its verified squash.
+base=763b9c7b3a409ed1cf55167fc3a11766c15a6dfe
 repository=prague-engineering/domain-kernel
 branch=feat/104-reader-diagnostic-baseline
 
@@ -14,19 +14,19 @@ approved_scope() {
           "$GITHUB_RUN_ATTEMPT" != 1 ]]; then
     return 1
   fi
-  [[ "$(git rev-parse HEAD:benchmarks)" == e9b5f4e52718d8692b0b11c9ba8e5976ba922159 ]] || return 1
+  [[ "$(git rev-parse HEAD:benchmarks)" == d93fc48f43919057d20984c05d6980afcaf29dc8 ]] || return 1
   shasum -a 256 -c <<'HASHES' || return 1
 ba76b0d0df90189a80f69950b4677502c8720c8afe96658c569eaabb14353e3e  pyproject.toml
 c96a44ac0fd677d17a0cf6a1fd69975ef7f106e16fad0b1b4e7366ccab9a6d4d  uv.lock
 HASHES
 
-  # Freeze precedes PR creation. Require exactly one match across open AND closed PRs.
+  # Require the same unique PR across open and closed matches.
   gh api --method GET "repos/$repository/pulls" -f state=all -f base=main \
     -f "head=prague-engineering:$branch" -F per_page=2 |
     jq -se --arg ref "$GITHUB_REF" --arg head "${HEAD_SHA:-}" --arg sha "$GITHUB_SHA" \
       --arg branch "$branch" --arg repo "$repository" '
       length == 1 and (.[0] | type == "array" and length == 1 and (.[0] |
-        .user.login == "matejpalenik" and .base.ref == "main" and
+        .number == 172 and .user.login == "matejpalenik" and .base.ref == "main" and
         .head.ref == $branch and .head.repo.full_name == $repo and
         (.body | split("\n") | map(rtrimstr("\r")) | index("Closes #171") != null) and
         (if $ref == "refs/heads/main" then
