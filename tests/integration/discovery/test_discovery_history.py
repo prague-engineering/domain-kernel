@@ -204,7 +204,11 @@ async def test_history_diagnostics_and_journal_are_independently_authorized(
     (request,) = history.invocations[0].requests
     first, failure = request.attempts
     assert first.outcome == "invalid"
-    assert first.replay.available == retained
+    assert not first.replay.available
+    assert first.replay.response == ("removed" if retained else "omitted")
+    assert first.replay.request == ("available" if retained else "omitted")
+    assert first.diagnostic is not None
+    assert str(first.ceiling_bytes) in first.diagnostic
     assert failure.outcome == "failed"
     assert not failure.replay.available
     assert len(set(sent)) == 1
@@ -225,7 +229,8 @@ async def test_history_diagnostics_and_journal_are_independently_authorized(
             strict=True,
         )
     assert all((body is not None) == retained for body, _ in records)
-    assert (raw.encode() in (records[0][1] or b"")) == retained
+    assert records[0][1] is None
+    assert raw.encode() not in journal.read_bytes()
     assert records[1][1] is None
     private = workspace / "inference" / "receipt-key.sqlite3"
     assert private.stat().st_mode & 0o077 == 0
