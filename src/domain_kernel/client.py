@@ -13,6 +13,7 @@ from domain_kernel._composition import (
     transaction_resources,
 )
 from domain_kernel._gateway_binding import bind_gateway
+from domain_kernel._history_access import WorkspaceHistoryAccess
 from domain_kernel._settings import load_settings
 from domain_kernel.configuration import FilesystemReader
 from domain_kernel.discovery.application.settings.extraction_settings import ExtractionSettings
@@ -78,22 +79,22 @@ class Client:
         )
         gateway = self._settings.configuration.model_gateway
         policy = self._settings.configuration.inference
+        access = WorkspaceInferenceAccess(
+            resources=self._resources,
+            policy=policy,
+            actor=self._principal.actor,
+            authority=self._integrations.data_authority,
+            responses=config_value.retention.model_responses,
+            requests=config_value.retention.model_requests,
+            state_directory=self._settings.base_dir / ".domain-kernel" / "inference",
+        )
+        bound = None if gateway is None else bind_gateway(gateway=gateway, access=access)
         self._extraction_settings = (
             None
-            if gateway is None
+            if bound is None
             else ExtractionSettings(
-                gateway=bind_gateway(
-                    gateway=gateway,
-                    access=WorkspaceInferenceAccess(
-                        resources=self._resources,
-                        policy=policy,
-                        actor=self._principal.actor,
-                        authority=self._integrations.data_authority,
-                        responses=config_value.retention.model_responses,
-                        requests=config_value.retention.model_requests,
-                        state_directory=self._settings.base_dir / ".domain-kernel" / "inference",
-                    ),
-                ),
+                gateway=bound,
+                history=WorkspaceHistoryAccess(gateway=bound, access=access),
                 timeout_seconds=policy.timeout_seconds,
                 max_attempts=policy.max_attempts,
                 max_input_bytes=policy.max_input_bytes,

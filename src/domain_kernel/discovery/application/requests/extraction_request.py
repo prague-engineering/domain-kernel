@@ -30,3 +30,4 @@ class ExtractionRequest:
     schema_version: str | None = None
     schema_sources: tuple[DiscoveryDraft, ...] | None = None
     schema_prior: DiscoveryDraft | None = None
+    processings: tuple[tuple[str, ...], ...] | None = None

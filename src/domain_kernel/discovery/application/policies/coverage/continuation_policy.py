@@ -23,10 +23,35 @@ if TYPE_CHECKING:
     from domain_kernel.modeling.domain.identifiers.definition_id import DefinitionId
     from domain_kernel.shared.domain.entities.definition import Definition
     from domain_kernel.shared.domain.types.definition_reference import DefinitionReference
+    from domain_kernel.sources.domain.models import Evidence, SourceRevision
 
 
 class ContinuationPolicy:
     """Recover only the work deferred by an inspected discovery run."""
+
+    @staticmethod
+    def selection(
+        *, source: SourceRevision, parents: tuple[DiscoveryDraft, ...]
+    ) -> DiscoveryCoverage | None:
+        """Distinguish a new source from an inherited source with no remaining windows."""
+        for parent in parents:
+            if source in parent.source_revisions:
+                return next(
+                    (item for item in parent.coverage if item.source == source),
+                    DiscoveryCoverage(source=source, windows=()),
+                )
+        return None
+
+    @staticmethod
+    def excerpt(*, coverage: DiscoveryCoverage, citation: Evidence, text: str) -> str:
+        """Expose only deferred Unicode spans. Mark discontinuities within a single citation."""
+        windows = sorted(
+            (item for item in coverage.deferred if item.evidence == citation),
+            key=lambda item: item.start,
+        )
+        if not windows or any(item.end > len(text) for item in windows):
+            raise InferenceError(message="Reopen the exact deferred source window.")
+        return "\n[…]\n".join(text[item.start : item.end] for item in windows)
 
     @staticmethod
     def select_windows(

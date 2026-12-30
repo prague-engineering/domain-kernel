@@ -5,6 +5,10 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, final, override
 
+from domain_kernel.discovery.application.dispatch_evidence import DispatchEvidence
+from domain_kernel.discovery.application.policies.discovery_history_policy import (
+    DiscoveryHistoryPolicy,
+)
 from domain_kernel.discovery.application.protocols.extraction_transaction import (
     ExtractionTransaction,
 )
@@ -22,9 +26,12 @@ if TYPE_CHECKING:
     from domain_kernel.discovery.application.protocols.discovery_transaction import (
         DiscoveryTransaction,
     )
+    from domain_kernel.discovery.application.protocols.history_access import HistoryAccess
+    from domain_kernel.discovery.domain.identifiers.discovery_draft_id import DiscoveryDraftId
     from domain_kernel.discovery.domain.snapshots.discovery_draft import DiscoveryDraft
     from domain_kernel.discovery.domain.snapshots.discovery_result import DiscoveryResult
     from domain_kernel.discovery.domain.value_objects.discovery_coverage import DiscoveryCoverage
+    from domain_kernel.discovery.domain.value_objects.discovery_history import DiscoveryHistory
     from domain_kernel.discovery.domain.value_objects.held_relationship import HeldRelationship
     from domain_kernel.discovery.domain.value_objects.relationship_binding import (
         RelationshipBinding,
@@ -45,11 +52,13 @@ class InspectDiscoveryService(InspectDiscovery):
         scope: ModelScope,
         resources: UnitOfWorkFactory[DiscoveryTransaction],
         guidance: GuidanceAccess,
+        captures: HistoryAccess | None = None,
     ) -> None:
         """Capture only the scope and resources needed for inspection."""
         self._scope = scope
         self._resources = resources
         self._guidance = guidance
+        self._captures = captures
 
     @asynccontextmanager
     async def _transaction(self) -> AsyncGenerator[DiscoveryTransaction]:
@@ -70,6 +79,49 @@ class InspectDiscoveryService(InspectDiscovery):
             ).snapshot
         self._guidance.require_read(prompt=result.prompt, run_id=result.id)
         return result
+
+    @override
+    async def history(self, *, run_id: DiscoveryRunId) -> DiscoveryHistory:
+        """Read one authorized run. Never dispatch or mutate it during inspection."""
+        RuntimeTypeValidation.require_exact(
+            value=run_id, expected=DiscoveryRunId, field="Discovery run ID"
+        )
+        deferred: set[DiscoveryDraftId] = set()
+        checks = {}
+        async with self._transaction() as transaction:
+            run = await transaction.discovery_runs.get(scope=self._scope, run_id=run_id)
+            unmatched = await DispatchEvidence.unmatched(transaction=transaction, run=run)
+            if run.ledger and isinstance(transaction, ExtractionTransaction):
+                for task in run.tasks:
+                    if task.draft_id is not None:
+                        draft = await transaction.extraction.draft(
+                            identifier=task.draft_id, scope=self._scope
+                        )
+                        if any(manifest.has_deferred for manifest in draft.coverage):
+                            deferred.add(task.draft_id)
+                current = (
+                    run.admissions[-1].frame.draft_id
+                    if run.admissions
+                    else run.snapshot.discovery_id
+                )
+                if current is not None:
+                    result = await transaction.extraction.draft(
+                        identifier=current, scope=self._scope
+                    )
+                    checks = DiscoveryHistoryPolicy.checks(result)
+        availability = {}
+        if run.ledger and self._captures:
+            availability = await self._captures.availability(
+                version=run.ledger.key_version,
+                captures=tuple(c for item in run.ledger.invocations for c in item.captures),
+            )
+        return DiscoveryHistoryPolicy.project(
+            run=run,
+            availability=availability,
+            deferred=frozenset(deferred),
+            checks=checks,
+            unmatched=unmatched,
+        )
 
     @override
     async def bindings(

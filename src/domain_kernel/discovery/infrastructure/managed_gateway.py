@@ -68,15 +68,22 @@ class ManagedInferenceGateway(ModelGateway):
             raise DispatchDeniedError(
                 message="Supply a valid request schema and context."
             ) from None
-        async with EffectGuard.effect_guard(access=self.access, request=request):
+        client_request_id = uuid4().hex
+        async with EffectGuard.effect_guard(
+            access=self.access,
+            request=request,
+            content=handoff.content,
+            client_request_id=client_request_id,
+        ):
             raw, _ = await Release(handoff=handoff, access=self.access).post(
                 api_key=self.api_key,
                 timeout_seconds=request.timeout_seconds,
-                request_id=uuid4().hex,
+                request_id=client_request_id,
             )
-        try:
-            return LiteLLMResponseMapper.to_response(
-                completion=LiteLLMResponseMapper.parse(raw=raw), endpoint=handoff.destination.url
-            )
-        except (TypeError, ValueError):
-            raise InferenceError(message="Verify the configured response format.") from None
+            try:
+                return LiteLLMResponseMapper.to_response(
+                    completion=LiteLLMResponseMapper.parse(raw=raw),
+                    endpoint=handoff.destination.url,
+                )
+            except (TypeError, ValueError):
+                raise InferenceError(message="Verify the configured response format.") from None

@@ -59,6 +59,12 @@ class DiscoveryRunLinks:
     @staticmethod
     def _requested(*, request: OperationRow, run: DiscoveryRun) -> bool:
         """Check the original discovery inputs, including compatible historical retry forms."""
+        if run.ledger is not None:
+            return DiscoveryRunLinks._matches(
+                run=run, request=request, intent=DiscoveryIntent.binding(run=run)
+            )
+        if run.snapshot.experiment_from_id is not None:
+            return False
         prompt = run.snapshot.prompt
         intent = DiscoveryIntent.current(
             revisions=tuple(task.source for task in run.tasks), prompt=prompt
@@ -95,8 +101,14 @@ class DiscoveryRunLinks:
                 .limit(2)
             )
         ).all()
-        if len(requests) != 1:
+        experiment = run.snapshot.experiment_from_id
+        if len(requests) != 1 or (
+            experiment is not None
+            and await session.get(_DiscoveryRow, (row.project_id, row.model_id, experiment.value))
+            is None
+        ):
             return False
+
         (request,) = requests
         with catalog_values():
             if OperationMapper.outcome(row=request).resource_kind != "discovery_run":
@@ -123,7 +135,7 @@ class DiscoveryRunLinks:
                 operation=request.operation,
                 key=parent.value,
                 actor=ancestor.actor,
-                intent=parent.value,
+                intent=parent.value if run.ledger is None else DiscoveryIntent.binding(run=run),
             ).request_hash.value
         )
 

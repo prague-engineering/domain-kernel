@@ -13,6 +13,7 @@ import pytest
 import domain_kernel as dk
 from domain_kernel.discovery.domain.snapshots.discovery_run import DiscoveryRun
 from domain_kernel.discovery.domain.snapshots.extraction_intent import ExtractionIntent
+from domain_kernel.shared.application.idempotency.invocation import Invocation
 from domain_kernel.shared.domain.codecs.record_codec import RecordCodec
 from tests.support.discovery.create_discovery_workspace import create_discovery_workspace
 from tests.support.discovery.v23_gateway import V23Gateway
@@ -235,9 +236,33 @@ async def test_source_checkpoint_can_await_alignment(tmp_path: Path, *, legacy: 
             discovery_id=task.draft_id if legacy else None,
             reconciliation_id=None,
         )
-        checkpoint = replace(
-            run, snapshot=pending, schema_version=None if legacy else run.schema_version
-        )
+        checkpoint = replace(run, snapshot=pending)
+        if legacy:
+            # A pre-v23 run has neither the new execution header nor an operation bound
+            # to its DKEX1 commitment. Recreate both halves of the historical pair.
+            checkpoint = replace(checkpoint, schema_version=None, ledger=None, admissions=())
+            intent = (
+                RecordCodec.to_value(value=(source,)),
+                result.prompt.additional_instructions,
+                result.prompt.prompt_override,
+                RecordCodec.to_value(value=result.prompt.schema_options),
+            )
+            previous = Invocation.resolve(
+                project_id=result.scope.project_id,
+                model_id=result.scope.model_id,
+                actor=run.actor,
+                operation="discover",
+                key=None,
+                intent=intent,
+            )
+            assert (
+                conn.execute(
+                    """UPDATE dk_operation SET request_hash=?,result_kind='discovery_run',
+                       result_version=NULL WHERE result_id=? AND operation='discover'""",
+                    (previous.request_hash.value, result.id.value),
+                ).rowcount
+                == 1
+            )
         _ = conn.execute(
             "UPDATE dk_discovery_run SET content=? WHERE id=?",
             (RecordCodec.encode(value=checkpoint), result.id.value),
@@ -246,6 +271,18 @@ async def test_source_checkpoint_can_await_alignment(tmp_path: Path, *, legacy: 
     client = dk.Client(actor="editor", config=dk.ClientConfiguration(base_dir=tmp_path))
     assert (await client.inspect_database()).status == "ready"
     assert await model.get_discovery_run(run_id=result.id) == pending
+    if legacy:
+        before = await asyncio.to_thread(path.read_bytes)
+        history = await model.get_discovery_history(run_id=pending.id)
+        assert not history.invocations
+        assert history.mechanism is None
+        (reader,) = (item for item in history.completed_steps if item.operation == "reader")
+        assert reader.draft_id == task.draft_id
+        assert reader.dispatch == reader.measurement_source == "unknown"
+        assert not reader.attempt_ids
+        assert reader.replay is None
+        assert await model.get_discovery_history(run_id=pending.id) == history
+        assert await asyncio.to_thread(path.read_bytes) == before
 
 
 async def test_continuation_can_reuse_a_completed_source_checkpoint(tmp_path: Path) -> None:
@@ -289,3 +326,40 @@ async def test_continuation_can_reuse_a_completed_source_checkpoint(tmp_path: Pa
     assert (await client.inspect_database()).status == "ready"
     assert await model.get_discovery_run(run_id=child.id) == child
     assert await model.get_discovery_coverage(run_id=child.id, source=first) is None
+
+
+async def test_missing_attempt_header_is_not_a_proven_absence(tmp_path: Path) -> None:
+    gateway = V23Gateway()
+    model, source = await create_discovery_workspace(path=tmp_path, gateway=gateway)
+    result = await model.discover(sources=[source])
+    original = await model.get_discovery_history(run_id=result.id)
+    (request, *_) = original.invocations[0].requests
+    (attempt,) = request.attempts
+    calls = len(gateway.requests)
+    path = tmp_path / ".domain-kernel/state.sqlite3"
+    with closing(sqlite3.connect(database=path)) as conn, conn:
+        run = _run(conn=conn, result=result)
+        assert run.ledger is not None
+        (record,) = run.ledger.invocations
+        hidden = replace(request, attempts=())
+        header = replace(record.header, requests=(hidden, *record.header.requests[1:]))
+        masked = replace(run.ledger, invocations=(replace(record, header=header),))
+        _ = conn.execute(
+            "UPDATE dk_discovery_run SET content=? WHERE id=?",
+            (RecordCodec.encode(value=replace(run, ledger=masked)), result.id.value),
+        )
+    before = await asyncio.to_thread(path.read_bytes)
+    client = dk.Client(actor="editor", config=dk.ClientConfiguration(base_dir=tmp_path))
+    reopened = await (await client.get_project(name="recruitment")).get_model(name="locators")
+    observed = await reopened.get_discovery_history(run_id=result.id)
+    (missing,) = (step for step in observed.outstanding_steps if step.id == request.id)
+    assert missing.request_id == request.id
+    assert missing.dispatch == missing.measurement_source == "unknown"
+    assert missing.attempt_ids == (attempt.id,)
+    assert missing.replay is None
+    assert observed.completed_steps == tuple(
+        step for step in original.completed_steps if step.id != request.id
+    )
+    assert await reopened.get_discovery_history(run_id=result.id) == observed
+    assert len(gateway.requests) == calls
+    assert await asyncio.to_thread(path.read_bytes) == before

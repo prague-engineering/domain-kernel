@@ -34,6 +34,7 @@ if TYPE_CHECKING:
     from domain_kernel.discovery.application.protocols.schema_stage_call import SchemaStageCall
     from domain_kernel.discovery.application.requests.inference_input import InferenceInput
     from domain_kernel.discovery.application.results.model_response import ModelResponse
+    from domain_kernel.discovery.application.services.reader_recorder import ReaderRecorder
     from domain_kernel.discovery.domain.snapshots.discovery_draft import DiscoveryDraft
     from domain_kernel.discovery.domain.snapshots.extraction_intent import ExtractionIntent
 
@@ -56,11 +57,12 @@ class CompactDiscovery:
     maximum: int
     max_input_bytes: int
     attempts: int
+    recorder: ReaderRecorder | None = None
 
     @property
     def runner(self) -> CompactStageRunner:
         """The provider dispatch policy for the current captured draft."""
-        return CompactStageRunner(call=self.call, attempts=self.attempts)
+        return CompactStageRunner(call=self.call, attempts=self.attempts, recorder=self.recorder)
 
     @property
     def evidence_budget(self) -> int:

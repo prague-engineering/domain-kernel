@@ -57,13 +57,16 @@ from domain_kernel.discovery.domain.value_objects.discovery_context import Disco
 from domain_kernel.discovery.domain.value_objects.discovery_coverage import DiscoveryCoverage
 from domain_kernel.discovery.domain.value_objects.discovery_failure import DiscoveryFailure
 from domain_kernel.discovery.domain.value_objects.discovery_gap import DiscoveryGap
+from domain_kernel.discovery.domain.value_objects.discovery_history import DiscoveryHistory
 from domain_kernel.discovery.domain.value_objects.discovery_outcome import DiscoveryOutcome
 from domain_kernel.discovery.domain.value_objects.discovery_progress import DiscoveryProgress
 from domain_kernel.discovery.domain.value_objects.discovery_prompt import DiscoveryPrompt
 from domain_kernel.discovery.domain.value_objects.discovery_source_context import (
     DiscoverySourceContext,
 )
+from domain_kernel.discovery.domain.value_objects.discovery_step import DiscoveryStep
 from domain_kernel.discovery.domain.value_objects.discovery_window import DiscoveryWindow
+from domain_kernel.discovery.domain.value_objects.dispatch_attempt import DispatchAttempt
 from domain_kernel.discovery.domain.value_objects.endpoint_binding import EndpointBinding
 from domain_kernel.discovery.domain.value_objects.evidence_capture import EvidenceCapture
 from domain_kernel.discovery.domain.value_objects.evidence_entry import EvidenceEntry
@@ -75,6 +78,8 @@ from domain_kernel.discovery.domain.value_objects.held_relationship import HeldR
 from domain_kernel.discovery.domain.value_objects.interpretation_context import (
     InterpretationContext,
 )
+from domain_kernel.discovery.domain.value_objects.journal_read import JournalRead
+from domain_kernel.discovery.domain.value_objects.logical_request import LogicalRequest
 from domain_kernel.discovery.domain.value_objects.pipeline_descriptor import PipelineDescriptor
 from domain_kernel.discovery.domain.value_objects.proposal_assertion import ProposalAssertion
 from domain_kernel.discovery.domain.value_objects.proposal_batch import ProposalBatch
@@ -82,8 +87,11 @@ from domain_kernel.discovery.domain.value_objects.proposal_citation import Propo
 from domain_kernel.discovery.domain.value_objects.proposal_group import ProposalGroup
 from domain_kernel.discovery.domain.value_objects.proposal_limits import ProposalLimits
 from domain_kernel.discovery.domain.value_objects.proposal_member import ProposalMember
+from domain_kernel.discovery.domain.value_objects.provider_report import ProviderReport
+from domain_kernel.discovery.domain.value_objects.reader_invocation import ReaderInvocation
 from domain_kernel.discovery.domain.value_objects.record_claim import RecordClaim
 from domain_kernel.discovery.domain.value_objects.relationship_binding import RelationshipBinding
+from domain_kernel.discovery.domain.value_objects.replay_availability import ReplayAvailability
 from domain_kernel.discovery.domain.value_objects.reported_usage import ReportedUsage
 from domain_kernel.discovery.domain.value_objects.schema_discovery_options import (
     SchemaDiscoveryOptions,
@@ -1029,6 +1037,7 @@ __all__ = [
     "DiscoveryDraftId",
     "DiscoveryFailure",
     "DiscoveryGap",
+    "DiscoveryHistory",
     "DiscoveryInput",
     "DiscoveryOutcome",
     "DiscoveryPipeline",
@@ -1040,7 +1049,9 @@ __all__ = [
     "DiscoverySourceContext",
     "DiscoveryStage",
     "DiscoveryStageRoute",
+    "DiscoveryStep",
     "DiscoveryWindow",
+    "DispatchAttempt",
     "DispatchDeniedError",
     "DispatchUncertainError",
     "DistinctDefinitionsCheck",
@@ -1125,6 +1136,7 @@ __all__ = [
     "Issue",
     "IssueSeverity",
     "IssuedWitnessId",
+    "JournalRead",
     "JsonSchemaDocument",
     "JsonSchemaMapping",
     "JsonSchemaProjection",
@@ -1154,6 +1166,7 @@ __all__ = [
     "LocalReplayGateway",
     "LocalizedDescription",
     "LocalizedLabel",
+    "LogicalRequest",
     "MaintenanceError",
     "MaintenanceWindow",
     "ManagedInferenceGateway",
@@ -1279,6 +1292,7 @@ __all__ = [
     "ProposalValidationError",
     "ProposalValidator",
     "ProposedSupport",
+    "ProviderReport",
     "PublicationAuthority",
     "PublicationAuthorization",
     "PublicationBlockedError",
@@ -1300,6 +1314,7 @@ __all__ = [
     "RdfProjection",
     "RdfProjectionFormat",
     "RdfSyntax",
+    "ReaderInvocation",
     "ReaderLocation",
     "Readiness",
     "ReadinessCheck",
@@ -1340,6 +1355,7 @@ __all__ = [
     "RemovalCapability",
     "RemovalPlan",
     "RemovalResult",
+    "ReplayAvailability",
     "ReplayUnavailableError",
     "ReportedUsage",
     "RepresentationSupport",

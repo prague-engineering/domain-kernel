@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import text, update
+from sqlalchemy import select, text, update
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import create_async_engine
 
@@ -176,7 +176,7 @@ async def test_sessions_are_isolated_and_nested_transactions_are_rejected(
     assert materialized == project
 
 
-@pytest.mark.parametrize("version", ["14", "15", "16"])
+@pytest.mark.parametrize("version", ["14", "15", "16", "17", "18", "20"])
 async def test_postgres_rejects_workspaces_without_required_evidence_commitments(
     database_backend: DatabaseBackend,
     version: str,
@@ -193,6 +193,8 @@ async def test_postgres_rejects_workspaces_without_required_evidence_commitments
             _ = await Client(config=database_backend.config).list_projects()
         with pytest.raises(DatabaseSchemaError):
             await SchemaManager(settings=settings).initialize()
+        async with scoped.begin() as connection:
+            assert await connection.scalar(select(SchemaRow.version)) == version
     finally:
         await engine.dispose()
 

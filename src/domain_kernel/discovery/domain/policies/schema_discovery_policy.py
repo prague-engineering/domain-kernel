@@ -28,6 +28,7 @@ class SchemaDiscoveryPolicy:
     COMPACT_ORIENTATION_STAGE = "schema-compact-orientation"
     COMPACT_DRAFT_STAGE = "schema-compact-draft"
     COMPACT_REPAIR_STAGE = "schema-compact-repair"
+    MAPPING_STAGE = "schema-mapping"
     COMPACT_STAGES = (
         COMPACT_ORIENTATION_STAGE,
         COMPACT_DRAFT_STAGE,

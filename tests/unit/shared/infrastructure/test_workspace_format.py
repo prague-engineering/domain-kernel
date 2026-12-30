@@ -58,11 +58,12 @@ def test_all_persisted_payloads_have_one_version_owner() -> None:
     for family in FAMILIES:
         assert family.identity in tables[family.table].columns
         assert family.version == (
-            4
+            5
+            if family.name == "discovery_run"
+            else 4
             if family.name
             in {
                 "review_case",
-                "discovery_run",
                 "candidate_review",
                 "decision",
                 "candidate",

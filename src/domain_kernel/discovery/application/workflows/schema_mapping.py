@@ -5,12 +5,13 @@ from __future__ import annotations
 import json
 import re
 from collections import defaultdict
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from itertools import batched
 from typing import TYPE_CHECKING
 
 from domain_kernel.discovery.application.codecs import schema_model
 from domain_kernel.discovery.application.errors.inference_error import InferenceError
+from domain_kernel.discovery.application.policies.attempt_policy import AttemptPolicy
 from domain_kernel.discovery.application.policies.evidence import schema_evidence_policy as contract
 from domain_kernel.discovery.application.requests.inference_input import InferenceInput
 from domain_kernel.discovery.application.schemas.evidence.mappings import Mappings
@@ -23,6 +24,7 @@ from domain_kernel.shared.domain.value_objects.relationship_definition import Re
 
 if TYPE_CHECKING:
     from domain_kernel.discovery.application.protocols.schema_stage_call import SchemaStageCall
+    from domain_kernel.discovery.application.services.reader_recorder import ReaderRecorder
     from domain_kernel.discovery.domain.snapshots.discovery_draft import DiscoveryDraft
     from domain_kernel.discovery.domain.snapshots.extraction_intent import ExtractionIntent
     from domain_kernel.reference_packs.api.packs import ReferencePack
@@ -57,8 +59,11 @@ _COMMON = frozenset(
 _LIMIT = 5
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
 class SchemaMapping:
     """Compare admitted discoveries with the captured reference catalog."""
+
+    recorder: ReaderRecorder
 
     @staticmethod
     def _words(*, text: str) -> set[str]:
@@ -115,8 +120,8 @@ class SchemaMapping:
             }.values()
         )
 
-    @staticmethod
     async def compare(
+        self,
         *,
         draft: DiscoveryDraft,
         pack: ReferencePack,
@@ -136,7 +141,8 @@ class SchemaMapping:
             w.evidence: w.quote for row in draft.schema_observations for w in row.witnesses
         }
         suggestions: list[SchemaMappingHint] = []
-        responses_in = responses_out = 0
+        responses_in = [draft.provenance.input_tokens]
+        responses_out = [draft.provenance.output_tokens]
         for group in batched(
             SchemaMapping._shortlist(locals_=locals_, members=members), 12, strict=False
         ):
@@ -189,8 +195,8 @@ class SchemaMapping:
                 inputs=inputs,
                 context_json=json.dumps(frame),
             )
-            responses_in += response.input_tokens or 0
-            responses_out += response.output_tokens or 0
+            responses_in.append(response.input_tokens)
+            responses_out.append(response.output_tokens)
             reviewed = schema_model.SchemaModel.parse(model=Mappings, payload=response.output_json)
             seen: set[int] = set()
             for hint in reviewed.suggestions:
@@ -210,13 +216,15 @@ class SchemaMapping:
                     )
                 )
 
+            await self.recorder.validated(valid=True)
+
         return replace(
             draft,
             schema_mappings=tuple(suggestions),
             provenance=replace(
                 draft.provenance,
-                input_tokens=(draft.provenance.input_tokens or 0) + responses_in,
-                output_tokens=(draft.provenance.output_tokens or 0) + responses_out,
+                input_tokens=AttemptPolicy.total(responses_in),
+                output_tokens=AttemptPolicy.total(responses_out),
             ),
         )
 

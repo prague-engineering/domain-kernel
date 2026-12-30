@@ -41,7 +41,7 @@ from tests.support.inference import fixture_gateway
 from tests.support.persistence.client import client_with_transactions
 
 if TYPE_CHECKING:
-    from domain_kernel import DiscoveryRunId
+    from domain_kernel import DiscoveryHistory, DiscoveryRunId
     from tests.support.persistence.database_backend import DatabaseBackend
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
@@ -83,6 +83,7 @@ async def test_discovery_reopens_and_resumes_the_captured_request(
         idempotency_key="recruitment-discovery-request",
     )
     assert failed.status is RunStatus.FAILED
+    original = await model.get_discovery_history(run_id=failed.id)
     assert failed.failures
     failure = failed.failures[0]
     assert failure.message == failure.issue.message
@@ -118,6 +119,7 @@ async def test_discovery_reopens_and_resumes_the_captured_request(
     assert completed.status is RunStatus.NEEDS_REVIEW
     assert completed.prompt == failed.prompt
     assert completed.failures == ()
+    _resumed(before=original, after=await current.get_discovery_history(run_id=failed.id))
     (first, second) = (gateway.requests[0], fresh_gateway.requests[0])
     assert first.instructions == second.instructions
     frame = TypeAdapter(dict[str, object]).validate_json(second.context_json or "{}")
@@ -140,6 +142,23 @@ async def test_discovery_reopens_and_resumes_the_captured_request(
         "schema-compact-draft",
         "schema-compact-repair",
     ]
+
+
+def _resumed(*, before: DiscoveryHistory, after: DiscoveryHistory) -> None:
+    (earlier,) = before.invocations
+    (restored,) = after.invocations
+    assert earlier.id == restored.id
+    assert earlier.issuance == restored.issuance
+    (failed,) = earlier.requests
+    first = restored.requests[0]
+    assert first.id == failed.id
+    assert first.attempts[:-1] == failed.attempts
+    resumed = first.attempts[-1]
+    assert resumed.trigger == "resumption"
+    assert resumed.predecessor_id == failed.attempts[-1].id
+    assert resumed.lease_generation != failed.attempts[-1].lease_generation
+    assert resumed.outcome == "success"
+    assert not after.outstanding_steps
 
 
 @final

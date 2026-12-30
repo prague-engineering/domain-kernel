@@ -8,13 +8,14 @@ from domain_kernel.discovery.application.loaders.prompt_loader import PromptLoad
 from domain_kernel.discovery.application.policies.evidence.evidence_binding_policy import (
     EvidenceBindingPolicy,
 )
+from domain_kernel.discovery.domain.policies.schema_discovery_policy import SchemaDiscoveryPolicy
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from domain_kernel.discovery.application.schemas.evidence.witness import Witness
 
-MAPPING_STAGE = "schema-mapping"
+MAPPING_STAGE = SchemaDiscoveryPolicy.MAPPING_STAGE
 MAPPING = PromptLoader.read(name="reference-mapping.md", suffix="\n")
 
 

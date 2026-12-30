@@ -168,6 +168,16 @@ def test_retired_greeting_and_only_approved_inventory_change() -> None:
         "PageRange",
         "SourceSelectionLimits",
     }
+    execution = {
+        "DiscoveryHistory",
+        "DiscoveryStep",
+        "DispatchAttempt",
+        "JournalRead",
+        "LogicalRequest",
+        "ProviderReport",
+        "ReaderInvocation",
+        "ReplayAvailability",
+    }
     added = (
         handling
         | documents
@@ -175,6 +185,7 @@ def test_retired_greeting_and_only_approved_inventory_change() -> None:
         | support
         | evidence
         | strategy
+        | execution
         | review
         | publication
         | exchange

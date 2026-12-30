@@ -13,6 +13,7 @@ from domain_kernel.discovery.application.errors.replay_unavailable_error import 
 )
 from domain_kernel.discovery.infrastructure.langgraph_gateway import LangGraphDiscoveryGateway
 from domain_kernel.discovery.infrastructure.local_replay_gateway import LocalReplayGateway
+from domain_kernel.discovery.infrastructure.replay.journal_reply import JournalReply
 from domain_kernel.discovery.infrastructure.replay.private_database import PrivateDatabase
 from domain_kernel.retained_data import PayloadReference, RemovalCapability, RetainedItem
 from domain_kernel.shared.errors.stale_state_error import StaleStateError
@@ -191,7 +192,12 @@ class Journal:
                 raise ReplayUnavailableError(
                     message="The exact response is unavailable. No provider was called."
                 )
-            return LocalReplayGateway.read_response(digest=target.version, payload=row[0])
+        return JournalReply.restore(
+            entry=target.key,
+            root=self.access.state_directory,
+            digest=target.version,
+            payload=row[0],
+        )
 
 
 def journals(*, gateway: object) -> tuple[Journal, ...]:

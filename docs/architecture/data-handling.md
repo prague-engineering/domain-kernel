@@ -253,8 +253,11 @@ grant. A replay miss checks its delegate.
 The managed LiteLLM path accepts one choice with a `stop` or `length`
 finish reason. It checks the reply before LiteLLM can log or normalize an
 unknown reason. A truncated reply still reports truncation. An unsupported
-reply after dispatch leaves delivery unresolved. Reconcile it before any
-repeat. SDK usage logs omit the provider's finish text.
+reply after dispatch leaves delivery unresolved. Both managed routes
+preserve measured bytes, timing and reported zeroes across an interruption
+before the adapter accepts a reply. Inspect the pending attempt and
+reconcile delivery before any repeat. SDK usage logs omit the provider's
+finish text.
 
 An application-owned implementation keeps `generate(*, request)`. To release
 inputs to that code explicitly, use
@@ -266,6 +269,54 @@ process isolation, network controls, endpoint forwarding and downstream
 provider retention. Use a restricted process, read-only approved assets,
 bounded resources, private temporary space and denied external egress for
 untrusted parsers and third-party integrations.
+
+## Protect discovery receipts
+
+Coordinated discovery keeps [structural request history](discovery-and-reconciliation.md#inspect-a-possible-send)
+even when both payload categories are off. The SDK generates a 32-byte
+workspace key in `.domain-kernel/inference/receipt-key.sqlite3`. Keep the
+directory and file owner-only. Preserve them separately from the relational
+backup for an authorized recovery. Workers sharing a database need the
+same protected inference state to match a new discovery submission to
+a saved intent or to resume a run. Reusing an existing protected run key
+requires its original key version. If that version is unavailable, the
+SDK refuses the submission without creating replacement key material.
+A continuation retry resolves its registered child first, even if a new
+caller key refers to that child through the parent. A new child can use a
+different key version from its parent.
+An inaccessible or stale experiment parent also fails before provisioning.
+The SDK exposes a version identifier and HMAC-SHA256 commitments. Never
+copy the key into a log, issue, verification report or model bundle.
+
+The run, its prompt under the guidance policy, derived drafts and private
+response journal have different retention boundaries. The detached
+`get_discovery_history()` view contains the structural observations. It
+does not return prompt text, model output, witness handles or credentials.
+An application can read that view without a gateway. Only a configured
+journal with current read permission and the original key can establish
+that retained bodies still match. Inspecting availability reads authorized
+bodies locally and releases no data to a provider.
+
+Host integrations must supply public model and request identifiers and
+keep credentials out of responses. Coordinated discovery refuses
+recognizable authentication metadata before journal capture or admission.
+Both managed routes check provider identifiers before normalizing full
+or truncated replies. A rejected reply can still report usage. Reading
+a coordinated journal also checks its identifiers before returning data.
+A host still controls its own diagnostics and private transport.
+
+For nested journals, inspection checks each body independently across
+authorized stores for that attempt. A journal that omitted a reply cannot
+mask a matching reply in another store.
+The request and response each report `available`, `omitted`, `removed`,
+`restricted` or `unknown`. An omitted body was never committed for capture.
+An inaccessible store or missing key can leave availability restricted.
+A missing or purged body loses availability. An inconsistent commitment
+leaves it unknown. Only two independently available bodies give
+`attempt.replay.available`. Authorized reply-only access remains possible
+with `project.replay_response(payload=...)`. It cannot establish the exact
+request. Removing either body leaves the attempt, measurements, uncertainty
+and any separately admitted draft intact.
 
 ## Migrate journals and recover offline
 
