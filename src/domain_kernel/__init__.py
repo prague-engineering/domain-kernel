@@ -19,6 +19,8 @@ from domain_kernel.discovery.api.discovery_input import DiscoveryInput
 from domain_kernel.discovery.api.discovery_pipeline import DiscoveryPipeline
 from domain_kernel.discovery.api.evidence_reader import EvidenceReader
 from domain_kernel.discovery.api.proposal_validator import ProposalValidator
+from domain_kernel.discovery.application.commands.recovery_decision import RecoveryDecision
+from domain_kernel.discovery.application.commands.verified_response import VerifiedResponse
 from domain_kernel.discovery.application.errors.inference_error import InferenceError
 from domain_kernel.discovery.application.protocols.model_gateway import ModelGateway
 from domain_kernel.discovery.application.requests.inference_input import InferenceInput
@@ -26,9 +28,12 @@ from domain_kernel.discovery.application.requests.model_request import ModelRequ
 from domain_kernel.discovery.application.results.model_response import ModelResponse
 from domain_kernel.discovery.application.results.validated_batch import ValidatedBatch
 from domain_kernel.discovery.domain.enums.answer_status import AnswerStatus
+from domain_kernel.discovery.domain.enums.duplicate_risk import DuplicateRisk
 from domain_kernel.discovery.domain.enums.evidence_page_status import EvidencePageStatus
 from domain_kernel.discovery.domain.enums.evidence_read_reason import EvidenceReadReason
 from domain_kernel.discovery.domain.enums.proposal_outcome import ProposalOutcome
+from domain_kernel.discovery.domain.enums.recovery_action import RecoveryAction
+from domain_kernel.discovery.domain.enums.recovery_disposition import RecoveryDisposition
 from domain_kernel.discovery.domain.enums.reinvocation_safety import ReinvocationSafety
 from domain_kernel.discovery.domain.enums.run_status import RunStatus
 from domain_kernel.discovery.domain.errors.evidence_read_error import EvidenceReadError
@@ -90,7 +95,10 @@ from domain_kernel.discovery.domain.value_objects.proposal_member import Proposa
 from domain_kernel.discovery.domain.value_objects.provider_report import ProviderReport
 from domain_kernel.discovery.domain.value_objects.reader_invocation import ReaderInvocation
 from domain_kernel.discovery.domain.value_objects.record_claim import RecordClaim
+from domain_kernel.discovery.domain.value_objects.recovery_item import RecoveryItem
+from domain_kernel.discovery.domain.value_objects.recovery_receipt import RecoveryReceipt
 from domain_kernel.discovery.domain.value_objects.relationship_binding import RelationshipBinding
+from domain_kernel.discovery.domain.value_objects.repeat_plan import RepeatPlan
 from domain_kernel.discovery.domain.value_objects.replay_availability import ReplayAvailability
 from domain_kernel.discovery.domain.value_objects.reported_usage import ReportedUsage
 from domain_kernel.discovery.domain.value_objects.schema_discovery_options import (
@@ -1054,6 +1062,7 @@ __all__ = [
     "DomainKernelError",
     "DomainModelBuilder",
     "DomainModelBundle",
+    "DuplicateRisk",
     "EditDefinition",
     "EffectiveIntervalObligation",
     "EndpointBinding",
@@ -1314,6 +1323,11 @@ __all__ = [
     "ReconciliationDecision",
     "ReconciliationReceipt",
     "RecordClaim",
+    "RecoveryAction",
+    "RecoveryDecision",
+    "RecoveryDisposition",
+    "RecoveryItem",
+    "RecoveryReceipt",
     "ReferenceAlignment",
     "ReferenceAssetKind",
     "ReferenceDefinition",
@@ -1342,6 +1356,7 @@ __all__ = [
     "RemovalCapability",
     "RemovalPlan",
     "RemovalResult",
+    "RepeatPlan",
     "ReplayAvailability",
     "ReplayUnavailableError",
     "ReportedUsage",
@@ -1447,6 +1462,7 @@ __all__ = [
     "ValueSetMember",
     "ValueSetMembership",
     "ValueSetType",
+    "VerifiedResponse",
     "VerifiedWorkspace",
     "VersionExistsError",
     "VisibleQuestion",

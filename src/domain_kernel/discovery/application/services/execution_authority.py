@@ -6,7 +6,9 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
+from domain_kernel.discovery.application.state.execution_clock import ExecutionClock
 from domain_kernel.discovery.domain.value_objects.execution_decision import ExecutionDecision
+from domain_kernel.shared.application.idempotency.invocation import Invocation
 from domain_kernel.shared.application.protocols.lease_inspection import LeaseInspection
 from domain_kernel.shared.domain.value_objects.attribution_selector import digest
 from domain_kernel.shared.errors.stale_state_error import StaleStateError
@@ -22,6 +24,19 @@ if TYPE_CHECKING:
 
 class ExecutionAuthority:
     """The host owns grant changes. Only the current run owner can confirm a stop."""
+
+    @staticmethod
+    def advancement(run: DiscoveryRun) -> Invocation:
+        """Share the exact run lease identity across advancement and recovery decisions."""
+        state = run.snapshot
+        return Invocation.resolve(
+            project_id=state.scope.project_id,
+            model_id=state.scope.model_id,
+            operation="advance_discovery",
+            key=state.id.value,
+            actor=run.actor,
+            intent=state.id.value,
+        )
 
     @staticmethod
     def initial(*, frame: AdmissionFrame) -> ExecutionDecision:
@@ -79,12 +94,35 @@ class ExecutionAuthority:
     def require(*, run: DiscoveryRun, frame: AdmissionFrame) -> None:
         """Reject a withdrawn order across takeover even when the response is available."""
         decision = ExecutionAuthority.inspect(run=run, frame=frame)
+        ExecutionAuthority._require_active(decision)
+
+    @staticmethod
+    def _require_active(decision: ExecutionDecision) -> None:
+        """Reject unconfirmed withdrawal and confirmed stop independently."""
         if decision.state == "withdrawn":
             raise ExecutionAuthority.uncertain()
         if decision.state == "stopped":
             raise StaleStateError(
                 message="Admission stopped. Obtain current continuation authorization."
             )
+
+    @staticmethod
+    def current(run: DiscoveryRun) -> tuple[ExecutionDecision, ...]:
+        """Resolve the current host decision for each exact admitted or sealed frame."""
+        frames = [record.frame for record in run.admissions]
+        if run.sealed is not None:
+            frames.append(run.sealed.frame)
+        if {frame.invocation_id for frame in frames} != {
+            entry.invocation_id for entry in run.execution
+        }:
+            raise ExecutionAuthority.uncertain()
+        return tuple(ExecutionAuthority.inspect(run=run, frame=frame) for frame in frames)
+
+    @staticmethod
+    def require_current(run: DiscoveryRun) -> None:
+        """Check every outstanding host grant, including a withdrawal during a later stage."""
+        for decision in ExecutionAuthority.current(run):
+            ExecutionAuthority._require_active(decision)
 
     @staticmethod
     async def _append(
@@ -106,6 +144,7 @@ class ExecutionAuthority:
             snapshot=replace(state, version=state.version + 1),
             execution=(*run.execution, decision),
         )
+        updated = ExecutionClock().checkpoint(updated)
         _ = ExecutionAuthority.inspect(run=updated, frame=frame)
         await transaction.discovery_runs.save(run=updated, expected_version=state.version)
         return updated

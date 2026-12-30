@@ -8,6 +8,7 @@ import socket
 import sqlite3
 from contextlib import closing
 from dataclasses import replace
+from time import monotonic
 from typing import TYPE_CHECKING, Literal, override
 
 import pytest
@@ -39,6 +40,7 @@ from domain_kernel import (
 from domain_kernel.discovery.application.schemas.decisions.audit import Audit
 from domain_kernel.discovery.infrastructure import litellm_gateway, openai_decisions
 from domain_kernel.discovery.infrastructure.checkpoint.stage_checkpoints import StageCheckpoints
+from domain_kernel.discovery.infrastructure.decisions import gate
 from tests.support.discovery.coordinated_observations import coordinated_observations
 from tests.support.discovery.delivery import Capture
 from tests.support.discovery.offline import NO_MATCH, copy_checkpoints, observe, restored
@@ -74,7 +76,15 @@ _DEADLINE = 5
 _TIMEOUT_STAGE_SECONDS = 2.0
 _ELIGIBLE_COUNT = 2
 type _Setting = Literal[
-    "default", "opt-out", "custom", "foreign", "mixed", "timeout", "partial", "failed-fallback"
+    "default",
+    "opt-out",
+    "custom",
+    "foreign",
+    "mixed",
+    "expired",
+    "timeout",
+    "partial",
+    "failed-fallback",
 ]
 
 
@@ -162,7 +172,17 @@ class _CustomProvider(ModelGateway):
 
 @pytest.mark.parametrize(
     "setting",
-    ["default", "opt-out", "custom", "foreign", "mixed", "timeout", "partial", "failed-fallback"],
+    [
+        "default",
+        "opt-out",
+        "custom",
+        "foreign",
+        "mixed",
+        "expired",
+        "timeout",
+        "partial",
+        "failed-fallback",
+    ],
 )
 async def test_default_decisions_and_fallback_in_public_discovery(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, setting: _Setting
@@ -243,7 +263,12 @@ async def _exercise(  # noqa: PLR0915 - Keep the existing default transport fixt
             "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(output)}}],
         }
 
-    classify = _classification(attempts=attempts, sent=sent, setting=setting)
+    accepted = asyncio.Event()
+    release = asyncio.Event()
+    classify = _classification(
+        attempts=attempts, sent=sent, setting=setting, accepted=accepted, release=release
+    )
+    _expire_gate(monkeypatch, setting)
     monkeypatch.setattr(LiteLLMGateway, "_completion", staticmethod(select_transport(completion)))
     monkeypatch.setattr(openai_decisions.OpenAIDecisions, "post", staticmethod(classify))
     transport = LiteLLMGateway(
@@ -306,10 +331,24 @@ async def _exercise(  # noqa: PLR0915 - Keep the existing default transport fixt
     )
     model = await project.create_model(name="duties", kind=ModelKind.OBSERVED, description=_SCOPE)
     if setting == "timeout":
-        with pytest.raises(InferenceError, match="timed out"):
-            _ = await model.extract_proposals(source_revisions=[source.revision])
-        assert attempts.count("decisions") == 1
-        assert attempts.count("decisions-cancelled") == 1
+        async with asyncio.timeout(30):
+            job = asyncio.create_task(
+                model.extract_proposals(
+                    source_revisions=[source.revision], idempotency_key="classifier"
+                )
+            )
+            _ = await accepted.wait()
+            assert attempts.count("decisions") == 1
+            release.set()
+            with pytest.raises(InferenceError, match="timed out"):
+                _ = await job
+        with closing(sqlite3.connect(gateway.directory / "endpoint-decisions.sqlite3")) as journal:
+            assert journal.execute("SELECT COUNT(*) FROM responses").fetchone() == (1,)
+        with pytest.raises(InferenceError):
+            _ = await model.extract_proposals(
+                source_revisions=[source.revision], idempotency_key="classifier"
+            )
+        assert attempts.count("decisions") == len(sent) == 1
         assert not endpoint_requests
         return
     if setting == "failed-fallback":
@@ -333,7 +372,9 @@ async def _exercise(  # noqa: PLR0915 - Keep the existing default transport fixt
     draft = await coordinated_observations(model=model, source_revisions=[source.revision])
     alignment = await model.propose_alignment(discovery_id=draft.id)
     expected = [f"{left.lower()}-{action}-{right.lower()}" for left, action, right in _PAIRS]
-    assert len(sent) == (0 if setting in ("opt-out", "custom", "mixed", "foreign") else 1)
+    assert len(sent) == (
+        0 if setting in ("opt-out", "custom", "mixed", "foreign", "expired") else 1
+    )
     assert endpoint_requests == [expected[1:] if setting in ("default", "partial") else expected]
     cases = [
         item
@@ -348,6 +389,7 @@ async def _exercise(  # noqa: PLR0915 - Keep the existing default transport fixt
     for relationship in relationships:
         assert relationship.evidence
         assert (await project.get_evidence(evidence=relationship.evidence[0])).excerpt == text
+    _check_expiry(setting, gateway.directory / draft.run_id.value, attempts)
     if setting == "default" and retain:
         (path,) = (gateway.directory / draft.run_id.value).glob("*.json")
         audit = Audit.model_validate(_MAP.validate_json(path.read_bytes())["endpoint_decisions"])
@@ -426,7 +468,12 @@ async def _recover_default(
 
 
 def _classification(
-    *, attempts: list[str], sent: list[dict[str, object]], setting: _Setting
+    *,
+    attempts: list[str],
+    sent: list[dict[str, object]],
+    setting: _Setting,
+    accepted: asyncio.Event,
+    release: asyncio.Event,
 ) -> Callable[..., Awaitable[tuple[object, str | None]]]:
     async def classify(
         *,
@@ -444,11 +491,34 @@ def _classification(
         sent.append(_MAP.validate_python(body))
         if setting == "timeout":
             assert timeout_seconds <= _TIMEOUT_STAGE_SECONDS
-            try:
-                await asyncio.Future[None]()
-            except asyncio.CancelledError:
-                attempts.append("decisions-cancelled")
-                raise
+            accepted.set()
+            _ = await release.wait()
+            raise TimeoutError
         return _answer_packet(body=body, setting=setting)
 
     return classify
+
+
+def _expire_gate(monkeypatch: pytest.MonkeyPatch, setting: _Setting) -> None:
+    if setting != "expired":
+        return
+    # O5: consume the gate window while the classifier packet is being assembled.
+    tick = monotonic()
+
+    def now() -> float:
+        nonlocal tick
+        tick += _DEADLINE + 1
+        return tick
+
+    monkeypatch.setattr(gate, "monotonic", now)
+
+
+def _check_expiry(setting: _Setting, folder: Path, attempts: list[str]) -> None:
+    if setting == "expired":
+        (path,) = (folder).glob("*.json")
+        audit = Audit.model_validate(_MAP.validate_json(path.read_bytes())["endpoint_decisions"])
+        assert not audit.calls
+        assert "decisions" not in attempts
+        assert [route.reason for route in audit.routes[:_ELIGIBLE_COUNT]] == [
+            "gate_deadline"
+        ] * _ELIGIBLE_COUNT

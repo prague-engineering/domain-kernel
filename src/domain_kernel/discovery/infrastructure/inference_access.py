@@ -81,6 +81,10 @@ class InferenceAccess:
     def authorize(self, *, destination: InferenceDestination, content: bytes) -> None:
         """The host sees every byte, including selected notices and reference fields."""
         self.check_target(destination=destination)
+        if len(content) > self.policy.max_request_bytes:
+            raise DispatchDeniedError(
+                message="Reduce the encoded request to the configured byte limit."
+            )
         if self.authority is None or not all(
             self.allows(
                 action=action,

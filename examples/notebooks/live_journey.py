@@ -302,7 +302,7 @@ async def integrated(
             base_dir=Path(workspace),
             readers=[FilesystemReader(name="inputs", root=originals_root)],
             retention=Retention(extracted_text=True),
-            inference=InferencePolicy(timeout_seconds=1200.0),
+            inference=InferencePolicy(run_timeout_seconds=1200.0),
             model_gateway=HostManagedGateway(integration_id="campaign", gateway=gateway),
         )
         client = Client(

@@ -15,6 +15,7 @@ from domain_kernel.discovery.application.policies.proposal_evidence_policy impor
     ProposalEvidencePolicy,
 )
 from domain_kernel.discovery.application.results.captured_proposals import CapturedProposals
+from domain_kernel.discovery.application.services.execution_authority import ExecutionAuthority
 from domain_kernel.discovery.application.services.proposal_service import ProposalService
 from domain_kernel.discovery.application.value_objects.proposal_authority import ProposalAuthority
 from domain_kernel.discovery.domain.snapshots.discovery_draft import DiscoveryDraft
@@ -23,7 +24,6 @@ from domain_kernel.discovery.domain.value_objects.evidence_context import Eviden
 from domain_kernel.discovery.domain.value_objects.extraction_provenance import ExtractionProvenance
 from domain_kernel.discovery.domain.value_objects.proposal_submission import ProposalSubmission
 from domain_kernel.review.domain.identifiers.proposal_id import ProposalId
-from domain_kernel.shared.application.idempotency.invocation import Invocation
 from domain_kernel.shared.domain.entities.definition import Definition
 from domain_kernel.shared.domain.validators.definition_support_validation import support_basis
 from domain_kernel.shared.domain.value_objects.attribution_selector import digest
@@ -48,14 +48,7 @@ class SubmissionService:
         """Bind original reader authorization to the run, projected content and exact pins."""
         state = run.snapshot
         context = state.context
-        invocation = Invocation.resolve(
-            project_id=state.scope.project_id,
-            model_id=state.scope.model_id,
-            operation="advance_discovery",
-            key=state.id.value,
-            actor=run.actor,
-            intent=state.id.value,
-        )
+        invocation = ExecutionAuthority.advancement(run)
         return EvidenceContext(
             scope=state.scope,
             run_id=state.id,

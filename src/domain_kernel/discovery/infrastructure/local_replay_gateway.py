@@ -21,11 +21,11 @@ from domain_kernel.discovery.application.errors.replay_unavailable_error import 
 from domain_kernel.discovery.application.errors.truncated_response_error import (
     TruncatedResponseError,
 )
+from domain_kernel.discovery.application.policies.attempt_policy import AttemptPolicy
 from domain_kernel.discovery.application.protocols.model_gateway import ModelGateway
 from domain_kernel.discovery.application.protocols.schema_discovery_gateway import (
     SchemaDiscoveryGateway,
 )
-from domain_kernel.discovery.application.results.model_response import ModelResponse
 from domain_kernel.discovery.infrastructure.decisions.gateway import Gateway
 from domain_kernel.discovery.infrastructure.gateway_options import GatewayOptions
 from domain_kernel.discovery.infrastructure.host_managed_gateway import HostManagedGateway
@@ -50,6 +50,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from domain_kernel.discovery.application.requests.model_request import ModelRequest
+    from domain_kernel.discovery.application.results.model_response import ModelResponse
     from domain_kernel.discovery.application.results.truncated_response import TruncatedResponse
     from domain_kernel.discovery.application.services.request_recorder import RequestRecorder
     from domain_kernel.discovery.domain.value_objects.capture_reference import CaptureReference
@@ -342,13 +343,20 @@ class LocalReplayGateway(GatewayOptions, ModelGateway):
         except (InferenceTimeoutError, TimeoutError) as error:
             if observer is not None:
                 await observer.failed(error=error)
+            failure = (
+                error
+                if isinstance(error, InferenceTimeoutError)
+                else InferenceTimeoutError(timeout_seconds=request.timeout_seconds)
+            )
             if self.retain_responses and (observer is None or observer.attempt is not None):
                 await asyncio.to_thread(
                     self._finish,
                     key=key,
-                    response=_TimedOutResponse(timeout_seconds=request.timeout_seconds),
+                    response=_TimedOutResponse(
+                        timeout_seconds=failure.timeout_seconds, setting=failure.setting
+                    ),
                 )
-            raise InferenceTimeoutError(timeout_seconds=request.timeout_seconds) from None
+            raise failure from None
         if observer is not None:
             await observer.received(response=response)
         await self._record(key=key, response=response, request=request)
@@ -364,11 +372,9 @@ class LocalReplayGateway(GatewayOptions, ModelGateway):
         if observer is not None and observer.attempt is None:
             # An inner journal served this request without a new dispatch.
             return
-        content = response.output_json if isinstance(response, ModelResponse) else response.fragment
         if (
             request.discovery_output_bytes is not None
-            and content is not None
-            and len(content.encode()) > request.discovery_output_bytes
+            and AttemptPolicy.returned_bytes(response) > request.discovery_output_bytes
         ):
             await asyncio.to_thread(self._refuse_body, key=key)
             return

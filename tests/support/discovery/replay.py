@@ -29,7 +29,8 @@ class Replay(BaseModel):
     response_schema: str
     context_json: str | None
     request_id: str
-    timeout: float
+    timeout: float | None
+    stage_timeout: float | None = None
     output_limit: int | None
     passages: tuple[tuple[str, str], ...]
     scope: str | None
@@ -62,6 +63,7 @@ class Replay(BaseModel):
             context_json=request.context_json,
             request_id=request.request_id,
             timeout=request.timeout_seconds,
+            stage_timeout=gateway.stage_timeout_seconds if gateway else None,
             output_limit=request.discovery_output_bytes,
             passages=tuple(
                 (item.text, RecordCodec.encode(value=item.evidence[0]).decode())
@@ -145,6 +147,7 @@ class Replay(BaseModel):
                 for s, p in self.routes.items()
             },
             proposal_batching=self.batching,
+            stage_timeout_seconds=self.stage_timeout,
             mention_detector=dk.NamedEntityHints(
                 predict=forbidden, profile=self.detector[0], labels=self.detector[1]
             )

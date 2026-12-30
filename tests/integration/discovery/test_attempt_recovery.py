@@ -407,7 +407,7 @@ async def test_interruption_after_entry(
     config = database_backend.config.model_copy(
         update={
             "inference": dk.InferencePolicy(
-                timeout_seconds=2.0 if not cancel else 600.0,
+                call_timeout_seconds=2.0 if not cancel else 600.0,
             )
         }
     )
@@ -474,12 +474,18 @@ async def _inspect(*, config: dk.ClientConfiguration, root: Path, retain: bool) 
     return output
 
 
-@pytest.mark.parametrize("phase", ["before", "entry", "measured", "settled", "capture"])
+@pytest.mark.parametrize("phase", ["before", "reserved", "entry", "measured", "settled", "capture"])
 @pytest.mark.parametrize("retain", [False, True])
 async def test_two_independent_reopens_after_process_death(
     database_backend: DatabaseBackend, tmp_path: Path, phase: str, *, retain: bool
 ) -> None:
-    config = database_backend.config
+    # Compare complete reports byte for byte. Clock progression has its own controlled
+    # restart tests, so these independent processes explicitly disable the moving timers.
+    config = database_backend.config.model_copy(
+        update={
+            "inference": dk.InferencePolicy(run_timeout_seconds=None, stage_timeout_seconds=None)
+        }
+    )
     live = await _interrupt(config=config, tmp_path=tmp_path, phase=phase, retain=retain)
     await _compare(config=config, tmp_path=tmp_path, phase=phase, retain=retain, live=live)
     resources = database_backend.factory()
@@ -493,7 +499,7 @@ async def test_two_independent_reopens_after_process_death(
             scope=run.scope, keys=frozenset({request.id})
         )
     assert pending == (
-        {request.id: request.attempts[0].id} if phase in {"entry", "measured"} else {}
+        {request.id: request.attempts[0].id} if phase in {"reserved", "entry", "measured"} else {}
     )
 
 
@@ -537,12 +543,11 @@ async def _compare(
     assert b"BENIGN" not in live
     assert b"witness_id" not in live
     first, second = history.completed_steps
-    assert first.order < second.order
+    (operation,) = history.outstanding_steps
+    assert first.order < second.order < operation.order
     assert first.id != second.id
     assert first.draft_id is not None
     assert second.draft_id is not None
-    (operation,) = history.outstanding_steps
-    assert second.order < operation.order
     (reader,) = history.invocations
     (request,) = reader.requests
     assert operation.request_id == request.id
@@ -558,10 +563,14 @@ async def _compare(
         with closing(sqlite3.connect(database=journal)) as db:
             assert db.execute("SELECT COUNT(*) FROM responses").fetchone() == (0,)
         return
-    assert calls.read_text().splitlines() == ["schema-compact-draft"]
+    if phase == "reserved":
+        assert not calls.exists()
+    else:
+        assert calls.read_text().splitlines() == ["schema-compact-draft"]
     (attempt,) = request.attempts
     assert operation.last_attempt_id == attempt.id
-    if phase == "entry":
+    if phase in {"reserved", "entry"}:
+        assert attempt.slot_active
         assert attempt.outcome == "possible"
         assert attempt.uncertain
         assert attempt.ended_at is None

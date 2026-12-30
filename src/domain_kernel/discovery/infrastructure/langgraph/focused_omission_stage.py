@@ -95,10 +95,13 @@ class FocusedOmissionStage:
         names: dict[str, str],
     ) -> None:
         """Recover additional source-backed claims in one focused source frame."""
-        remaining = self._state.request.timeout_seconds - (monotonic() - self._state.started) - 1.0
+        timeout = self._state.request.timeout_seconds
+        remaining = None if timeout is None else timeout - (monotonic() - self._state.started) - 1.0
 
         try:
-            async with asyncio.timeout(min(focused_omissions.TIMEOUT_SECONDS, remaining)):
+            async with asyncio.timeout(
+                None if remaining is None else min(focused_omissions.TIMEOUT_SECONDS, remaining)
+            ):
                 additions = await self._focused_claims(follow_up=follow_up, rows=rows, names=names)
         except TruncatedResponseError:
             follow_up.reason = "The focused provider response reached its output limit."

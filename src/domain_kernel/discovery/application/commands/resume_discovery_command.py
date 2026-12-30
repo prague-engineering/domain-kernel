@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from domain_kernel.discovery.application.commands.verified_response import VerifiedResponse
     from domain_kernel.discovery.domain.identifiers.discovery_run_id import DiscoveryRunId
     from domain_kernel.discovery.domain.types.progress_callback import ProgressCallback
 from dataclasses import dataclass
@@ -18,3 +19,4 @@ class ResumeDiscoveryCommand:
     run_id: DiscoveryRunId
     idempotency_key: str | None
     on_progress: ProgressCallback | None
+    verified_response: VerifiedResponse | None = None

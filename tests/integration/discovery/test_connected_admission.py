@@ -103,6 +103,9 @@ async def test_withdrawal_survives_takeover_and_lost_stop_reply(tmp_path: Path) 
             transaction=tx, run=run, frame=frame, grant=initial
         )
     assert ExecutionAuthority.inspect(run=withdrawal, frame=frame).state == "withdrawn"
+    pending = (await model.get_discovery_run(run_id=result.id)).recovery
+    assert pending[0].next_action is dk.RecoveryAction.STOP_RUN
+    assert "unconfirmed" in pending[0].explanation
     before = snapshot_rows(path)
     with pytest.raises(dk.StaleStateError, match="unconfirmed"):
         _ = await model.propose_alignment(discovery_id=result.discovery_id, idempotency_key="new")
@@ -113,6 +116,9 @@ async def test_withdrawal_survives_takeover_and_lost_stop_reply(tmp_path: Path) 
     assert stopped.admissions == run.admissions
     stop = ExecutionAuthority.inspect(run=stopped, frame=frame)
     assert stop.state == "stopped"
+    confirmed = (await model.get_discovery_history(run_id=result.id)).recovery
+    assert confirmed[0].next_action is dk.RecoveryAction.STOP_RUN
+    assert "continuation" in confirmed[0].explanation
     before = snapshot_rows(path)
     async with resources() as tx, tx.begin():
         assert (

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from domain_kernel.discovery.domain.enums.run_status import RunStatus
@@ -21,6 +21,10 @@ from domain_kernel.shared.validators.sequence_validation import SequenceValidati
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    from domain_kernel.discovery.domain.value_objects.recovery_item import RecoveryItem
+    from domain_kernel.discovery.domain.value_objects.recovery_receipt import RecoveryReceipt
+    from domain_kernel.limits import LimitReport
+
 
 @dataclass(frozen=True, kw_only=True)
 class DiscoveryResult:
@@ -37,6 +41,9 @@ class DiscoveryResult:
     prompt: DiscoveryPrompt
     parent_run_id: DiscoveryRunId | None = None
     experiment_from_id: DiscoveryRunId | None = None
+    limits: LimitReport | None = field(default=None, compare=False)
+    recovery: tuple[RecoveryItem, ...] = field(default=(), compare=False)
+    recovery_decisions: tuple[RecoveryReceipt, ...] = ()
 
     def __post_init__(self) -> None:
         """Bind output and failures to the captured run context."""

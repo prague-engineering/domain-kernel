@@ -71,6 +71,22 @@ class SqlAlchemyIdempotencyRepository(IdempotencyRepository, LeaseInspection, Pe
         return {key: dispatch_identity(request_key=key, marker=token) for key, token in rows}
 
     @override
+    async def replace_dispatch(self, *, attempt: Invocation, previous: str) -> None:
+        """Compare public identities under the writer lock without disclosing the old token."""
+        query = select(OperationRow).where(*self._scope(invocation=attempt)).with_for_update()
+        row = await self._session.scalar(query)
+        if (
+            row is None
+            or row.lease_token is not None
+            or row.result_kind is not None
+            or dispatch_identity(request_key=attempt.idempotency_key, marker=row.request_hash)
+            != previous
+        ):
+            raise StaleStateError(message="Reconcile the changed dispatch reservation.")
+        row.request_hash = attempt.request_hash.value
+        await self._session.flush()
+
+    @override
     async def resolve_dispatch(self, *, attempt: Invocation) -> None:
         removed = await self._session.scalar(
             delete(OperationRow)
@@ -106,7 +122,11 @@ class SqlAlchemyIdempotencyRepository(IdempotencyRepository, LeaseInspection, Pe
         )
 
         scope = self._scope(invocation=invocation)
-        row = (await self._session.scalars(select(OperationRow).where(*scope))).one()
+        # A conflicting insert does not lock an existing released row on PostgreSQL.
+        # Serialize reading its expiry and assigning the next lease generation.
+        row = (
+            await self._session.scalars(select(OperationRow).where(*scope).with_for_update())
+        ).one()
         if row.request_hash != invocation.request_hash.value:
             raise IdempotencyConflictError
 

@@ -38,6 +38,12 @@ class DispatchEvidence:
             for record in run.ledger.invocations
             for request in record.header.requests
         }
+        unresolved = {
+            req.id
+            for row in run.ledger.invocations
+            for req in row.header.requests
+            if req.attempts and req.attempts[-1].uncertain
+        }
         indexed = {
             slot.id: slot.reservation_ids for entry in run.ledger.index for slot in entry.requests
         }
@@ -49,5 +55,7 @@ class DispatchEvidence:
         return frozenset(
             key
             for key, chain in indexed.items()
-            if reservations.get(key) != chain or (key in pending and chain[-1:] != (pending[key],))
+            if reservations.get(key) != chain
+            or (key in pending) != (key in unresolved)
+            or (key in pending and chain[-1:] != (pending[key],))
         )

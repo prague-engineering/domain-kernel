@@ -86,9 +86,13 @@ async def _start(*, client: dk.Client, phase: str) -> None:
     ) -> Invocation:
         if phase == "before":
             await _pause()
-        return await reserve(
+        pending = await reserve(
             self, request=request, key=key, content=content, client_request_id=client_request_id
         )
+
+        if phase == "reserved":
+            await _pause()
+        return pending
 
     async def settle(self: WorkspaceInferenceAccess, *, attempt: Invocation) -> None:
         if phase == "measured":

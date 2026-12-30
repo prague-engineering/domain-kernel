@@ -1064,7 +1064,7 @@ async def test_restored_receipts_need_no_private_key_or_reader(tmp_path: Path) -
     assert all("receipt-key" not in name for name in _tree(backup))
     maintenance = dk.WorkspaceMaintenance(config=config)
     target = maintenance.compatibility()
-    assert ("discovery_run", 5) in target.families
+    assert ("discovery_run", 6) in target.families
     destination = tmp_path / "restored"
     pending = await maintenance.restore(
         backup=backup, receipt=receipt, target=target, destination=destination

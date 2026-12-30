@@ -13,6 +13,7 @@ from domain_kernel.discovery.application.codecs.structured_output import Structu
 from domain_kernel.discovery.application.commands.extract_captured_proposals_command import (
     ExtractCapturedProposalsCommand,
 )
+from domain_kernel.discovery.application.commands.verified_response import VerifiedResponse
 from domain_kernel.discovery.application.discovery_intent import DiscoveryIntent
 from domain_kernel.discovery.application.dispatch_evidence import DispatchEvidence
 from domain_kernel.discovery.application.errors.inference_error import InferenceError
@@ -28,6 +29,7 @@ from domain_kernel.discovery.application.protocols.extraction_transaction import
 )
 from domain_kernel.discovery.application.protocols.run_discovery import RunDiscovery
 from domain_kernel.discovery.application.requests.extraction_request import ExtractionRequest
+from domain_kernel.discovery.application.services.execution_authority import ExecutionAuthority
 from domain_kernel.discovery.application.state.worker import _Worker
 from domain_kernel.discovery.domain.enums.run_status import RunStatus
 from domain_kernel.discovery.domain.identifiers.discovery_run_id import DiscoveryRunId
@@ -493,11 +495,29 @@ class RunDiscoveryService(RunDiscovery):
 
             return run
 
-    async def _preflight_resume(self, *, run_id: DiscoveryRunId) -> None:
+    @staticmethod
+    def _verify_supplied(run: DiscoveryRun, reply: VerifiedResponse) -> None:
+        """Validate the host response against the prior recorded commitment."""
+        ledger = run.ledger
+        if ledger is None or ledger.profile.limits is None or type(reply) is not VerifiedResponse:
+            raise StaleStateError(message="Supply a verified response for this run.")
+        choice = ledger.decision(previous=reply.attempt_id)
+        if choice is None or choice.response_digest != reply.digest:
+            raise StaleStateError(message="First record the exact verified response decision.")
+        reply.verify(
+            plan=choice.plan,
+            ceiling=int(ledger.profile.limits["discovery.max_output_bytes"].effective or 0),
+        )
+
+    async def _preflight_resume(
+        self, *, run_id: DiscoveryRunId, reply: VerifiedResponse | None
+    ) -> None:
         """Check stable delivery facts before claiming work. No key I/O in a transaction."""
         async with self._resources() as transaction, transaction.begin(read_only=True):
             stored = await transaction.discovery_runs.get(scope=self._scope, run_id=run_id)
             ledger = stored.ledger
+            if reply is not None:
+                self._verify_supplied(stored, reply)
             if ledger is None or stored.snapshot.status not in _RECOVERABLE | _IN_FLIGHT:
                 return
             self._guidance.require_read(prompt=stored.snapshot.prompt, run_id=run_id)
@@ -505,7 +525,11 @@ class RunDiscoveryService(RunDiscovery):
         extraction = self._resume_gateway(run=stored)
         key = await extraction.history.key(version=ledger.key_version)
         profile = extraction.execution_policy(key=key)
-        if profile.delivery != ledger.profile.delivery:
+        if (
+            profile.delivery != ledger.profile.delivery
+            or profile.limits != ledger.profile.limits
+            or ledger.budget is None
+        ):
             raise StaleStateError(
                 message="Restore the original discovery delivery policy and complete history."
             )
@@ -529,7 +553,7 @@ class RunDiscoveryService(RunDiscovery):
             key=idempotency_key,
             intent=run_id.value,
         )
-        await self._preflight_resume(run_id=run_id)
+        await self._preflight_resume(run_id=run_id, reply=command.verified_response)
 
         async with self._transaction() as transaction:
             claim = await transaction.operations.claim(invocation=request, owner=uuid4().hex)
@@ -566,7 +590,9 @@ class RunDiscoveryService(RunDiscovery):
         ):
             return current.snapshot
 
-        return await self._advance(run=current, on_progress=on_progress)
+        return await self._advance(
+            run=current, on_progress=on_progress, verified_response=command.verified_response
+        )
 
     async def _restore_outcome(
         self,
@@ -625,19 +651,16 @@ class RunDiscoveryService(RunDiscovery):
         return self._extraction
 
     async def _advance(
-        self, *, run: DiscoveryRun, on_progress: ProgressCallback | None
+        self,
+        *,
+        run: DiscoveryRun,
+        on_progress: ProgressCallback | None,
+        verified_response: VerifiedResponse | None = None,
     ) -> DiscoveryResult:
         """Claim the run and advance only unfinished work under the current lease."""
         extraction = self._resume_gateway(run=run)
         identity = run.snapshot.id
-        invocation = Invocation.resolve(
-            project_id=self._scope.project_id,
-            model_id=self._scope.model_id,
-            operation="advance_discovery",
-            actor=run.actor,
-            key=identity.value,
-            intent=identity.value,
-        )
+        invocation = ExecutionAuthority.advancement(run)
 
         async with self._transaction() as transaction:
             try:
@@ -662,7 +685,13 @@ class RunDiscoveryService(RunDiscovery):
                 await transaction.operations.release(invocation=invocation, lease=lease)
                 return current.snapshot
 
-        worker = _Worker(invocation=invocation, lease=lease, run=current, progress=on_progress)
+        worker = _Worker(
+            invocation=invocation,
+            lease=lease,
+            run=current,
+            progress=on_progress,
+            verified_response=verified_response,
+        )
 
         try:
             if current.snapshot.status is not RunStatus.INGESTING and (
@@ -724,7 +753,9 @@ class RunDiscoveryService(RunDiscovery):
                 return
             alignment = await self._wait(
                 worker=worker,
-                work=self._align(actor=run.actor, discovery_id=draft.id, idempotency_key=key),
+                work=self._align(
+                    owner=worker, actor=run.actor, discovery_id=draft.id, idempotency_key=key
+                ),
             )
         except DatabaseSchemaError:
             raise
@@ -1036,6 +1067,7 @@ class RunDiscoveryService(RunDiscovery):
             lease = await transaction.operations.renew(
                 invocation=worker.invocation, lease=worker.lease
             )
+            updated = worker.clock.checkpoint(updated)
             await transaction.discovery_runs.save(
                 run=updated, expected_version=current.snapshot.version
             )

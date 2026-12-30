@@ -7,6 +7,7 @@ import json
 import sqlite3
 from contextlib import closing
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from itertools import batched
 from typing import TYPE_CHECKING, override
 
@@ -49,10 +50,10 @@ from domain_kernel import (
 )
 from domain_kernel._database import SQLiteSettings, SQLiteUnitOfWorkFactory
 from domain_kernel.configuration import InferencePolicy
-from domain_kernel.discovery.application.services import extract_proposals_service
 from domain_kernel.discovery.application.services.admission_service import AdmissionService
 from domain_kernel.discovery.application.services.execution_authority import ExecutionAuthority
 from domain_kernel.discovery.application.services.run_discovery_service import RunDiscoveryService
+from domain_kernel.discovery.application.state import execution_clock
 from domain_kernel.discovery.application.workflows import schema_mapping
 from domain_kernel.discovery.domain.snapshots.discovery_run import DiscoveryRun
 from domain_kernel.discovery.infrastructure.persistence.repositories import (
@@ -75,6 +76,7 @@ if TYPE_CHECKING:
         DiscoveryResult,
         SourceRevision,
     )
+    from domain_kernel.discovery.application.state.worker import _Worker
     from tests.support.discovery.observations import Observations
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
@@ -270,7 +272,7 @@ async def test_discover_defaults_to_whole_question_review(
     assert gateway.scopes == [["purpose"]]
     assert gateway.draft_limit == (proposal_limit if proposal_limit is not None else 128)
     assert gateway.draft_output_bytes == 512 * 1024
-    stage_timeout_seconds = 600.0
+    stage_timeout_seconds = 300.0
     assert gateway.draft_timeout == stage_timeout_seconds
     assert not run.failures
     repeated = await model.discover(sources=sources, idempotency_key="default")
@@ -354,7 +356,7 @@ async def test_public_discovery_enforces_the_item_boundary(tmp_path: Path, *, co
 
 @pytest.mark.parametrize(
     ("total_seconds", "expected_timeouts"),
-    [(None, [600.0, 600.0]), (950.0, [600.0, 350.0])],
+    [(None, [300.0, 300.0]), (950.0, [600.0, 350.0])],
 )
 async def test_discovery_spends_one_inference_budget_across_attempts_and_review(
     tmp_path: Path,
@@ -376,6 +378,7 @@ async def test_discovery_spends_one_inference_budget_across_attempts_and_review(
         @override
         async def generate(self, *, request: ModelRequest) -> ModelResponse:
             nonlocal clock
+            assert request.timeout_seconds is not None
             self.timeouts.append(request.timeout_seconds)
             if request.provider_stage == "schema-compact-draft":
                 clock += request.timeout_seconds
@@ -383,12 +386,17 @@ async def test_discovery_spends_one_inference_budget_across_attempts_and_review(
                 assert request.provider_stage == "schema-compact-repair"
             return await super().generate(request=request)
 
-    monkeypatch.setattr(extract_proposals_service, "monotonic", monotonic)
+    monkeypatch.setattr(execution_clock, "monotonic", monotonic)
+    monkeypatch.setattr(
+        execution_clock.ExecutionClock, "utc_now", lambda: datetime(2026, 12, 30, tzinfo=UTC)
+    )
     gateway = SlowDraft()
     model, sources = await _workspace(
         path=tmp_path,
         gateway=gateway,
-        inference=InferencePolicy(timeout_seconds=total_seconds) if total_seconds else None,
+        inference=InferencePolicy(call_timeout_seconds=600.0, run_timeout_seconds=total_seconds)
+        if total_seconds
+        else None,
     )
     run = await model.discover(sources=sources)
     assert gateway.timeouts == expected_timeouts
@@ -617,10 +625,12 @@ async def _incomplete_expansion(
         _service: Reconciliation,
         *,
         model: dk.ModelInfo,
+        owner: _Worker | None = None,
         actor: str,
         discovery_id: DiscoveryDraftId,
         idempotency_key: str | None = None,
     ) -> Alignment:
+        assert owner is not None
         assert model is current.info
         assert actor
         assert discovery_id != first.discovery_id
@@ -636,15 +646,28 @@ async def _incomplete_expansion(
     assert await current.get_discovery_run(run_id=first.id) == pending
 
 
-@pytest.mark.parametrize("mode", ["complete", "unavailable-review"])
+@pytest.mark.parametrize(
+    ("mode", "call", "expected"),
+    [
+        ("complete", 300, 300),
+        ("unavailable-review", 300, 300),
+        ("complete", 600, 350),
+        ("complete", None, 350),
+    ],
+)
 async def test_v23_restarts_partial_review_without_losing_its_run(
     tmp_path: Path,
     mode: str,
+    call: int | None,
+    expected: int,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    now = datetime(2026, 12, 30, tzinfo=UTC)
+    monkeypatch.setattr(execution_clock.ExecutionClock, "utc_now", lambda: now)
+    monkeypatch.setattr(execution_clock, "monotonic", lambda: 0.0)
+    policy = InferencePolicy(run_timeout_seconds=950.0, call_timeout_seconds=call)
     gateway = _WholeQuestionGateway(mode="unavailable-review")
-    model, sources = await _workspace(
-        path=tmp_path, gateway=gateway, inference=InferencePolicy(timeout_seconds=950.0)
-    )
+    model, sources = await _workspace(path=tmp_path, gateway=gateway, inference=policy)
     options = SchemaDiscoveryOptions(
         competency_questions=(
             CompetencyQuestion(id="work", text="What does the work order reference?"),
@@ -660,20 +683,20 @@ async def test_v23_restarts_partial_review_without_losing_its_run(
         @override
         async def generate(self, *, request: ModelRequest) -> ModelResponse:
             if not self.stages:
-                assert request.timeout_seconds == 10 * 60
+                assert request.timeout_seconds == expected
             return await super().generate(request=request)
 
+    now += timedelta(seconds=600)
     restarted = SecondConsolidation(mode=mode)
     client = Client(
         actor="expert",
         config=ClientConfiguration(
-            inference=InferencePolicy(timeout_seconds=950.0),
+            inference=policy,
             base_dir=tmp_path,
             model_gateway=fixture_gateway(restarted),
         ),
     )
-    project = await client.get_project(name="maintenance")
-    reopened = await project.get_model(name="work")
+    reopened = await (await client.get_project(name="maintenance")).get_model(name="work")
     complete = await reopened.resume_discovery(run_id=partial.id)
     assert complete.id == partial.id
     assert complete.prompt == partial.prompt
@@ -922,10 +945,11 @@ async def _align_middle_subset(
     aligned: list[Alignment] = []
     original = Reconciliation.propose
 
-    async def record(
+    async def record(  # noqa: PLR0913 - Match the guarded reconciliation call.
         service: Reconciliation,
         *,
         model: dk.ModelInfo,
+        owner: _Worker | None = None,
         actor: str,
         discovery_id: DiscoveryDraftId,
         idempotency_key: str | None = None,
@@ -936,6 +960,7 @@ async def _align_middle_subset(
             actor=actor,
             discovery_id=discovery_id,
             idempotency_key=idempotency_key,
+            owner=owner,
         )
         aligned.append(pair)
         if interrupt:
@@ -949,6 +974,7 @@ async def _align_middle_subset(
                 _ = await middle.resume_discovery(run_id=first.id)
         else:
             _ = await middle.resume_discovery(run_id=first.id)
+    assert aligned, (await middle.get_discovery_run(run_id=first.id)).failures
     (pair,) = aligned
     return pair
 
@@ -1138,10 +1164,11 @@ async def _interrupt_repair(
     repairs: list[DiscoveryDraftId] = []
     reached = asyncio.Event()
 
-    async def pause(
+    async def pause(  # noqa: PLR0913 - Match the guarded reconciliation call.
         service: Reconciliation,
         *,
         model: dk.ModelInfo,
+        owner: _Worker | None = None,
         actor: str,
         discovery_id: DiscoveryDraftId,
         idempotency_key: str | None = None,
@@ -1156,6 +1183,7 @@ async def _interrupt_repair(
             actor=actor,
             discovery_id=discovery_id,
             idempotency_key=idempotency_key,
+            owner=owner,
         )
         if interrupt == "aligned":
             reached.set()
@@ -1572,11 +1600,11 @@ async def test_expired_mapping_batch_does_not_reopen_the_completed_request(
 
     def monotonic() -> float:
         # The first batch was denied once, then returned a valid mapping.
-        return 3600.0 if gateway.calls > 1 else 0.0
+        return 600.0 if gateway.calls > 1 else 0.0
 
     with monkeypatch.context() as patch:
         patch.setattr(schema_mapping, "batched", one_pair)
-        patch.setattr(extract_proposals_service, "monotonic", monotonic)
+        patch.setattr(execution_clock, "monotonic", monotonic)
         partial = await model.discover(sources=sources)
     assert partial.status is RunStatus.PARTIALLY_FAILED
     assert any("mapping" in item.issue.message for item in partial.failures)
@@ -1628,6 +1656,7 @@ async def test_langgraph_uses_v23_retry_budget_but_does_not_retry_review(
 
         @override
         async def generate(self, *, request: ModelRequest) -> ModelResponse:
+            assert request.timeout_seconds is not None
             self.calls.append((request.provider_stage, request.timeout_seconds))
             if (
                 len(self.calls) < expected_default_attempts
@@ -1741,10 +1770,11 @@ async def test_alignment_is_visible_but_cannot_be_approved_ahead_of_its_checkpoi
     inspected: list[dk.ReviewImpact] = []
     decision = dk.AcceptChanges(reason="Verified the reported work order.")
 
-    async def before_checkpoint(
+    async def before_checkpoint(  # noqa: PLR0913 - Match the guarded reconciliation call.
         service: Reconciliation,
         *,
         model: dk.ModelInfo,
+        owner: _Worker | None = None,
         actor: str,
         discovery_id: DiscoveryDraftId,
         idempotency_key: str | None = None,
@@ -1755,6 +1785,7 @@ async def test_alignment_is_visible_but_cannot_be_approved_ahead_of_its_checkpoi
             actor=actor,
             discovery_id=discovery_id,
             idempotency_key=idempotency_key,
+            owner=owner,
         )
         cases = await reviewer.list_review_cases(reconciliation_id=alignment.id)
         case = next(item for item in cases.items if item.definitions[0].name == "work-order")

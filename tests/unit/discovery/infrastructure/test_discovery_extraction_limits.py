@@ -38,6 +38,7 @@ class _Limited(ModelGateway):
     @override
     async def generate(self, *, request: ModelRequest) -> ModelResponse:
         self.instructions.append(request.instructions)
+        assert request.timeout_seconds is not None
         self.timeouts.append(request.timeout_seconds)
         if self.always or len(request.inputs) > 1:
             raise TruncatedResponseError(
@@ -144,6 +145,7 @@ async def test_staged_request_applies_shared_timeout_cap(
             gateway=fixture_gateway(provider),
             directory=tmp_path,
             profile="timeout",
+            stage_timeout_seconds=300.0,
         ),
         request=replace(original, timeout_seconds=requested),
     )

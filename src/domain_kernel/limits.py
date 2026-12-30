@@ -54,6 +54,8 @@ class LimitRecord:
     configured: int | float | None
     origin: LimitOrigin
     constraints: tuple[LimitConstraint, ...]
+    used: int | float | None = None
+    remaining: int | float | None = None
 
     @property
     def effective(self) -> int | float | None:
@@ -63,6 +65,8 @@ class LimitRecord:
     @property
     def state(self) -> LimitState:
         """Avoid treating undisclosed limits as infinite."""
+        if self.remaining == 0:
+            return LimitState.EXHAUSTED
         if self.effective is None:
             if any(c.state is LimitState.UNKNOWN for c in self.constraints):
                 return LimitState.UNKNOWN
@@ -83,8 +87,16 @@ class LimitRecord:
         """Return a safe response without implying a host allowance."""
         if self.state is LimitState.INAPPLICABLE:
             return "This operation does not enforce that deadline."
+        if self.state is LimitState.EXHAUSTED:
+            return "Start fresh authorized work. This allowance is exhausted."
+        if any(name.startswith("gateway.") for name in self.controlling):
+            return "Check the controlling gateway limit with its operator."
         if self.state is LimitState.DISABLED:
-            return "No separate cap is set here. Check the other limits for this operation."
+            return (
+                "No call limit. Check time and retry limits before proceeding."
+                if self.path.endswith("max_calls_per_run")
+                else "No separate cap is set here. Check the other limits for this operation."
+            )
         if self.state in {LimitState.UNKNOWN, LimitState.UPPER_BOUND}:
             return "Confirm the gateway or host ceiling before increasing the SDK setting."
         return "Reduce the requested work or review the controlling settings."
@@ -97,10 +109,13 @@ class LimitRecord:
             for c in self.constraints
         )
         value = self.effective if self.effective is not None else self.state.value
+        progress = "" if self.used is None else f" Used {self.used}."
+        if self.remaining is not None:
+            progress += f" Remaining {self.remaining}."
         return (
             f"{self.operation} uses {self.path} "
             f"({self.origin.value}, configured {self.configured}). "
-            f"Effective {self.state.value} {value} {self.unit}. Constraints {facts}. "
+            f"Effective {self.state.value} {value} {self.unit}. Constraints {facts}.{progress} "
             f"Controlled by {', '.join(self.controlling)}. {self.next_action}"
         )
 
@@ -125,22 +140,17 @@ class LimitReport:
     @property
     def call_timeout(self) -> LimitRecord:
         """Standalone model handoff."""
-        return self["inference.timeout_seconds"]
-
-    @property
-    def consolidation_timeout(self) -> LimitRecord:
-        """One compact discovery consolidation."""
-        return self["discovery.consolidation_timeout"]
+        return self["inference.call_timeout_seconds"]
 
     @property
     def stage_timeout(self) -> LimitRecord:
         """Coordinated stage deadline, if present."""
-        return self["discovery.stage_timeout"]
+        return self["inference.stage_timeout_seconds"]
 
     @property
     def run_timeout(self) -> LimitRecord:
         """Total discovery deadline, if present."""
-        return self["discovery.run_timeout"]
+        return self["inference.run_timeout_seconds"]
 
     @property
     def page_size(self) -> LimitRecord:
@@ -172,13 +182,38 @@ def _settings(
     values = group.model_dump()
     for name in type(group).model_fields:
         value: object = values.get(name)
-        if type(value) is not int and type(value) is not float:
+        if (
+            type(value) is not int
+            and type(value) is not float
+            and not (
+                prefix == "inference"
+                and value is None
+                and name
+                in {
+                    "call_timeout_seconds",
+                    "stage_timeout_seconds",
+                    "run_timeout_seconds",
+                    "max_calls_per_run",
+                }
+            )
+        ):
             continue
         path = f"{prefix}.{name}"
-        constraints = (LimitConstraint(path=path, value=value),)
-        if prefix == "inference":
+        constraints = (
+            LimitConstraint(
+                path=path,
+                value=value,
+                state=LimitState.DISABLED if value is None else LimitState.KNOWN,
+            ),
+        )
+        if prefix == "inference" and name not in {
+            "stage_timeout_seconds",
+            "run_timeout_seconds",
+            "max_calls_per_run",
+            "max_concurrent_calls",
+        }:
             constraints += (_HOST,)
-            if name == "timeout_seconds":
+            if name == "call_timeout_seconds":
                 constraints += tuple(
                     c
                     for entry in gateway_limits
@@ -187,7 +222,17 @@ def _settings(
                 )
         yield LimitRecord(
             path=path,
-            operation="extract_proposals" if prefix == "inference" else "ingest_sources",
+            operation="discover"
+            if name
+            in {
+                "stage_timeout_seconds",
+                "run_timeout_seconds",
+                "max_calls_per_run",
+                "max_concurrent_calls",
+            }
+            else "extract_proposals"
+            if prefix == "inference"
+            else "ingest_sources",
             unit=limit_unit(name),
             configured=value,
             origin=source if name in group.model_fields_set else LimitOrigin.DEFAULT,
@@ -218,41 +263,45 @@ def configuration_limits(
     ]
     policy = config.inference
     explicit = frozenset(policy.model_fields_set)
-    budget, output, proposals = SchemaDiscoveryPolicy.consolidation_limits(
-        explicit=explicit,
-        timeout=policy.timeout_seconds,
-        output=policy.max_output_bytes,
-        proposals=policy.max_proposals,
+    output, proposals = SchemaDiscoveryPolicy.consolidation_limits(
+        explicit=explicit, output=policy.max_output_bytes, proposals=policy.max_proposals
     )
-    for name, setting, value in (
-        ("consolidation_timeout", "timeout_seconds", budget),
-        ("max_output_bytes", "max_output_bytes", output),
-        ("max_proposals", "max_proposals", proposals),
-        ("max_attempts", "max_attempts", SchemaDiscoveryPolicy.DISCOVERY_STAGE_ATTEMPTS),
+    report = LimitReport(records=tuple(records))
+    for name, value, gateway_path in (
+        ("max_output_bytes", output, None),
+        ("max_request_bytes", policy.max_request_bytes, "gateway.max_request_bytes"),
+        ("max_output_tokens", policy.max_output_tokens, "gateway.max_output_tokens"),
+        ("max_proposals", proposals, None),
+        (
+            "max_attempts",
+            policy.max_attempts
+            if "max_attempts" in explicit
+            else SchemaDiscoveryPolicy.DISCOVERY_STAGE_ATTEMPTS,
+            "gateway.stage_max_attempts",
+        ),
     ):
-        original = next(item for item in records if item.path == f"inference.{setting}")
+        original = report[f"inference.{name}"]
         path = f"discovery.{name}"
-        constraints = (LimitConstraint(path=path, value=value),)
-        if name == "max_attempts":
-            if setting in explicit:
-                constraints += original.constraints[:1]
-            constraints += tuple(
+        constraints = (
+            LimitConstraint(path=path, value=value),
+            *(
                 c
                 for entry in gateway_limits
-                if entry.path == "gateway.stage_max_attempts"
+                if entry.path == gateway_path
                 for c in entry.constraints
-            )
+            ),
+        )
         records.append(
             LimitRecord(
                 path=path,
                 operation="discover",
                 unit=original.unit,
-                configured=original.configured,
+                configured=value,
                 origin=original.origin,
                 constraints=constraints,
             )
         )
-    clock = next(item for item in records if item.path == "inference.timeout_seconds")
+    clock = report.call_timeout
     records.append(
         LimitRecord(
             path="discovery.call_timeout",
@@ -261,15 +310,9 @@ def configuration_limits(
             configured=clock.configured,
             origin=clock.origin,
             constraints=(
-                LimitConstraint(
-                    path="discovery.remaining_consolidation",
-                    value=budget,
-                    state=LimitState.UPPER_BOUND,
-                ),
-                LimitConstraint(
-                    path="discovery.handoff",
-                    value=SchemaDiscoveryPolicy.DISCOVERY_STAGE_TIMEOUT_SECONDS,
-                ),
+                clock.constraints[0],
+                report.stage_timeout.constraints[0],
+                report.run_timeout.constraints[0],
                 *(
                     c
                     for entry in gateway_limits
@@ -279,16 +322,5 @@ def configuration_limits(
                 _HOST,
             ),
         )
-    )
-    records.extend(
-        LimitRecord(
-            path=path,
-            operation="discover",
-            unit="seconds",
-            configured=None,
-            origin=LimitOrigin.DEFAULT,
-            constraints=(LimitConstraint(path=path, value=None, state=LimitState.INAPPLICABLE),),
-        )
-        for path in ("discovery.stage_timeout", "discovery.run_timeout")
     )
     return LimitReport(records=tuple(records))

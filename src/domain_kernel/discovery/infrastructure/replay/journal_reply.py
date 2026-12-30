@@ -81,5 +81,7 @@ class JournalReply:
         if isinstance(stored, TruncatedResponse):
             raise TruncatedResponseError(response=stored)
         if isinstance(stored, _TimedOutResponse):
-            raise InferenceTimeoutError(timeout_seconds=stored.timeout_seconds)
+            raise InferenceTimeoutError(
+                timeout_seconds=stored.timeout_seconds, setting=stored.setting
+            )
         return stored

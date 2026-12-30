@@ -7,7 +7,6 @@ import json
 from contextlib import asynccontextmanager, suppress
 from dataclasses import replace
 from functools import partial
-from time import monotonic
 from typing import TYPE_CHECKING, final, override
 from uuid import uuid4
 
@@ -29,6 +28,7 @@ from domain_kernel.discovery.application.errors.replay_unavailable_error import 
 )
 from domain_kernel.discovery.application.factories.prompts import Prompts
 from domain_kernel.discovery.application.guidance_access import GuidanceAccess
+from domain_kernel.discovery.application.policies.attempt_policy import AttemptPolicy
 from domain_kernel.discovery.application.policies.coordinated_batch_policy import (
     CoordinatedBatchPolicy,
 )
@@ -38,6 +38,7 @@ from domain_kernel.discovery.application.policies.coverage import (
 from domain_kernel.discovery.application.policies.coverage import (
     omission_windows_policy as omission_windows,
 )
+from domain_kernel.discovery.application.policies.dispatch_policy import DispatchPolicy
 from domain_kernel.discovery.application.protocols.batched_proposal_gateway import (
     BatchedProposalGateway,
 )
@@ -78,6 +79,7 @@ from domain_kernel.discovery.domain.value_objects.discovery_progress import Disc
 from domain_kernel.discovery.domain.value_objects.execution_profile import ExecutionProfile
 from domain_kernel.discovery.domain.value_objects.extraction_provenance import ExtractionProvenance
 from domain_kernel.discovery.domain.value_objects.proposal_submission import ProposalSubmission
+from domain_kernel.limits import LimitConstraint, LimitReport
 from domain_kernel.reference_packs.application.selection_ports import PackSelectionTransaction
 from domain_kernel.shared.application.idempotency.invocation import Invocation
 from domain_kernel.shared.application.idempotency.lease_renewal import LeaseRenewal
@@ -149,16 +151,14 @@ class ExtractProposalsService(ExtractProposals):
         """Apply v23 limits only to the coordinated workflow, not standalone extraction."""
         limits = self._settings
         explicit = limits.explicit_limits
-        timeout, output, proposals = SchemaDiscoveryPolicy.consolidation_limits(
+        output, proposals = SchemaDiscoveryPolicy.consolidation_limits(
             explicit=explicit,
-            timeout=limits.timeout_seconds,
             output=limits.max_output_bytes,
             proposals=limits.max_proposals,
         )
         return ExtractProposalsService(
             settings=replace(
                 limits,
-                timeout_seconds=timeout,
                 max_attempts=limits.max_attempts if "max_attempts" in explicit else 1,
                 max_proposals=proposals,
                 max_output_bytes=output,
@@ -199,28 +199,49 @@ class ExtractProposalsService(ExtractProposals):
     def _stage_attempts(self) -> int:
         """Use the same effective attempt limit in the run and the reader."""
         policy = self._settings
-        attempts = SchemaDiscoveryPolicy.DISCOVERY_STAGE_ATTEMPTS
-        if isinstance(policy.gateway, DiscoveryStageLimits):
-            attempts = min(attempts, policy.gateway.discovery_stage_attempts)
-        return (
-            min(attempts, policy.max_attempts)
+        attempts = (
+            policy.max_attempts
             if "max_attempts" in policy.explicit_limits
-            else attempts
+            else SchemaDiscoveryPolicy.DISCOVERY_STAGE_ATTEMPTS
         )
+        if isinstance(policy.gateway, DiscoveryStageLimits):
+            ceiling = policy.gateway.discovery_stage_attempts
+            if ceiling is not None:
+                if type(ceiling) is not int or ceiling < 1:
+                    raise ValueError("Supply a positive gateway stage attempt limit.")
+                attempts = min(attempts, ceiling)
+        return attempts
 
     @override
     def execution_policy(self, *, key: ExecutionKey) -> ExecutionProfile:
         """Capture the compact strategy's effective policy without gateway secrets."""
         policy = self._settings
+        attempts = self._stage_attempts()
+        stage = policy.limits["discovery.max_attempts"]
+        if stage.effective != attempts:
+            stage = replace(
+                stage,
+                constraints=(
+                    *stage.constraints,
+                    LimitConstraint(path="gateway.discovery_stage_attempts", value=attempts),
+                ),
+            )
+        limits = LimitReport(
+            records=tuple(
+                stage if record.path == stage.path else record
+                for record in policy.limits
+                if record.path.startswith(("discovery.", "inference.", "gateway."))
+                and record.path != "inference.max_input_bytes"
+            )
+        )
         delivery = key.fingerprint(
             "delivery",
             (
                 SchemaDiscoveryPolicy.SCHEMA_V23,
                 self.history.profile(),
                 self.history.routing(),
-                self._stage_attempts(),
-                policy.timeout_seconds,
-                SchemaDiscoveryPolicy.DISCOVERY_STAGE_TIMEOUT_SECONDS,
+                attempts,
+                RecordCodec.to_value(value=limits),
                 policy.max_output_bytes,
                 policy.max_proposals,
             ),
@@ -230,6 +251,7 @@ class ExtractProposalsService(ExtractProposals):
             identity=key.fingerprint("policy", (delivery, policy.max_input_bytes)),
             delivery=delivery,
             input_bytes=policy.max_input_bytes,
+            limits=limits,
         )
 
     @property
@@ -421,14 +443,24 @@ class ExtractProposalsService(ExtractProposals):
                 )
             key = await self.history.key(version=ledger.key_version)
             profile = self.execution_policy(key=key)
-            if ledger.profile.delivery != profile.delivery:
+            if (
+                ledger.profile.delivery != profile.delivery
+                or ledger.profile.limits != profile.limits
+            ):
                 raise StaleStateError(
                     message="Resume with the original discovery execution policy."
                 )
             writer = ExecutionWriter(
-                owner=owner, extraction=leased, resources=self._resources, key=key, profile=profile
+                owner=owner,
+                extraction=leased,
+                resources=self._resources,
+                key=key,
+                profile=profile,
+                guidance=self._guidance,
             )
             recorder = ReaderRecorder(writer=writer, access=self.history)
+            if request.schema_sources is not None:
+                await writer.begin_stage(name="")
         draft = await self._with_lease(request=request, leased=leased, recorder=recorder)
         if owner is not None:
             async with self._transaction() as transaction:
@@ -583,7 +615,12 @@ class ExtractProposalsService(ExtractProposals):
 
         if request.schema_version == SchemaDiscoveryPolicy.SCHEMA_V23:
             if request.schema_sources is not None:
-                leased.issued = CoordinatedBatchPolicy.issue(intent=intent, inputs=inputs)
+                if recorder is not None and recorder.entered:
+                    leased.issued = CoordinatedBatchPolicy.restore(
+                        intent=intent, inputs=inputs, saved=recorder.writer.current.issued
+                    )
+                else:
+                    leased.issued = CoordinatedBatchPolicy.issue(intent=intent, inputs=inputs)
             try:
                 result = await self.discover_schema(
                     request=request, intent=intent, inputs=inputs, recorder=recorder
@@ -639,12 +676,13 @@ class ExtractProposalsService(ExtractProposals):
         if recorder is None:
             raise AdmissionService.refusal()
         await recorder.compact(intent=intent)
-        attempts = self._stage_attempts()
+        attempts = int(
+            DispatchPolicy.limits(recorder.writer.ledger)["discovery.max_attempts"].effective or 0
+        )
 
         call = partial(
             self._schema_call,
             recorder=recorder,
-            deadline=monotonic() + self._settings.timeout_seconds,
             attempts=attempts,
         )
         modeled = await CompactDiscovery(
@@ -736,6 +774,7 @@ class ExtractProposalsService(ExtractProposals):
                 response_schema_json=request.schema,
                 request_id=intent.run_id.value,
                 timeout_seconds=policy.timeout_seconds,
+                max_output_tokens=int(policy.limits["inference.max_output_tokens"].effective or 0),
                 context_json=context_json,
                 discovery_output_bytes=policy.max_output_bytes,
                 discovery_continuation=continuation.ContinuationPolicy.select_windows(
@@ -880,7 +919,6 @@ class ExtractProposalsService(ExtractProposals):
         schema: str,
         inputs: tuple[InferenceInput, ...],
         context_json: str,
-        deadline: float,
         attempts: int,
         recorder: ReaderRecorder,
     ) -> ModelResponse:
@@ -895,10 +933,6 @@ class ExtractProposalsService(ExtractProposals):
                     message="Keep the schema evidence and context within the input budget."
                 )
 
-            remaining = deadline - monotonic()
-            if remaining <= 0:
-                raise InferenceError(message="The discovery inference budget expired.")
-
             request = ModelRequest(
                 request_id=f"{intent.run_id.value}/{stage}",
                 inputs=inputs,
@@ -907,15 +941,21 @@ class ExtractProposalsService(ExtractProposals):
                 response_schema_json=schema,
                 provider_stage=stage,
                 scope=intent.context.scope,
-                timeout_seconds=min(
-                    remaining, SchemaDiscoveryPolicy.DISCOVERY_STAGE_TIMEOUT_SECONDS
-                ),
+                timeout_seconds=policy.timeout_seconds,
+                max_output_tokens=int(policy.limits["discovery.max_output_tokens"].effective or 0),
                 discovery_output_bytes=policy.max_output_bytes,
             )
 
             try:
                 delivery = recorder.start_stage(request=request)
-                response = await self._attempt(
+                await delivery.begin(request=request)
+                if stage == "schema-mapping":
+                    try:
+                        _ = delivery.timeout()
+                    except DispatchDeniedError as error:
+                        # Keep completed mapping batches when the next one cannot begin.
+                        raise ResourceLimitError(message=str(error)) from error
+                response = await delivery.verified(request=request) or await self._attempt(
                     request=delivery.correlated(request=request), recorder=delivery
                 )
             except InferenceError as error:
@@ -926,7 +966,7 @@ class ExtractProposalsService(ExtractProposals):
         else:
             raise AssertionError("Configure at least one discovery attempt.")
 
-        if len(response.output_json.encode()) > policy.max_output_bytes:
+        if AttemptPolicy.returned_bytes(response) > policy.max_output_bytes:
             raise InferenceError(
                 message="Keep the schema response within the configured output budget."
             )
@@ -979,7 +1019,7 @@ class ExtractProposalsService(ExtractProposals):
             self._settings.gateway if recorder is None else self.history.bind(recorder=recorder)
         )
         try:
-            async with asyncio.timeout(delay=request.timeout_seconds):
+            async with asyncio.timeout(delay=request.timeout_seconds if recorder is None else None):
                 response = await gateway.generate(request=request)
 
             RuntimeTypeValidation.require_exact(

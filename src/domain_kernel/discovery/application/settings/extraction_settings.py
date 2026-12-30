@@ -9,6 +9,7 @@ if TYPE_CHECKING:
     from domain_kernel.data_handling import DataAuthority
     from domain_kernel.discovery.application.protocols.history_access import HistoryAccess
     from domain_kernel.discovery.application.protocols.model_gateway import ModelGateway
+    from domain_kernel.limits import LimitReport
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -16,7 +17,8 @@ class ExtractionSettings:
     """Captured inference settings belonging to one host client."""
 
     gateway: ModelGateway
-    timeout_seconds: float
+    timeout_seconds: float | None
+    limits: LimitReport
     max_attempts: int
     max_input_bytes: int
     max_output_bytes: int

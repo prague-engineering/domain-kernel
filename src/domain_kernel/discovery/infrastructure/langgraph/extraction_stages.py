@@ -167,11 +167,11 @@ class ExtractionStages:
             window = pending.pop()
             parent = self._state.part(window.citation)
             source = parent.evidence[0].source
-            remaining = self._state.request.timeout_seconds - (monotonic() - self._state.started)
-            reserve = min(90.0, self._state.request.timeout_seconds * 0.25)
-            if (
-                self._state.omission_calls[source] >= omission_windows.MAX_CALLS
-                or remaining <= reserve
+            timeout = self._state.request.timeout_seconds
+            remaining = None if timeout is None else timeout - (monotonic() - self._state.started)
+            reserve = 0.0 if timeout is None else min(90.0, timeout * 0.25)
+            if self._state.omission_calls[source] >= omission_windows.MAX_CALLS or (
+                remaining is not None and remaining <= reserve
             ):
                 self._finish_windows(
                     [window, *reversed(pending)], reason="Omission window budget exhausted."
@@ -184,7 +184,7 @@ class ExtractionStages:
                 continue
 
             try:
-                async with asyncio.timeout(remaining - reserve):
+                async with asyncio.timeout(None if remaining is None else remaining - reserve):
                     rows = await self._omit_window(batch=batch, window=window, excerpt=excerpt)
             except TruncatedResponseError:
                 width = max(omission_windows.MIN_CHARS, len(excerpt) // 2)

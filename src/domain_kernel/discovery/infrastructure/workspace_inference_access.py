@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
+from domain_kernel.data_handling import DataAction, DataCategory
 from domain_kernel.discovery.application.errors.dispatch_denied_error import DispatchDeniedError
 from domain_kernel.discovery.application.errors.dispatch_uncertain_error import (
     DispatchUncertainError,
@@ -52,6 +53,18 @@ class WorkspaceInferenceAccess(InferenceAccess):
             intent=uuid4().hex,
         )
         if self.recorder is not None:
+            previous = self.recorder.logical.attempts
+            if (
+                previous
+                and previous[-1].uncertain
+                and not self.allows(
+                    action=DataAction.PROCESS,
+                    category=DataCategory.MODEL_REQUEST,
+                    reference=previous[-1].id,
+                )
+            ):
+                raise DispatchDeniedError(message="Reauthorize the exact uncertain attempt.")
+            attempt = self.recorder.marker(default=attempt)
             await self.recorder.reserve(
                 request=request,
                 pending=attempt,

@@ -21,7 +21,7 @@ class _Call(TypedDict):
     api_key: str
     messages: list[dict[str, str]]
     response_format: dict[str, JsonValue]
-    timeout: float
+    timeout: float | None
     max_completion_tokens: NotRequired[int]
     num_retries: int
     max_retries: int

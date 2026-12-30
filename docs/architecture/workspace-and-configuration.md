@@ -417,6 +417,61 @@ Manual authoring and deterministic modeling operations do not require a gateway.
 
 The `inference` configuration limits destinations, timeout and retry policies. The host chooses the gateway and model, provides credentials and decides which content it may send.
 
+### Configure execution limits
+
+The next alpha removes `InferencePolicy.timeout_seconds` and TOML
+`inference.timeout_seconds`. Remove that field even if you have also added a
+new setting. Both loaders reject it before workspace creation.
+
+- For the old standalone example use `dk.InferencePolicy(call_timeout_seconds=950)`.
+- For a 950-second discovery budget use `dk.InferencePolicy(run_timeout_seconds=950)`.
+  This covers every consolidation and restart of the run. The old budget
+  applied separately to each consolidation.
+
+Use positive, finite seconds. TOML accepts numbers or omission. In Python,
+`None` disables the specified optional limit. Omission selects the default.
+Set `call_timeout_seconds=None` to remove only the five-minute call timer.
+A stage, run or independent gateway limit can still end a call. With all
+applicable timers disabled, the adapter receives `ModelRequest.timeout_seconds=None`.
+A timeout reported by an external service can have an unknown duration.
+
+| InferencePolicy field | Default | Scope |
+|---|---:|---|
+| `call_timeout_seconds` | 300 | Each standalone or coordinated handoff |
+| `stage_timeout_seconds` | 600 | One coordinated stage including preparation and retries |
+| `run_timeout_seconds` | 2400 | From run registration through restarts |
+| `max_calls_per_run` | 100 | Every managed reservation across the run |
+| `max_concurrent_calls` | 1 | Active managed attempts within the run |
+| `max_attempts` | 4 coordinated, 3 standalone | Includes the first attempt |
+| `max_input_bytes` | 2097152 | Local evidence window |
+| `max_request_bytes` | 2097152 | Complete managed request |
+| `max_output_tokens` | 2048 | Requested output ceiling |
+| `max_output_bytes` | 524288 coordinated, 131072 standalone | Received and expanded response limits |
+
+Counts and bytes take positive integers. The ceilings are inclusive.
+`max_calls_per_run=None` shows “No call limit” and keeps counting. It leaves
+timeouts, stage attempts, concurrency, size checks and access controls in
+force. Manual work, standalone extraction, inspection and local recovery
+spend no discovery calls. Tighter gateway constraints remain in force.
+
+```toml
+[inference]
+call_timeout_seconds = 300
+run_timeout_seconds = 950
+max_calls_per_run = 150
+```
+
+Check `client.inspect_configuration().limits` before starting. Use
+`dk.inspect_limits(operation=model.discover)` or
+`dk.inspect_limits(operation=model.extract_proposals)` for the bound
+operation. These synchronous views use only client settings. On a saved run
+use `run = await model.get_discovery_run(run_id=run_id)` and inspect
+`run.limits` and `run.recovery`. Each limit describes its origin, constraints,
+effective value and applicable consumption. An undisclosed gateway ceiling
+can make a number an upper bound. An inapplicable limit has no role in the
+operation. Missing historical facts give no permission to send. Restore
+the original policy or start fresh authorized linked work.
+
 ### Configure readers and integrations
 
 Applications can configure several source readers, a reference-pack catalog and caller-owned integrations on the same client.

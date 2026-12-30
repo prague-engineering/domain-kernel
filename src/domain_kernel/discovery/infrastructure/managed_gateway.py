@@ -74,11 +74,13 @@ class ManagedInferenceGateway(ModelGateway):
             request=request,
             content=handoff.content,
             client_request_id=client_request_id,
-        ):
-            raw, _ = await Release(handoff=handoff, access=self.access).post(
+        ) as frozen:
+            raw, _ = await Release(
+                handoff=handoff, access=self.access, output_bytes=request.discovery_output_bytes
+            ).post(
                 api_key=self.api_key,
-                timeout_seconds=request.timeout_seconds,
-                request_id=client_request_id,
+                timeout_seconds=frozen.timeout_seconds,
+                request_id=EffectGuard.client_id(access=self.access, default=client_request_id),
             )
             try:
                 return LiteLLMResponseMapper.to_response(

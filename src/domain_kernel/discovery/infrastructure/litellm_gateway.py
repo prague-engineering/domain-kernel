@@ -136,16 +136,23 @@ class LiteLLMGateway(GatewayOptions, ModelGateway):
             "extra_headers": {CLIENT_REQUEST_ID_HEADER: client_request_id},
         }
         if not request.use_provider_output_limit:
-            kwargs["max_completion_tokens"] = min(
-                self.max_output_tokens, request.max_output_tokens or self.max_output_tokens
-            )
+            if (
+                request.max_output_tokens is not None
+                and request.max_output_tokens > self.max_output_tokens
+            ):
+                raise DispatchDeniedError(
+                    message="Reduce the explicit token request to the configured gateway limit."
+                )
+            kwargs["max_completion_tokens"] = request.max_output_tokens or self.max_output_tokens
 
         if self.reasoning_effort is not None:
             kwargs["reasoning_effort"] = self.reasoning_effort
 
         handoff = PreparedHandoff.prepare_call(call=kwargs)
         self.access.authorize(destination=handoff.destination, content=handoff.content)
-        release = Release(handoff=handoff, access=self.access)
+        release = Release(
+            handoff=handoff, access=self.access, output_bytes=request.discovery_output_bytes
+        )
         transport = LiteLLMGateway._completion(release=release)
         _LOGGER.info("Dispatching inference request %s", client_request_id)
 
@@ -155,7 +162,12 @@ class LiteLLMGateway(GatewayOptions, ModelGateway):
                 request=request,
                 content=handoff.content,
                 client_request_id=client_request_id,
-            ):
+            ) as frozen:
+                client_request_id = EffectGuard.client_id(
+                    access=self.access, default=client_request_id
+                )
+                kwargs["extra_headers"] = {CLIENT_REQUEST_ID_HEADER: client_request_id}
+                kwargs["timeout"] = frozen.timeout_seconds
                 raw = await transport(**kwargs)
                 try:
                     return LiteLLMGateway._released_response(

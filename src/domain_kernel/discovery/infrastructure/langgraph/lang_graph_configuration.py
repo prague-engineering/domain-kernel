@@ -229,14 +229,14 @@ class LangGraphConfiguration(GatewayOptions):
         return True
 
     @property
-    def discovery_stage_attempts(self) -> int:
+    def discovery_stage_attempts(self) -> int | None:
         """Allow the SDK to honor a stricter host retry budget."""
-        return self.stage_max_attempts or SchemaDiscoveryPolicy.DISCOVERY_STAGE_ATTEMPTS
+        return self.stage_max_attempts
 
     @property
-    def standalone_timeout(self) -> float:
+    def standalone_timeout(self) -> float | None:
         """Return the deadline used by the standalone proposal extractor."""
-        return self.stage_timeout_seconds or 300.0
+        return self.stage_timeout_seconds
 
     @property
     def discovery_profile(self) -> str | None:

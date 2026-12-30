@@ -18,12 +18,14 @@ from domain_kernel import (
     Client,
     ClientConfiguration,
     DiscoveryProgress,
+    DispatchDeniedError,
     IdempotencyConflictError,
     ModelKind,
     ModelRequest,
     ModelResponse,
     Person,
     PersonId,
+    RecoveryAction,
     RunStatus,
     SourceId,
     SourceRevisionId,
@@ -50,15 +52,28 @@ pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 _CRASH_EXIT = 37
 
 
+@pytest.mark.parametrize("exhaust", [False, True])
 async def test_discovery_reopens_and_resumes_the_captured_request(
     database_backend: DatabaseBackend,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    exhaust: bool,
 ) -> None:
     gateway = V23Gateway(malformed=True)
+
+    class FirstDeployment:
+        supports_schema_discovery: bool = True
+
+        async def generate(self, *, request: ModelRequest) -> ModelResponse:
+            if gateway.requests and not exhaust:
+                # A nonretryable refusal leaves room to continue the original stage.
+                raise DispatchDeniedError(message="The gateway is stopping.")
+            return await gateway.generate(request=request)
+
     project = await Client(
         actor="editor",
         config=database_backend.config.model_copy(
-            update={"model_gateway": fixture_gateway(gateway)}
+            update={"model_gateway": fixture_gateway(FirstDeployment())}
         ),
     ).create_project(name="recruitment")
     received = await project.ingest_source(
@@ -116,6 +131,19 @@ async def test_discovery_reopens_and_resumes_the_captured_request(
         idempotency_key="recover-recruitment-discovery",
     )
     assert completed.id == failed.id
+    assert original.limits
+    limit = original.limits["discovery.max_attempts"]
+    if exhaust:
+        assert limit.remaining == 0
+        assert original.recovery[0].next_action is RecoveryAction.STOP_RUN
+        assert completed.status is RunStatus.FAILED
+        assert not fresh_gateway.requests
+        assert (await current.get_discovery_history(run_id=failed.id)).invocations[
+            0
+        ].requests == original.invocations[0].requests
+        return
+    assert limit.remaining is not None
+    assert limit.remaining > 0
     assert completed.status is RunStatus.NEEDS_REVIEW
     assert completed.prompt == failed.prompt
     assert completed.failures == ()

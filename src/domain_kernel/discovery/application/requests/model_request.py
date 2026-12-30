@@ -25,7 +25,7 @@ class ModelRequest:
         inputs: A nonempty sequence of cited passages, captured as an immutable tuple.
         response_schema_json: The response schema to use for this request.
         request_id: The SDK's request identity for correlation or replay.
-        timeout_seconds: A positive finite timeout in seconds.
+        timeout_seconds: A positive finite timeout in seconds, or None without a timer.
         max_output_tokens: An SDK output limit, when one is set.
         use_provider_output_limit: Use the configured provider's output limit.
     """
@@ -34,7 +34,7 @@ class ModelRequest:
     inputs: Sequence[InferenceInput] = field(repr=False)
     response_schema_json: str
     request_id: str
-    timeout_seconds: float
+    timeout_seconds: float | None
     context_json: str | None = field(default=None, repr=False)
     scope: ModelScope | None = None
     approved_concept_pins: tuple[tuple[str, str, int], ...] = field(default=(), repr=False)
@@ -61,10 +61,11 @@ class ModelRequest:
         if self.provider_stage is not None:
             TextValidation.require_text(value=self.provider_stage, field="Provider stage")
 
-        RuntimeTypeValidation.require_exact(
-            value=self.timeout_seconds, expected=float, field="Timeout"
-        )
-        if not isfinite(self.timeout_seconds) or self.timeout_seconds <= 0:
+        if self.timeout_seconds is not None and (
+            type(self.timeout_seconds) is not float
+            or not isfinite(self.timeout_seconds)
+            or self.timeout_seconds <= 0
+        ):
             raise ValueError("Set a positive finite inference timeout")
 
         RuntimeTypeValidation.require_exact(

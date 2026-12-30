@@ -394,8 +394,16 @@ async def test_two_sources_exact_processing_and_independent_intent(tmp_path: Pat
             profile,
             (False, False, (), ()),
             4,
-            2400.0,
-            600.0,
+            wire(
+                dk.LimitReport(
+                    records=tuple(
+                        r
+                        for r in client.inspect_configuration().limits
+                        if r.path.startswith(("discovery.", "inference.", "gateway."))
+                        and r.path != "inference.max_input_bytes"
+                    )
+                )
+            ),
             524288,
             128,
         ),

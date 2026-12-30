@@ -4,7 +4,7 @@ package = "domain_kernel"
 target = "1.x"
 schema_version = 1
 python = ["3.13", "3.14"]
-returned = ["DiscoveryHistory", "DiscoveryStep", "DispatchAttempt", "JournalRead", "LogicalRequest", "ProviderReport", "ReaderInvocation", "ReplayAvailability", "BackupReceipt", "WorkspaceOrigin", "WorkspaceInspection", "PendingRestore", "RestoredHold", "ReconciliationReceipt", "VerifiedWorkspace", "WorkspaceTarget", "JsonSchemaDocument", "JsonSchemaProjection", "LinkmlProjection", "RdfDocument", "RdfProjection", "ProjectionAssessment", "ModelDraft","ReviewImpact","ReviewClosure","ScopedReview","DiscoveryScope","DiscoveryOutcome","ReviewGap","ProposalValidator", "DiscoveryInput", "ValidatedBatch", "EvidenceReader", "DefinitionSupport", "SupportDecision", "Model", "Project", "DomainModelBundle", "ProjectInfo", "ReviewCase", "ReviewReceipt",
+returned = ["RecoveryReceipt", "RecoveryItem", "RepeatPlan", "DiscoveryHistory", "DiscoveryStep", "DispatchAttempt", "JournalRead", "LogicalRequest", "ProviderReport", "ReaderInvocation", "ReplayAvailability", "BackupReceipt", "WorkspaceOrigin", "WorkspaceInspection", "PendingRestore", "RestoredHold", "ReconciliationReceipt", "VerifiedWorkspace", "WorkspaceTarget", "JsonSchemaDocument", "JsonSchemaProjection", "LinkmlProjection", "RdfDocument", "RdfProjection", "ProjectionAssessment", "ModelDraft","ReviewImpact","ReviewClosure","ScopedReview","DiscoveryScope","DiscoveryOutcome","ReviewGap","ProposalValidator", "DiscoveryInput", "ValidatedBatch", "EvidenceReader", "DefinitionSupport", "SupportDecision", "Model", "Project", "DomainModelBundle", "ProjectInfo", "ReviewCase", "ReviewReceipt",
     "PreparedPublication", "Candidate", "Approval", "ModelInfo", "ModelContent", "ConfigurationReport", "ConfigurationSetting", "DatabaseInspection"]
 checked_alpha = [
     "evaluation",
@@ -305,6 +305,7 @@ adoption = { owner = 102, consumer = "tutorial.first_use", target = "Observed ad
 
 [exports]
 candidate = [
+    "RecoveryAction", "RecoveryDisposition", "DuplicateRisk", "RecoveryReceipt", "RecoveryItem", "RepeatPlan", "RecoveryDecision", "VerifiedResponse",
     "DiscoveryHistory", "DiscoveryStep", "DispatchAttempt", "JournalRead", "LogicalRequest", "ProviderReport", "ReaderInvocation", "ReplayAvailability",
     "WorkspaceMaintenance", "MaintenanceError", "WorkspaceTarget", "MaintenanceWindow", "WorkspaceOrigin", "WorkBinding", "ReconciliationDecision", "ReconciliationReceipt", "RestoredHold", "WorkspaceInspection", "BackupReceipt", "PendingRestore", "VerifiedWorkspace",
     "PreparedPublication", "AuthorizationPolicy", "PublicationAuthority", "PublicationAuthorization", "AuthorizationError",

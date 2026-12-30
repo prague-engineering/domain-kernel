@@ -441,6 +441,20 @@ class InferenceDestination(ConfigurationModel):
             return False
 
 
+type Timeout = Annotated[float, Field(gt=0, allow_inf_nan=False)]
+
+
+_TIMEOUT_MIGRATION = (
+    "Replace inference.timeout_seconds with call_timeout_seconds for standalone calls "
+    "or run_timeout_seconds for discovery across all stages and restarts. "
+    "Set stage_timeout_seconds separately."
+)
+
+
+def _contains_retired_timeout(value: object) -> bool:
+    return isinstance(value, dict) and "timeout_seconds" in value
+
+
 class InferencePolicy(ConfigurationModel):
     """Configure inference policy."""
 
@@ -464,7 +478,20 @@ class InferencePolicy(ConfigurationModel):
             raise ValueError("Remove remote destinations for offline processing")
         return self
 
-    timeout_seconds: Annotated[float, Field(gt=0, allow_inf_nan=False)] = 60.0
+    @model_validator(mode="before")
+    @classmethod
+    def _removed_timeout(cls, value: object) -> object:
+        if _contains_retired_timeout(value):
+            raise ValueError(_TIMEOUT_MIGRATION)
+        return value
+
+    call_timeout_seconds: Timeout | None = 300.0
+    stage_timeout_seconds: Timeout | None = 600.0
+    run_timeout_seconds: Timeout | None = 2400.0
+    max_calls_per_run: PositiveInt | None = 100
+    max_concurrent_calls: PositiveInt = 1
+    max_request_bytes: PositiveInt = 2 * 1024 * 1024
+    max_output_tokens: PositiveInt = 2048
     max_attempts: PositiveInt = 3
     max_input_bytes: PositiveInt = 2 * 1024 * 1024
     max_output_bytes: PositiveInt = 128 * 1024
@@ -587,6 +614,11 @@ class ClientConfiguration(ConfigurationModel):
             validate_credentials=TypeAdapter(AwsCredentials | EntraClientSecret).validate_python,
             validate_store=TypeAdapter(StoreConfiguration).validate_python,
         )
+        inference = data.get("inference")
+        if isinstance(inference, dict) and "timeout_seconds" in inference:
+            raise configuration_failure(
+                path=("inference", "timeout_seconds"), message=_TIMEOUT_MIGRATION
+            )
         if model_gateway is not None:
             data["model_gateway"] = model_gateway
         try:

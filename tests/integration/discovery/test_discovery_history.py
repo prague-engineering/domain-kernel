@@ -252,7 +252,10 @@ async def test_history_diagnostics_and_journal_are_independently_authorized(
     assert len(sent) == len(request.attempts)
 
 
-async def test_rejected_response_is_never_retained_even_with_capture(tmp_path: Path) -> None:
+@pytest.mark.parametrize("sidecar", [False, True])
+async def test_rejected_response_is_never_retained_even_with_capture(
+    tmp_path: Path, *, sidecar: bool
+) -> None:
     marker = "benign-rejected-body"
     limit = 512 * 1024
     attempts: list[str] = []
@@ -263,7 +266,10 @@ async def test_rejected_response_is_never_retained_even_with_capture(tmp_path: P
         async def generate(self, *, request: dk.ModelRequest) -> dk.ModelResponse:
             attempts.append(request.request_id)
             return dk.ModelResponse(
-                output_json=marker.ljust(limit + 1, "x"), model_id="normal", output_tokens=1
+                output_json=marker if sidecar else marker.ljust(limit + 1, "x"),
+                discovery_coverage_json="x" * (limit + 1 - len(marker)) if sidecar else None,
+                model_id="normal",
+                output_tokens=1,
             )
 
     journal = tmp_path / "private" / "replay.sqlite3"

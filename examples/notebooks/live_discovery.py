@@ -86,7 +86,7 @@ async def smoke(*, originals_root: Path, budget: CampaignBudget) -> dict[str, Js
             base_dir=Path(workspace),
             readers=[FilesystemReader(name="inputs", root=originals_root)],
             retention=Retention(extracted_text=True),
-            inference=InferencePolicy(max_attempts=1, timeout_seconds=45.0),
+            inference=InferencePolicy(max_attempts=1, run_timeout_seconds=45.0),
             model_gateway=HostManagedGateway(integration_id="campaign", gateway=gateway),
         )
         project = await Client(

@@ -18,7 +18,7 @@ client = dk.Client(
     config=dk.ClientConfiguration(
         base_dir=workspace,
         retention=retention,
-        inference=dk.InferencePolicy(offline=True, timeout_seconds=950.0),
+        inference=dk.InferencePolicy(offline=True, call_timeout_seconds=950.0),
     ),
 )
 report = client.inspect_configuration()
@@ -65,17 +65,18 @@ an explicit `None` on an optional cap. Client binding preserves this distinction
 for nested providers and stage routes. A source override of `None` inherits the
 configured ceiling. Invalid keywords or a foreign callable are refused.
 
-- Standalone inference defaults to 60 seconds. With the example above the
-  SDK allows up to 950 seconds. A configured 45-second gateway cap still wins.
+- Standalone inference has a 300-second call timeout. The example allows
+  up to 950 seconds. A configured 45-second gateway ceiling still wins.
+- Coordinated discovery also has a 600-second stage timer and a 2,400-second
+  run timer. The shortest active remainder controls handoff. With a
+  950-second run and 600 seconds spent, a new stage gets at most 350 seconds.
+  A call with the default timeout gets at most 300. Later consolidations
+  share the remaining run time. The document parser clock is independent.
 - With a `HostManagedGateway`, `discovery.max_attempts` reports an upper bound.
   The host may allow one attempt even when the SDK allows four. Only execution
   reads the host's `discovery_stage_attempts` property.
-- One compact consolidation gets 2,400 seconds by default. An explicit
-  `inference.timeout_seconds=950.0` supplies 950 seconds for that pass.
-  The first handoff gets at most 600. After 600 seconds of work the next
-  gets at most 350. A later eligible consolidation in the same run gets a
-  fresh budget. Neither a durable stage clock nor a run clock exists.
-  The independent document parser clock is unchanged.
+- Read the [configuration reference](workspace-and-configuration.md#configure-execution-limits)
+  for independent timeouts, call counting and the migration from the old setting.
 - `dk.inspect_limits(operation=model.iter_review_cases, page_size=25)`
   inspects a bound iterator. `dk.inspect_limits(operation=project.ingest_sources,
   max_files=4)` uses that project's ceilings. Detached operations such as
@@ -365,15 +366,14 @@ journal's explicit response flag selects writes subject to that access.
   repetition. Preserve the records and reconcile externally. Keep the same
   operation key when reopening standalone extraction. A new key or an omitted
   key can create a separate run. A genuinely new run has a distinct identity.
-  The repeat
-  decision workflow belongs to [#85](https://github.com/prague-engineering/domain-kernel/issues/85).
+  For managed discovery, [inspect recovery and record a decision](discovery-and-reconciliation.md#decide-whether-to-repeat-a-request).
 
 For a client, the [dispatch guard](../../src/domain_kernel/discovery/infrastructure/replay/effect_guard.py)
 commits a pending operation in the selected database before handoff. This
 claim has no expiry. Workers sharing a SQLite file or PostgreSQL schema
 see the same claim even if they have different `base_dir` values. No database
 transaction stays open during the call. A confirmed local setup refusal
-releases the new reservation. Correct the directory permissions and retry
+releases the slot. A committed discovery attempt remains charged. Correct the directory permissions and retry
 with the same key. An unresolved handoff blocks another send. Standalone
 adapters use only their configured private state directory and must share it
 across restarts.

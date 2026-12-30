@@ -16,8 +16,10 @@ from domain_kernel.discovery.infrastructure.mappers.lite_llm_response_mapper imp
     LiteLLMResponseMapper,
 )
 from domain_kernel.discovery.infrastructure.mappers.receipt_mapper import ReceiptMapper
+from domain_kernel.discovery.infrastructure.response_body import ResponseBody
 
 if TYPE_CHECKING:
+    from domain_kernel.discovery.application.services.request_recorder import RequestRecorder
     from domain_kernel.discovery.infrastructure.litellm.call import _Call
     from domain_kernel.discovery.infrastructure.litellm.completion_transport import (
         CompletionTransport,
@@ -60,8 +62,7 @@ class BoundTransport(httpx.AsyncBaseTransport):
         release.handoff.verify(url=str(outbound.url), content=outbound.content)
         try:
             response = await self._transport.handle_async_request(outbound)
-            if release.recorder is not None:
-                response = await self._observe(response)
+            response = await self._observe(response)
         except httpx.TimeoutException:
             if release.recorder is not None:
                 await release.recorder.failed(error=TimeoutError())
@@ -79,28 +80,56 @@ class BoundTransport(httpx.AsyncBaseTransport):
     async def _observe(self, response: httpx.Response) -> httpx.Response:
         """Observe the decoded entity before vendor status handling can discard its usage."""
         recorder = self.release.recorder
-        if recorder is None or recorder.attempt is None:
-            raise DispatchDeniedError(message="Restore the original attempt marker.")
-        chunks = bytearray()
+        measured = ResponseBody(maximum=self.release.maximum_response_bytes)
         try:
-            async for chunk in response.aiter_bytes():
-                chunks.extend(chunk)
-        except BaseException:
-            if chunks:
-                await recorder.observe(
-                    replace(recorder.attempt, envelope_size="at_least", envelope_bytes=len(chunks)),
-                    finish=True,
+            try:
+                body = await measured.read(
+                    encoding=response.headers.get("content-encoding", "").strip().lower(),
+                    chunks=response.aiter_raw(),
                 )
+            finally:
+                await response.aclose()
+        except BaseException as error:
+            if recorder is not None and recorder.attempt is not None:
+                observed = replace(
+                    recorder.attempt,
+                    received_bytes=measured.received,
+                    envelope_size="at_least",
+                    envelope_bytes=measured.expanded,
+                )
+                if isinstance(error, DispatchUncertainError):
+                    observed = replace(
+                        observed,
+                        outcome="oversize" if measured.overflow else "invalid",
+                        diagnostic=str(measured.refusal()),
+                    )
+                await recorder.observe(observed, finish=True)
             raise
-        finally:
-            await response.aclose()
-        body = bytes(chunks)
+        if recorder is not None:
+            await self._receipt(
+                response=response, body=body, received=measured.received, recorder=recorder
+            )
+        # Reconstruct the decoded entity once. Never ask the vendor to decompress it again.
+        headers = [
+            (key, value)
+            for key, value in response.headers.multi_items()
+            if key not in {"content-encoding", "content-length", "transfer-encoding"}
+        ]
+        return httpx.Response(
+            response.status_code, headers=headers, content=body, extensions=response.extensions
+        )
+
+    async def _receipt(
+        self, *, response: httpx.Response, body: bytes, received: int, recorder: RequestRecorder
+    ) -> None:
+        """Save measured transport bounds and cleanup without retaining excess bytes."""
         observed = ReceiptMapper.completion(
             recorder=recorder,
             body=body,
             credential=self._api_key,
             success=response.status_code == int(httpx.codes.OK),
         )
+        observed = replace(observed, received_bytes=received, received_complete=True)
         if response.status_code in (httpx.codes.REQUEST_TIMEOUT, httpx.codes.GATEWAY_TIMEOUT):
             observed = replace(observed, outcome="timeout")
         if ReceiptMapper.echo(body=body, credential=self._api_key) or any(
@@ -111,15 +140,6 @@ class BoundTransport(httpx.AsyncBaseTransport):
                 message="The receiver returned restricted metadata. Inspect delivery."
             )
         await recorder.observe(observed, finish=True)
-        # Reconstruct the decoded entity once. Never ask the vendor to decompress it again.
-        headers = [
-            (key, value)
-            for key, value in response.headers.multi_items()
-            if key not in {"content-encoding", "content-length", "transfer-encoding"}
-        ]
-        return httpx.Response(
-            response.status_code, headers=headers, content=body, extensions=response.extensions
-        )
 
     @override
     async def aclose(self) -> None:
@@ -153,12 +173,17 @@ class BoundTransport(httpx.AsyncBaseTransport):
         )
         async with httpx.AsyncClient(
             transport=boundary,
+            timeout=call["timeout"],
             trust_env=False,
             follow_redirects=False,
             event_hooks={"response": [boundary._check_completion]},
         ) as http:
             call["client"] = AsyncOpenAI(
-                api_key=call["api_key"], base_url=call["api_base"], max_retries=0, http_client=http
+                api_key=call["api_key"],
+                base_url=call["api_base"],
+                max_retries=0,
+                timeout=call["timeout"],
+                http_client=http,
             )
             call["custom_llm_provider"] = "openai"
             raw = await transport(**call)
@@ -176,7 +201,7 @@ class BoundTransport(httpx.AsyncBaseTransport):
 
     @staticmethod
     async def send(
-        *, release: ReleaseBoundary, api_key: str, timeout_seconds: float, request_id: str
+        *, release: ReleaseBoundary, api_key: str, timeout_seconds: float | None, request_id: str
     ) -> tuple[object, str | None]:
         """Use the same verified handoff for a company gateway and classifier."""
         transport = BoundTransport(release=release, api_key=api_key, request_id=request_id)

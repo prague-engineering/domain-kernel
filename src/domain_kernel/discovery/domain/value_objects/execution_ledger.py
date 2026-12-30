@@ -8,8 +8,10 @@ from typing import TYPE_CHECKING
 from domain_kernel.discovery.domain.value_objects.invocation_index import InvocationIndex
 
 if TYPE_CHECKING:
+    from domain_kernel.discovery.domain.value_objects.execution_budget import ExecutionBudget
     from domain_kernel.discovery.domain.value_objects.execution_profile import ExecutionProfile
     from domain_kernel.discovery.domain.value_objects.invocation_record import InvocationRecord
+    from domain_kernel.discovery.domain.value_objects.recovery_receipt import RecoveryReceipt
 
 
 _DIGEST_LENGTH = len("hmac-sha256:") + 64
@@ -25,6 +27,31 @@ class ExecutionLedger:
     processings: tuple[tuple[str, ...], ...]
     index: tuple[InvocationIndex, ...]
     invocations: tuple[InvocationRecord, ...] = ()
+
+    budget: ExecutionBudget | None = None
+    decisions: tuple[RecoveryReceipt, ...] = ()
+
+    def decision(self, *, previous: str) -> RecoveryReceipt | None:
+        """Only the last disposition of this exact attempt can authorize a repeat."""
+        return next(
+            (d for d in reversed(self.decisions) if d.plan.previous_attempt_id == previous), None
+        )
+
+    def consume(self, receipt: RecoveryReceipt) -> ExecutionLedger:
+        """Consume exactly the selected current decision inside a fenced checkpoint."""
+        if self.decision(previous=receipt.plan.previous_attempt_id) != receipt:
+            raise ValueError("Restore the exact recorded host decision.")
+        return replace(
+            self,
+            decisions=tuple(
+                replace(item, consumed=True) if item == receipt else item for item in self.decisions
+            ),
+        )
+
+    @property
+    def spent(self) -> int:
+        """Charge reservations even when the last handoff was refused."""
+        return sum(len(slot.reservation_ids) for owner in self.index for slot in owner.requests)
 
     @property
     def complete(self) -> bool:

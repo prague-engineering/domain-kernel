@@ -49,14 +49,13 @@ def test_legacy_copy_settings_and_conflicting_policy(tmp_path: Path) -> None:
 
 def test_configuration_is_detached_and_has_distinct_clocks(tmp_path: Path) -> None:
     config = dk.ClientConfiguration(
-        base_dir=tmp_path, inference=dk.InferencePolicy(timeout_seconds=950.0)
+        base_dir=tmp_path, inference=dk.InferencePolicy(call_timeout_seconds=950.0)
     )
     report = dk.Client(config=config).inspect_configuration()
-    assert report.limits.call_timeout.effective == config.inference.timeout_seconds
-    assert report.limits.consolidation_timeout.effective == config.inference.timeout_seconds
+    assert report.limits.call_timeout.effective == config.inference.call_timeout_seconds
     assert report.limits["discovery.call_timeout"].effective == 10 * 60
-    assert report.limits.stage_timeout.state == dk.LimitState.INAPPLICABLE
-    assert report.limits.run_timeout.state == dk.LimitState.INAPPLICABLE
+    assert report.limits.stage_timeout.effective == 10 * 60
+    assert report.limits.run_timeout.effective == 40 * 60
     assert report.inference.permitted_destinations == ()
     assert not list(tmp_path.iterdir())
 
@@ -157,7 +156,7 @@ def test_gateway_bound_is_distinct_from_handoff_and_run(tmp_path: Path) -> None:
         config=dk.ClientConfiguration(
             base_dir=tmp_path,
             model_gateway=gateway,
-            inference=dk.InferencePolicy(timeout_seconds=ceiling),
+            inference=dk.InferencePolicy(call_timeout_seconds=ceiling),
         )
     )
     report = client.inspect_configuration()
@@ -165,7 +164,7 @@ def test_gateway_bound_is_distinct_from_handoff_and_run(tmp_path: Path) -> None:
     assert report.limits["gateway.stage_timeout_seconds"].origin is dk.LimitOrigin.PYTHON
     assert report.limits.call_timeout.state is dk.LimitState.UPPER_BOUND
     assert report.limits.call_timeout.controlling == (
-        "inference.timeout_seconds",
+        "inference.call_timeout_seconds",
         "gateway.standalone_timeout",
     )
     assert report.limits["discovery.call_timeout"].effective == ceiling

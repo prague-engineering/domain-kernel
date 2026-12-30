@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from pydantic import TypeAdapter, ValidationError
 
+from domain_kernel.discovery.application.errors.dispatch_denied_error import DispatchDeniedError
 from domain_kernel.discovery.application.errors.inference_error import InferenceError
 from domain_kernel.discovery.application.errors.inference_timeout_error import InferenceTimeoutError
 from domain_kernel.discovery.application.protocols.model_gateway import ModelGateway
@@ -51,9 +52,7 @@ class Gateway(ModelGateway):
         """Send the captured endpoint decision request and return sanitized provider metadata."""
         payload = _BODY.validate_json(request.context_json or "{}")
         started = monotonic()
-        timeout = request.timeout_seconds
-        if self.deadline is not None:
-            timeout = min(timeout, max(0.001, self.deadline - started - 0.02))
+        timeout = self._remaining(request)
         request_id = uuid4().hex
         upstream = None
         usage = _Usage()
@@ -62,6 +61,7 @@ class Gateway(ModelGateway):
         try:
             async with asyncio.timeout(timeout):
                 async with EffectGuard.effect_guard(access=self.access, request=request):
+                    timeout = self._remaining(request)
                     raw, upstream = await OpenAIDecisions.post(
                         body=payload,
                         access=self.access,
@@ -86,3 +86,13 @@ class Gateway(ModelGateway):
         return DecisionsResponseMapper.to_response(
             reply=reply, usage=usage, request_id=upstream or request_id
         )
+
+    def _remaining(self, request: ModelRequest) -> float | None:
+        """Recheck the classifier deadline immediately before the external call."""
+        timeout = request.timeout_seconds
+        if self.deadline is None:
+            return timeout
+        remaining = self.deadline - monotonic()
+        if remaining <= 0:
+            raise DispatchDeniedError(message="The classifier deadline expired before handoff.")
+        return remaining if timeout is None else min(remaining, timeout)

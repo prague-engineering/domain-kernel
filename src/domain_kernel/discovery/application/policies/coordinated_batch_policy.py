@@ -73,6 +73,33 @@ class CoordinatedBatchPolicy:
         *, intent: ExtractionIntent, inputs: tuple[InferenceInput, ...]
     ) -> tuple[IssuedEvidence, ...]:
         """Freeze authorized source roles and payload commitments before the first request."""
+        return CoordinatedBatchPolicy._inventory(intent=intent, inputs=inputs, saved=None)
+
+    @staticmethod
+    def restore(
+        *,
+        intent: ExtractionIntent,
+        inputs: tuple[InferenceInput, ...],
+        saved: tuple[IssuedEvidence, ...],
+    ) -> tuple[IssuedEvidence, ...]:
+        """Validate all evidence against the sealed namespace without issuing any new IDs."""
+        if (
+            not saved
+            or CoordinatedBatchPolicy._inventory(intent=intent, inputs=inputs, saved=saved) != saved
+        ):
+            raise StaleStateError(
+                message="Restore the original witnesses and exact source evidence."
+            )
+        return saved
+
+    @staticmethod
+    def _inventory(
+        *,
+        intent: ExtractionIntent,
+        inputs: tuple[InferenceInput, ...],
+        saved: tuple[IssuedEvidence, ...] | None,
+    ) -> tuple[IssuedEvidence, ...]:
+        """Pair each original issued witness with its verified source and locator."""
         options = intent.prompt.schema_options
         roles: dict[SourceRevision, SourceRole] = (
             {item.revision: item.role for item in options.source_context} if options else {}
@@ -86,14 +113,19 @@ class CoordinatedBatchPolicy:
                 source = citation.source
                 fingerprint = citation.processing.fingerprint
                 key = source, fingerprint
+                if saved is not None and len(issued) >= len(saved):
+                    raise StaleStateError(message="Restore the exact evidence inventory.")
+                prior = saved[len(issued)] if saved is not None else None
                 if key not in captures:
-                    captures[key] = EvidenceCaptureId(value=uuid4().hex)
+                    captures[key] = (
+                        prior.capture_id if prior else EvidenceCaptureId(value=uuid4().hex)
+                    )
                 if citation.id in issued:
                     raise StaleStateError(
                         message="Select distinct evidence for coordinated discovery."
                     )
                 issued[citation.id] = IssuedEvidence(
-                    witness_id=IssuedWitnessId(value=uuid4().hex),
+                    witness_id=prior.witness_id if prior else IssuedWitnessId(value=uuid4().hex),
                     capture_id=captures[key],
                     source_id=source.source_id,
                     revision_id=source.revision_id,

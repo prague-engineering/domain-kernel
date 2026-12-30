@@ -13,6 +13,11 @@ class ReleaseBoundary(Protocol):
     """Transport-facing access to a single release."""
 
     @property
+    def maximum_response_bytes(self) -> int:
+        """Expose the effective response limit before buffering the body."""
+        ...
+
+    @property
     def recorder(self) -> RequestRecorder | None:
         """Observe only a coordinated discovery handoff."""
         ...

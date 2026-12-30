@@ -69,6 +69,7 @@ class ReaderScenario:
                 instructions="Read the synthetic delivery terms.",
                 response_schema_json="{}",
                 timeout_seconds=30.0,
+                max_output_tokens=2048,
                 discovery_output_bytes=65536,
                 scope=recorder.writer.owner.run.snapshot.scope,
                 context_json='{"review_pass":"whole-graph"}' if stage.endswith("repair") else "{}",
