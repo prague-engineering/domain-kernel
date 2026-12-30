@@ -6,7 +6,9 @@ and B2 of one record. The compact path issues them as E1.1 and E1.2. The
 direct request receives both values in the parsed table. A review case is a
 proposal. Reopening one does not imply a person approved it.
 
-This is maintainer tooling for [#104](https://github.com/prague-engineering/domain-kernel/issues/104).
+[#171](https://github.com/prague-engineering/domain-kernel/issues/171)
+covers the offline tools. The live comparison belongs to
+[#104](https://github.com/prague-engineering/domain-kernel/issues/104).
 All distributed responses and intermediate perturbations are **synthetic**.
 The 72-assignment technical comparison is **blocked** until the maintainer
 approves a new plan and the host records separate data, execution and
@@ -45,10 +47,10 @@ The [capture command](../../benchmarks/diagnostics/__main__.py) checks a
 digest of the installed SDK before and after the cases. For each file in
 path order it hashes the UTF-8 relative path, a zero byte and the binary
 SHA-256 of the file. It excludes Python cache directories. The aggregate
-SHA-256 at integrated base `8428a58f2ea85988798d412645ae9f08fd40432f` is
-`b1cffc7e89fc8742137374c22503bdd406c4a83cbd7e4de0bc5c54dbed082c03`.
+SHA-256 at integrated base `9f626823bbe1eeb040b150197686ccbfc992d204` is
+`e68e7e1ebf728c9dce6b3fe9134b2aabd17b8bd9eb43d37f789427cc3ecc4791`.
 The wheel built for this control had SHA-256
-`25e095a803081fb1a500533c9a67d3cd94924d46c5abe6d8f890892869033786`.
+`8a8db108d7e93cbf990165253c9e9230f4ebe59b22cf364ff7ca32a73cb9cf32`.
 Requalify changed builds, captures, schemas and prompts before a comparison.
 
 Replay emits the original row digests followed by a Pydantic Evals
@@ -85,6 +87,11 @@ an absent submission as missing. Rerunning creates a new series.
 The [integration tests](../../tests/integration/tooling/benchmarks/test_reader_diagnostics.py)
 check the actual [paired harness](../../benchmarks/procurement_run.py).
 They count scripted transport arrivals separately from SDK requests.
+On a fresh compact run, count sends per request ID. The SDK keeps
+the attempt ordinal out of the prompt. After reopening, compare the ID,
+stage and ordinal to the [durable history](../architecture/discovery-and-reconciliation.md#inspect-a-possible-send).
+The recovered draft has two attempts on one request. Review starts at
+one on a separate request. A journal read adds no send.
 No observation establishes an HTTP request, provider-side retry count or
 live cost. Zero scripted charges and zero reported input tokens are
 distinct from unknown output tokens and unknown provider context usage.
@@ -153,7 +160,7 @@ checkpoints. Preserve those original bytes and report the limitation.
 The separate [stipulated controls](../../benchmarks/diagnostics/controls.py)
 hold the source, expected roles and condition fixed and vary one checkpoint
 or a declared combination. Their canonical v3 bundle has SHA-256
-`5c3b070f3c5672467c538e0e5a1dda428d0b133eedecba04ebe7f09e650674cd`.
+`13d0cc86bbc4d7d2bac600b40f0590c2563c839b32e8ee66265d81e7537d289e`.
 Compare the positive row with the selection, adjacent and gap variants.
 Selection drops a holiday condition. The adjacent case also reverses roles
 at issue. With selection unavailable, attribution spans parse to issue.
@@ -283,13 +290,16 @@ the actual changing draft, grounded gaps and attempt number. It ignores
 only per-run identities and acquisition metadata. Replay a truncated
 completion as an SDK error, preserving its fragment if present. Match
 its endpoint digest before supplying the recorded provider metadata.
-A nonretryable inference failure, retryable dispatch denial or resource
-refusal can also leave an inspectable handoff. Reject provider metadata
+A nonretryable inference failure or retryable dispatch denial can leave
+an inspectable handoff. In the resource limit control the installed SDK
+records an uncertain dispatch and admits no partial draft. Reconstruct
+only the observed exception and empty result. Reject provider metadata
 on a failure with no response. Preserve the error type and retry decision without
 copying a provider message. Keep the failed edit and any confirmed
 harm in that handoff. Never interpret a fragment as a complete return.
-An unclassified failure, uncertain delivery, unexplained request or
-different review input cannot supply a reconstruction.
+An unclassified failure, unexplained request or different review input
+cannot supply a reconstruction. A local reconstruction cannot establish
+whether an uncertain dispatch reached the provider.
 Keep a failed reconstruction as a limitation alongside the original.
 
 Have the independent host supply this reconstruction in the witness.
@@ -447,6 +457,13 @@ a completed source grade (`Assessed`). Without a confirmed failure, an
 unanswered requirement leaves success unknown.
 
 A disputed claim stays in the emitted count even if its mark disappears.
+An uncited disputed fee leaves claim precision and sufficiency unknown.
+The two verified citations still give support of 2/2. If the fee has a
+contested citation, withhold link support until that judgment is resolved.
+Once confirmed irrelevant, the third citation changes support to 2/3.
+For procurement, read `t4` as the fourth target and `p1` as the first
+proposal. An unmatched target affects a proposal through the grade's
+target reference. Equal ID strings alone establish no association.
 Inspect `support_gaps` alongside raw counts. Use the published rates for
 comparisons. Missing or invalid marks cannot establish unsupported claims.
 Unmatched opportunities block semantic differences. A contradicted clock
@@ -521,3 +538,29 @@ execute code supplied with the payloads. The
 [schema-14 incompatibility](dk1-004-workspace-compatibility.md) and
 [removal of legacy decoding](https://github.com/prague-engineering/domain-kernel/commit/e04e37de7bca95ffb07a3b857c205eb85d006215)
 remain historical evidence. The supported SDK retains wire 2.0.
+
+## Audit decisions for the offline tooling PR
+
+On 30 December 2026 the maintainer accepted two existing dependency
+findings for [#171](https://github.com/prague-engineering/domain-kernel/issues/171).
+The [scope check](../../development/audit_scope.sh) requires the single
+same-repository PR for `feat/104-reader-diagnostic-baseline` against
+`9f626823bbe1eeb040b150197686ccbfc992d204`, or the first main run
+for its verified merge. It checks the benchmark tree and Python inputs.
+Raw local audits remain strict. Neither decision changes a version pin,
+release cooldown, publication permission or study authorization.
+
+| Finding | Exposure and reason for limited acceptance | Stop accepting |
+| --- | --- | --- |
+| [Pillow 13.0.0](https://github.com/advisories/GHSA-rr9w-vmjp-9cg9) | ImageMath can crash on some integer operations. The optional document profiles install Pillow transitively. The scripted reader uses controlled CSV input and no image arithmetic. No fixed release was available. | 7 January 2027 at 00:00 UTC, or earlier on a changed advisory, release or fix. |
+| [minimatch 11.0.10](https://github.com/advisories/GHSA-p9q2-3w37-w9wr) | Crafted patterns can consume excessive CPU. The 65 affected paths are confined to ESLint documentation tooling with repository-controlled globs. Version 11.0.25 is still within the seven-day cooldown. | 1 January 2027 at 21:29:13 UTC, or earlier on changed registry, advisory or dependency evidence. |
+
+The [Python audit](../../development/audit_locked.sh) and
+[installation check](../../development/consumer_install/pillow.py) bind
+Pillow to the reviewed release. The [documentation audit](../../development/audit_docs.sh)
+prints the raw finding and checks the exact graph and release times.
+Other findings remain blocking. Exercise the
+[Pillow](../../tests/unit/tooling/test_pillow_exception.py) and
+[minimatch](../../tests/unit/tooling/test_minimatch_exception.py)
+controls before delivery. Retire the dispositions after the integration
+run. Any further change requires a fresh decision or clean audits.

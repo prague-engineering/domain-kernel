@@ -202,14 +202,19 @@ class Attempt(Artifact):
             recorded = Specification.from_payload(self.request_bytes)
         except ValueError:
             return False
+        if "attempt" in frame:
+            ordinal_matches = type(frame["attempt"]) is int and self.sdk_attempt == frame["attempt"]
+        else:
+            # Work.ordered checks the actual ordinal against the ordered request group.
+            ordinal_matches = (self.sdk_attempt is not None) == recorded.stage.startswith(
+                "schema-compact-"
+            )
         return (
             self.sequence == position
             and self.request_id == request.request_id
             and self.spec == recorded
             and self.stage == frame.get("review_pass", recorded.stage)
-            and (frame.get("attempt") is None or type(frame["attempt"]) is int)
-            and self.sdk_attempt == frame.get("attempt")
-            and (not recorded.stage.startswith("schema-compact-") or self.sdk_attempt is not None)
+            and ordinal_matches
             and self.has_consistent_outcome()
             and (self.model is None or self.model == expected_model)
         )
@@ -333,8 +338,13 @@ class Recorder(ModelGateway):
     @override
     async def generate(self, *, request: ModelRequest) -> ModelResponse:
         frame = TypeAdapter(dict[str, object]).validate_json(request.context_json or "{}")
-        index = frame.get("attempt")
         spec = Specification.capture(request)
+        # Compact retries share the request ID. The SDK keeps ordinals out of model input.
+        index = (
+            1 + sum(a.request_id == request.request_id for a in self.attempts)
+            if spec.stage.startswith("schema-compact-")
+            else None
+        )
         payload = envelope(request)
         stage = frame.get("review_pass")
         started = monotonic_ns()
@@ -360,7 +370,7 @@ class Recorder(ModelGateway):
                 Attempt(
                     sequence=len(self.attempts) + 1,
                     request_id=request.request_id,
-                    sdk_attempt=index if type(index) is int else None,
+                    sdk_attempt=index,
                     request_bytes=payload,
                     spec=spec,
                     stage=stage if isinstance(stage, str) else spec.stage,
@@ -605,6 +615,7 @@ class Work(Artifact):
             count = count + 1 if previous == position else 1
             if count > 1 and (
                 send.stage in ("whole-graph", "targeted", "procurement_direct")
+                or send.request_id != self.attempts[index - 1].request_id
                 or self.attempts[index - 1].structured()
             ):
                 return False

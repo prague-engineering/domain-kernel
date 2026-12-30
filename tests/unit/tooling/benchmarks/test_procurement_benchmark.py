@@ -602,3 +602,76 @@ def test_optional_procurement_evidence_is_local_to_its_occurrence(variation: str
         assert scores["correct"] == scores["supported_links"] == expected
         if variation == "unsupported":
             assert scores["unsupported.p3"] == 1
+
+
+@pytest.mark.parametrize("mapped", [True, False])
+def test_proposal_and_optional_relationship_ids_are_independent(*, mapped: bool) -> None:
+    packet = _award_packet()
+    targets: list[Target] = []
+    proposals: list[Proposal] = []
+    grades: list[Grade] = []
+    for i, (name, value) in enumerate((("lot", "Lot closed"), ("reason", "Insufficient bids"))):
+        key = EvidenceKey(source="notice", locator=f"row {i}", quote=value)
+        targets.append(
+            Target(
+                id=name,
+                question="results",
+                kind="concept",
+                meaning=value,
+                disposition="required",
+                evidence=(key,),
+            )
+        )
+        proposal = Proposal(
+            id=f"issued-{i}",
+            title=f"label-{i}",
+            kind="concept",
+            meaning=value if mapped or i else "Unkeyed description",
+            evidence=(
+                Anchor(
+                    source=key.source,
+                    revision="sha256:" + packet.sources[0].sha256,
+                    locator=key.locator,
+                    quote=value,
+                ),
+            ),
+        )
+        proposals.append(proposal)
+        grades.append(Grade(proposal=proposal.id, target=name, verdict="match"))
+    targets.append(
+        Target(
+            id="count",
+            question="results",
+            kind="concept",
+            meaning="Three bidders",
+            disposition="optional",
+            evidence=(),
+        )
+    )
+    for name in ("lot-count", "issued-0", "lot-count"):
+        relation = Target(
+            id=name,
+            question="results",
+            kind="relationship",
+            roles=("lot", "count"),
+            meaning="Lot has three bidders",
+            disposition="optional",
+            evidence=(
+                EvidenceKey(source="notice", locator="row 3", quote="Lot has three bidders"),
+            ),
+        )
+        counts = procurement_credit(
+            packet=packet,
+            key=PacketKey(packet=packet.id, targets=(*targets, relation)),
+            review=Review(reviewer="first", grades=tuple(grades)),
+            blind=Blind(id="award", proposals=tuple(proposals)),
+        )
+        assert counts == {
+            "unmapped.claim.t4": 1,
+            "links": 2,
+            **(
+                {"correct": 2, "recovered": 2, "supported_links": 2}
+                if mapped
+                else {"unmapped.claim.p1": 1}
+            ),
+        }

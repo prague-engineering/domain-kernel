@@ -16,6 +16,7 @@ from benchmarks.diagnostics.recording import Specification
 from benchmarks.diagnostics.trace import Stage
 from benchmarks.diagnostics.views import View
 from benchmarks.procurement_run import DirectDraft
+from domain_kernel import Client, ClientConfiguration
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -221,7 +222,26 @@ async def test_recovered_draft_keeps_first_failure_and_later_review(tmp_path: Pa
     assert result.work.terminal == "complete"
     assert result.work.finished_stages()
     assert not result.work.attempts[0].structured()
-    assert [a.sdk_attempt for a in result.work.attempts] == [1, 2, 1]
+    attempts = result.work.attempts
+    client = Client(config=ClientConfiguration(base_dir=workspace / "sdk"))
+    project = await client.get_project(name="discovery")
+    model = await project.get_model(name="observed")
+    (run,) = (await model.list_discovery_runs()).items
+    history = await model.get_discovery_history(run_id=run.id)
+    recorded = [
+        (f"{run.id.value}/{request.id}", request.stage, attempt.ordinal)
+        for invocation in history.invocations
+        for request in invocation.requests
+        for attempt in request.attempts
+    ]
+    assert [item[2] for item in recorded] == [1, 2, 1]
+    assert [(a.request_id, a.spec.stage, a.sdk_attempt) for a in attempts] == recorded
+    first, retry, review = attempts
+    assert first.request_bytes == retry.request_bytes
+    assert result.work.ordered((DRAFT, REVIEW))
+    for change in ({"sdk_attempt": 1}, {"request_id": "unrelated"}):
+        altered = (first, retry.model_copy(update=change), review)
+        assert not result.work.model_copy(update={"attempts": altered}).ordered((DRAFT, REVIEW))
     stages = {row.stage: row for row in result.trace.rows}
     assert stages[Stage.RAW].state == "failed"
     assert stages[Stage.NORMALIZED].outcome == "ok"

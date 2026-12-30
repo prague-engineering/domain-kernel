@@ -68,8 +68,15 @@ class Snapshot(Artifact):
     evidence: Count
     abstention: Count
     unwarranted: NonNegativeInt
-    unresolved: tuple[str, ...]
+    unmapped_targets: tuple[str, ...]
+    unmapped_proposals: tuple[str, ...]
+    cited_proposals: tuple[str, ...]
     support_gaps: tuple[str, ...] = ()
+
+    @property
+    def unresolved(self) -> bool:
+        """Only a complete mapping can establish the full set of recovered claims."""
+        return bool(self.unmapped_targets or self.unmapped_proposals)
 
     def successful(self) -> bool | None:
         """Keep unresolved emissions in the inventory without counting them as failures."""
@@ -88,19 +95,19 @@ class Snapshot(Artifact):
 
     def rates(self) -> dict[str, float | None]:
         """Only publish rates whose own subjects have all been resolved."""
-        rates: dict[str, float | None] = {
+        missing_claims = self.unresolved or self.support_gaps
+        missing_links = self.unmapped_targets or not set(self.cited_proposals).isdisjoint(
+            self.unmapped_proposals + self.support_gaps
+        )
+        return {
             "recall": None if self.unresolved else self.recall.rate(),
+            "precision": None if missing_claims else self.precision.rate(),
+            "sufficient": None if missing_claims else self.sufficient.rate(),
+            "evidence": None if missing_links else self.evidence.rate(),
             "resolution": self.resolution.rate(),
             "abstention": self.abstention.rate(),
             "unwarranted": self.unwarranted,
         }
-        for name, count in (
-            ("precision", self.precision),
-            ("evidence", self.evidence),
-            ("sufficient", self.sufficient),
-        ):
-            rates[name] = None if self.unresolved or self.support_gaps else count.rate()
-        return rates
 
 
 def _meaning(target: Target, link: Link, actual: str) -> bool:
@@ -282,7 +289,7 @@ class Rubric:
         """Keep occurrences distinct. Do not infer slots or endpoint roles from proposal titles."""
         items: list[ev.Emission] = []
         citations: list[ev.Citation] = []
-        unresolved = list(self.unmapped)
+        unresolved: list[str] = []
         for i, p in enumerate(view.proposals, 1):
             marks = [m for m in links if m.position == i and m.kind == p.kind]
             matches = [
@@ -401,7 +408,9 @@ def checkpoint(
         sufficient=_count(report.evidence.complete),
         abstention=Count(hits=len({name for name, _ in justified}), total=len(abstain)),
         unwarranted=len(view.clarifications) - len({i for _, i in justified}),
-        unresolved=unknown,
+        unmapped_targets=rubric.unmapped,
+        unmapped_proposals=unknown,
+        cited_proposals=tuple(p.id for p in view.proposals if p.evidence),
     )
 
 
@@ -481,13 +490,13 @@ def procurement_credit(
             blind, links=marks, identity=blind.id, stage=ev.Stage.PENDING, rubric=rubric
         )
         for i, p in enumerate(blind.proposals, 1):
-            if p.id in scored.unresolved or grades[p.id].target in rubric.unmapped:
+            if p.id in scored.unmapped_proposals or grades[p.id].target in scored.unmapped_targets:
                 pending[i] = "claim"
         counts.update(
             {
                 f"unmapped.claim.t{i}": 1
                 for i, t in enumerate(key.targets, 1)
-                if t.id in rubric.unmapped
+                if t.id in scored.unmapped_targets
             }
         )
         counts["links"] = scored.evidence.total

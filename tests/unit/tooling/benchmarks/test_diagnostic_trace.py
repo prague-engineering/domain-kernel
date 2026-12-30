@@ -7,7 +7,7 @@ import pytest
 from benchmarks.diagnostics.controls import EXPECTED, control, controls
 from benchmarks.diagnostics.trace import Bundle, Defect, Stage, Trace, losses
 
-PIN = "5c3b070f3c5672467c538e0e5a1dda428d0b133eedecba04ebe7f09e650674cd"
+PIN = "13d0cc86bbc4d7d2bac600b40f0590c2563c839b32e8ee66265d81e7537d289e"
 
 
 def test_missing_selection_bounds_loss_and_keeps_adjacent_damage() -> None:

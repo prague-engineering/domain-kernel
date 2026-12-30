@@ -17,11 +17,12 @@ if TYPE_CHECKING:
 
 _ADVISORY = "GHSA-p9q2-3w37-w9wr"
 _REPO = "prague-engineering/domain-kernel"
-_BRANCH = "feat/84-discovery-request-history"
+_BRANCH = "feat/104-reader-diagnostic-baseline"
 _SHA = "c" * 40
 
 _FIXTURES = r"""
-gh() { echo "$MERGE"; }
+git() { echo "$TREE"; }
+gh() { echo "$PULLS"; }
 date() { echo "$NOW"; }
 shasum() { cat >/dev/null; return "$CHANGED"; }
 curl() {
@@ -83,6 +84,12 @@ def _audit(case: str) -> str:
         "pr",
         "merge",
         "other-pr",
+        "second-pr",
+        "no-pr",
+        "wrong-head",
+        "wrong-tree",
+        "wrong-issue",
+        "wrong-owner",
         "other-branch",
         "fork",
         "other-base",
@@ -118,12 +125,16 @@ def test_minimatch_disposition(tmp_path: Path, case: str) -> None:
     bash = shutil.which("bash")
     if not bash or not shutil.which("jq"):
         pytest.skip("The GitHub runner uses bash and jq")
-    merge = {
-        "number": 165 if case == "other-merge" else 166,
-        "merged_at": "today",
+    push = case in {"merge", "other-merge", "rerun", "unconfirmed", "tag"}
+    pull = {
+        "number": 777,
+        "user": {"login": "another" if case == "wrong-owner" else "matejpalenik"},
+        "state": "closed" if push else "open",
+        "body": "Refs #171" if case == "wrong-issue" else "Closes #171\r\nRefs #104",
+        "merged_at": "today" if push and case != "other-merge" else None,
         "merge_commit_sha": "d" * 40 if case == "unconfirmed" else _SHA,
         "base": {"ref": "main"},
-        "head": {"ref": _BRANCH, "repo": {"full_name": _REPO}},
+        "head": {"ref": _BRANCH, "repo": {"full_name": _REPO}, "sha": _SHA},
     }
     npm = {
         "dist-tags": {"latest": "11.0.32" if case == "new-release" else "11.0.31"},
@@ -144,13 +155,12 @@ def test_minimatch_disposition(tmp_path: Path, case: str) -> None:
             }
         ],
     }
-    push = case in {"merge", "other-merge", "rerun", "unconfirmed", "tag"}
     env = {
         "PATH": os.environ["PATH"],
         "GITHUB_ACTIONS": "false" if case == "local" else "true",
         "GITHUB_REPOSITORY": "other/repo" if case == "other-repository" else _REPO,
         "GITHUB_EVENT_NAME": "push" if push else "pull_request",
-        "GITHUB_REF": "refs/heads/main" if push else "refs/pull/166/merge",
+        "GITHUB_REF": "refs/heads/main" if push else "refs/pull/777/merge",
         "GITHUB_BASE_REF": "other" if case == "other-target" else "main",
         "GITHUB_HEAD_REF": "other" if case == "other-branch" else _BRANCH,
         "GITHUB_RUN_ATTEMPT": "2" if case == "rerun" else "1",
@@ -158,9 +168,11 @@ def test_minimatch_disposition(tmp_path: Path, case: str) -> None:
         "HEAD_REPOSITORY": "other/repo" if case == "fork" else _REPO,
         "BASE_SHA": "d" * 40
         if case == "other-base"
-        else "8428a58f2ea85988798d412645ae9f08fd40432f",
+        else "9f626823bbe1eeb040b150197686ccbfc992d204",
         "NOW": {"expired": "1798838953", "missing-time": ""}.get(case, "1798838952"),
-        "MERGE": json.dumps([merge]),
+        "HEAD_SHA": "a" * 40 if case == "wrong-head" else _SHA,
+        "TREE": "a" * 40 if case == "wrong-tree" else "e9b5f4e52718d8692b0b11c9ba8e5976ba922159",
+        "PULLS": json.dumps([pull] * {"no-pr": 0, "second-pr": 2}.get(case, 1)),
         "OSV": "" if case == "unavailable" else json.dumps(osv),
         "NPM": json.dumps(npm),
         "CHANGED": "1" if case == "changed-inputs" else "0",
@@ -184,4 +196,4 @@ def test_minimatch_disposition(tmp_path: Path, case: str) -> None:
     granted = case in {"pr", "merge"}
     assert result.returncode == (0 if granted else int(env["STATUS"])), result.stderr
     assert env["REPORT"] in result.stdout
-    assert ("::notice::PR #166" in result.stdout) == granted
+    assert ("::notice::Issue #171" in result.stdout) == granted

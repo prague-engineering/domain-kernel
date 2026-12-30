@@ -89,7 +89,7 @@ jobs:
     needs: [candidate, security]
     if: always() && !cancelled() && needs.candidate.result == 'success'
     env:
-      DK_PR166_PILLOW: ${{ needs.security.outputs.pillow }}
+      DK_171_PILLOW: ${{ needs.security.outputs.pillow }}
     runs-on: ubuntu-latest
     # Clean Debian userspace with no system JRE. The observer also checks bundled files.
     container: debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
@@ -196,7 +196,7 @@ jobs:
     name: Quality (Python ${{ matrix.python }})
     needs: [candidate, document_cache, locked, sdk, sdk_report, independent, security]
     env:
-      DK_PR166_PILLOW: ${{ needs.security.outputs.pillow }}
+      DK_171_PILLOW: ${{ needs.security.outputs.pillow }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
@@ -642,7 +642,11 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
           HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
-          GH_TOKEN: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.token || '' }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          GH_TOKEN: >-
+            ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main' ||
+            github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository &&
+            github.head_ref == 'feat/104-reader-diagnostic-baseline') && github.token || '' }}
         run: bash development/audit_locked.sh
 
   docs:
@@ -740,7 +744,11 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
           HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
-          GH_TOKEN: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.token || '' }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          GH_TOKEN: >-
+            ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main' ||
+            github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository &&
+            github.head_ref == 'feat/104-reader-diagnostic-baseline') && github.token || '' }}
         run: bash development/audit_docs.sh
 
   pages:

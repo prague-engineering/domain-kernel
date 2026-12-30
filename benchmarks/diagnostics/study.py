@@ -912,7 +912,12 @@ class Study:
         )
         for name, score in scores.items():
             reasons.extend(
-                f"{name}/{subject} lacks a unique SDK mapping" for subject in score.unresolved
+                f"{name}/target/{subject} lacks a unique SDK mapping"
+                for subject in score.unmapped_targets
+            )
+            reasons.extend(
+                f"{name}/{subject} lacks a unique SDK mapping"
+                for subject in score.unmapped_proposals
             )
         opportunity = work.opportunity_issues(conditions)
         if receipt:

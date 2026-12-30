@@ -12,7 +12,7 @@ PAGE = (
 EXPECTED = ("quote:80", "invoice:95", "except holiday", "no levy", "carrier unknown")
 REVERSED = ("quote:95", "invoice:80", *EXPECTED[2:])
 DROPPED = (*EXPECTED[:2], *EXPECTED[3:])
-SUBJECT = "b1cffc7e89fc8742137374c22503bdd406c4a83cbd7e4de0bc5c54dbed082c03"
+SUBJECT = "e68e7e1ebf728c9dce6b3fe9134b2aabd17b8bd9eb43d37f789427cc3ecc4791"
 
 
 def control(

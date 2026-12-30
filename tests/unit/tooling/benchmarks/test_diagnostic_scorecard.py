@@ -95,7 +95,9 @@ def test_absent_and_ambiguous_never_get_free_credit() -> None:
         links=(LINK.model_copy(update={"quote": ambiguous.meaning}),),
         source=PIN,
     )
-    assert result.unresolved == ("p1",)
+    assert result.unresolved
+    assert result.unmapped_proposals == ("p1",)
+    assert not result.unmapped_targets
     assert not result.successful()
 
 
@@ -584,8 +586,11 @@ def test_verified_extra_is_an_error_even_when_uncited(
 
 @pytest.mark.parametrize("index", [0, 1])
 @pytest.mark.parametrize("layout", ["grouped", "separate", "traced"])
-def test_disputed_occurrence_cannot_change_precision(index: int, layout: str) -> None:
-    study, row, host, peer, other = _with_fee(index, layout, consequential=False, cited=True)
+@pytest.mark.parametrize("cited", [False, True])
+def test_disputed_occurrence_cannot_change_precision(
+    index: int, layout: str, *, cited: bool
+) -> None:
+    study, row, host, peer, other = _with_fee(index, layout, consequential=False, cited=cited)
     first, second = row.initial
     disputed = _reseal(
         row.model_copy(
@@ -637,9 +642,14 @@ def test_disputed_occurrence_cannot_change_precision(index: int, layout: str) ->
         assert (result.compact, result.direct)[index].all_successful is None
         assert not finding.delivery.confirmed_harm
         assert not result.ranking()
-        assert finding.checkpoints["handoff"].precision.total == len(FACTS) + 1
-        assert finding.checkpoints["handoff"].successful() is None
-        for key in ("handoff.precision", "handoff.evidence", "handoff.sufficient"):
+        score = finding.checkpoints["handoff"]
+        assert score.precision.total == len(FACTS) + 1
+        assert score.successful() is None
+        assert score.support_gaps == ("p3",)
+        assert (score.evidence.hits, score.evidence.total) == (2, 2 + int(cited))
+        assert finding.metrics["handoff.evidence"] == (None if cited else 1)
+        assert diff["handoff.evidence"] == (None if cited else 0)
+        for key in ("handoff.precision", "handoff.sufficient"):
             assert finding.metrics[key] is None
             assert diff[key] is None
         assert diff["calls"] == -1
@@ -653,6 +663,16 @@ def test_disputed_occurrence_cannot_change_precision(index: int, layout: str) ->
             assert failed.pairs()[0].difference["handoff.precision"] is None
         if damage == "restored":
             assert result == pending
+
+    restored = _reported(study, (row, peer), (host, other))
+    confirmed = restored.findings[index]
+    assert confirmed.delivery.outcome is False
+    assert not confirmed.delivery.missing
+    assert confirmed.metrics["handoff.precision"] == 2 / 3
+    assert confirmed.metrics["handoff.evidence"] == (2 / 3 if cited else 1)
+    assert restored.pairs()[0].difference["handoff.evidence"] == pytest.approx(
+        (1 if index == 0 else -1) / 3 if cited else 0
+    )
 
 
 @pytest.mark.parametrize("index", [0, 1], ids=["compact", "direct"])

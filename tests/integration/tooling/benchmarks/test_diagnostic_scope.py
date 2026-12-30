@@ -19,6 +19,7 @@ from benchmarks.diagnostics.study import recorded_path
 from benchmarks.diagnostics.trace import Key, Reading, Stage, Trace, fingerprint
 from benchmarks.procurement_data import Question as CallerQuestion
 from benchmarks.procurement_run import run_packet
+from domain_kernel import Client, ClientConfiguration
 from domain_kernel.discovery.application.errors.dispatch_denied_error import DispatchDeniedError
 from domain_kernel.discovery.application.errors.inference_error import InferenceError
 from domain_kernel.discovery.application.errors.truncated_response_error import (
@@ -369,11 +370,27 @@ async def test_failed_edit_rebuild_keeps_the_actual_incomplete_handoff(
         packet=case, root=tmp_path / "inputs", workspace=tmp_path / "rebuilt", work=work
     )
     assert not proof.complete
-    assert [p.meaning for p in original.proposals] == ["Freight estimate USD 80"]
-    await asyncio.to_thread(
-        check_freight_veto, study=study, work=work, original=original, proof=proof
-    )
-    assert [p.meaning for p in proof.terminal.proposals] == ["Freight estimate USD 80"]
+    assert proof.matches(work)
+    if failure == "resource":
+        # The coordinated reader records an uncertain failure and admits no partial draft.
+        assert last.status == "resource limit"
+        assert not original.proposals
+        assert not proof.terminal.proposals
+        client = Client(config=ClientConfiguration(base_dir=tmp_path / "sdk"))
+        project = await client.get_project(name="discovery")
+        model = await project.get_model(name="observed")
+        (run,) = (await model.list_discovery_runs()).items
+        history = await model.get_discovery_history(run_id=run.id)
+        final = history.invocations[-1].requests[-1]
+        assert last.request_id == f"{run.id.value}/{final.id}"
+        assert final.attempts[-1].uncertain
+        assert final.attempts[-1].outcome == "failed"
+    else:
+        assert [p.meaning for p in original.proposals] == ["Freight estimate USD 80"]
+        await asyncio.to_thread(
+            check_freight_veto, study=study, work=work, original=original, proof=proof
+        )
+        assert [p.meaning for p in proof.terminal.proposals] == ["Freight estimate USD 80"]
     assert not work.binding_issues(
         expected=work.conditions,
         stages=(first.spec, last.spec),

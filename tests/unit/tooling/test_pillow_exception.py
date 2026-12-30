@@ -1,4 +1,4 @@
-"""Exercise the PR #166 locked audit and the independent installation decision."""
+"""Exercise the Issue #171 locked audit and the independent installation decision."""
 
 from __future__ import annotations
 
@@ -20,9 +20,9 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 _ADVISORY = "GHSA-rr9w-vmjp-9cg9"
-_BASE = "8428a58f2ea85988798d412645ae9f08fd40432f"
+_BASE = "9f626823bbe1eeb040b150197686ccbfc992d204"
 _REPO = "prague-engineering/domain-kernel"
-_BRANCH = "feat/84-discovery-request-history"
+_BRANCH = "feat/104-reader-diagnostic-baseline"
 _SHA = "c" * 40
 
 
@@ -68,12 +68,13 @@ def test_pillow_disposition(monkeypatch: pytest.MonkeyPatch, case: str) -> None:
     monkeypatch.setattr(pillow, "fetch_metadata", fetch)
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
     monkeypatch.setenv("GITHUB_SHA", _SHA)
-    monkeypatch.setenv("DK_PR166_PILLOW", _ADVISORY)
+    monkeypatch.setenv("DK_171_PILLOW", _ADVISORY)
     revision = "a" * 40 if case == "other-base" else _SHA
     if case == "local":
         monkeypatch.delenv("GITHUB_ACTIONS")
     if case == "no-permission":
-        monkeypatch.delenv("DK_PR166_PILLOW")
+        monkeypatch.delenv("DK_171_PILLOW")
+        monkeypatch.setenv("DK_PR166_PILLOW", _ADVISORY)
         monkeypatch.setenv("DK_PR165_PILLOW", _ADVISORY)
         monkeypatch.setenv("DK_PR164_PILLOW", _ADVISORY)
         monkeypatch.setenv("DK78_PR162_PILLOW", _ADVISORY)
@@ -121,11 +122,9 @@ def test_pillow_disposition(monkeypatch: pytest.MonkeyPatch, case: str) -> None:
 _MERGE = {"GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/main"}
 _AUDIT_FIXTURES = r"""
 date() { echo "$TODAY"; }
-gh() {
-  echo "[{\"number\":$MERGED_PR,\"merged_at\":\"today\",\"merge_commit_sha\":\"$MERGED_SHA\",
-    \"base\":{\"ref\":\"main\"},\"head\":{\"ref\":\"$GITHUB_HEAD_REF\",
-    \"repo\":{\"full_name\":\"$HEAD_REPOSITORY\"}}}]"
-}
+git() { echo "$TREE"; }
+shasum() { cat >/dev/null; return "$CHANGED"; }
+gh() { echo "$PULLS"; }
 curl() {
   case "$*" in
     *pypi.org*) printf '{"info":{"version":"%s"}}' "$LATEST" ;;
@@ -162,7 +161,11 @@ uv() {
         pytest.param({"GITHUB_EVENT_NAME": "workflow_dispatch"}, False, id="manual"),
         pytest.param({**_MERGE, "GITHUB_REF": "refs/tags/v0.1.0a1"}, False, id="tag"),
         pytest.param(_MERGE, True, id="merge"),
-        pytest.param({**_MERGE, "MERGED_PR": "165"}, False, id="other-merge"),
+        pytest.param({**_MERGE, "ISSUE": "166"}, False, id="other-merge"),
+        pytest.param({"ISSUE": "166"}, False, id="other-issue"),
+        pytest.param({"HEAD_SHA": "b" * 40}, False, id="other-head"),
+        pytest.param({"CHANGED": "1"}, False, id="changed-inputs"),
+        pytest.param({"TREE": "a" * 40}, False, id="other-tree"),
         pytest.param({**_MERGE, "MERGED_SHA": "d" * 40}, False, id="unconfirmed"),
         pytest.param({**_MERGE, "GITHUB_RUN_ATTEMPT": "2"}, False, id="rerun"),
         pytest.param({"TODAY": "2027-01-07"}, False, id="expired"),
@@ -182,7 +185,7 @@ def test_locked_pillow_scope(tmp_path: Path, change: dict[str, str], *, accepted
         "GITHUB_ACTIONS": "true",
         "GITHUB_REPOSITORY": _REPO,
         "GITHUB_EVENT_NAME": "pull_request",
-        "GITHUB_REF": "refs/pull/166/merge",
+        "GITHUB_REF": "refs/pull/777/merge",
         "GITHUB_BASE_REF": "main",
         "GITHUB_HEAD_REF": _BRANCH,
         "GITHUB_RUN_ATTEMPT": "1",
@@ -190,7 +193,10 @@ def test_locked_pillow_scope(tmp_path: Path, change: dict[str, str], *, accepted
         "GITHUB_OUTPUT": str(output),
         "HEAD_REPOSITORY": _REPO,
         "BASE_SHA": _BASE,
-        "MERGED_PR": "166",
+        "HEAD_SHA": _SHA,
+        "ISSUE": "171",
+        "TREE": "e9b5f4e52718d8692b0b11c9ba8e5976ba922159",
+        "CHANGED": "0",
         "MERGED_SHA": _SHA,
         "TODAY": "2027-01-06",
         "LATEST": "13.0.0",
@@ -206,6 +212,21 @@ def test_locked_pillow_scope(tmp_path: Path, change: dict[str, str], *, accepted
         "AUDIT_STATUS": "0",
         **change,
     }
+    push = env["GITHUB_EVENT_NAME"] == "push"
+    env["PULLS"] = json.dumps(
+        [
+            {
+                "number": 777,
+                "user": {"login": "matejpalenik"},
+                "body": f"Closes #{env['ISSUE']}\nRefs #104",
+                "state": "closed" if push else "open",
+                "merged_at": "today" if push else None,
+                "merge_commit_sha": env["MERGED_SHA"],
+                "base": {"ref": "main"},
+                "head": {"ref": _BRANCH, "repo": {"full_name": _REPO}, "sha": _SHA},
+            }
+        ]
+    )
     script = REPOSITORY_ROOT / "development/audit_locked.sh"
     result = subprocess.run(  # noqa: S603 - fixed audit script and offline command fixtures
         [bash, "-c", _AUDIT_FIXTURES + 'source "$1"', "audit", str(script)],
