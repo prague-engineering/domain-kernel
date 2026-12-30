@@ -1,9 +1,9 @@
 # Issue Readiness and Evaluation Rubric
 
-Version 1.2 · One rating per GitHub issue revision and intended repository baseline.
+Version 1.3 · One rating per GitHub issue revision and intended repository baseline.
 
-Version 1.2 requires evidence of the ambiguity challenge. It retains the
-48 checks, including the opening heading and example required in version 1.1.
+Version 1.3 applies ISS-001 to the [selected template](../SKILL.md#choose-a-template).
+It retains the 48 checks, ambiguity challenge and assignment holds.
 For a new decision, review the current revision and complete a new scorecard.
 Keep earlier reviews with their original rubric versions.
 
@@ -19,11 +19,10 @@ Keep earlier reviews with their original rubric versions.
 1. Record the issue URL, body revision or update time, relevant decision links,
    intended commit and review date. Evaluate the scope of this issue. If a
    research ticket cannot authorize an implementation, state that explicitly.
-2. Read only the title and opening. Check the first visible heading and
-   retell the example before inspecting the technical sections. Record the
-   actor, input or situation, action and observable result for ISS-001.
-   A logistics company is the default setting. A concrete example from
-   another appropriate domain also qualifies.
+2. Choose the template by the requested outcome. Read only the title and
+   opening. Check the first visible heading and summarize the update for
+   dependency maintenance or retell the example for standard implementation.
+   Verify the choice against the complete scope before scoring.
 3. Inspect the governing sources and affected code or tests. Inventory the
    mandatory requirements, including prohibitions. Trace each to its criteria,
    then trace the criteria back. Complete the ambiguity challenge below.
@@ -84,9 +83,13 @@ are mandatory when applicable. ISS-001.D always applies.
 
 ### Intent, requirements and scope
 
+Apply [ISS-001](issue-specification.md#iss-001--explain-the-change-to-a-new-engineer)
+once per issue. Score the opening required by the work even if the author
+chose the wrong template.
+
 | Rule | A | B | C | D |
 | --- | --- | --- | --- | --- |
-| ISS-001 | Title names the change. The first visible line of the body is `## Business context and expected behavior`, followed by a plain-language explanation before metadata. | A newcomer can explain who needs what, how it works today and why that fails. | The opening alone explains the trigger, steps, result and essential limits without unexplained terms. It agrees with the detailed contract. | The opening includes a concrete, real-world example with an actor, a specific situation or input, an action and an observable result. |
+| ISS-001 | Title names the change. The first visible line is `## Overview` for dependency maintenance or `## Business context and expected behavior` for standard implementation. A plain-language explanation precedes metadata. | A newcomer can explain the current problem and identify the affected user and task or the dependency and its consumer. | The opening alone explains the intended result and essential limits without unexplained terms. It agrees with the detailed scope. | For dependency maintenance, the overview states when the update can proceed or what it awaits. For standard implementation, the opening gives a real-world example with an actor, a specific situation or input, an action and an observable result. |
 | ISS-002 | Each material obligation has an authoritative source. | Baseline claims have inspectable evidence at a known revision. | Facts, proposals, assumptions and decisions are distinguishable. | Conflicts are resolved. No example, guess or incidental behavior is treated as approval. |
 | ISS-003 | Each independently decidable obligation has its own unique ID. | Each acceptance criterion has its own unique ID. | IDs survive amendments without reuse. Replacements retain predecessor links. | References resolve unambiguously, including parent and cross-issue references. |
 | ISS-004 | Each new requirement names its actor and conditions. | Each states one observable outcome or constraint. | BCP 14 strength is explicit and consistent with sources, examples and tests. | Limits, units, tolerances and exceptions resolve the boundary cases. |
@@ -128,7 +131,9 @@ Actual implementation success requires separate measurement.
 2. **Readiness.** In addition to a passing specification, verify the following
    conditions under ISS-010. Mark each P, F or U separately.
    - **Dependencies** — All blockers are closed and their capabilities exist
-     on the target baseline. Confirmed absence of dependencies passes.
+     on the target baseline. A pending upstream fix or an unexpired cooldown
+     is a dependency hold even when the issue explains it perfectly. Confirmed
+     absence of dependencies passes.
    - **Environment** — The required tools, fixtures, access and independent
      verification route are actually available for the intended work.
 3. **Execution** — Under ISS-012, confirm explicit authority covers this
@@ -151,7 +156,8 @@ no expected send count. A duplicate request could pass. Specify the count
 and where to observe it.”
 
 From the repository root, run the following command with the completed file.
-Use the [example review](example-review.md) to reproduce a known result.
+The calculator also accepts the v1.2 [example review](example-review.md)
+to reproduce its original result.
 
 ```sh
 uv run --locked --no-sync --offline python .agents/skills/github-issue-engineering-standards/scripts/score_issue.py .agents/skills/github-issue-engineering-standards/references/example-review.md
@@ -170,7 +176,9 @@ Assume all unmentioned checks and external conditions pass.
 | --- | --- | --- | --- |
 | The title says only “Fix bug”. The opening is otherwise complete. ISS-001.A fails. | 47/48 | 9.8 | HOLD. Name the affected task and intended change. |
 | The opening uses a different heading. ISS-001.A alone fails. | 47/48 | 9.8 | HOLD. Use the exact heading. |
-| The only concrete example appears under acceptance criteria. ISS-001.D alone fails. | 47/48 | 9.8 | HOLD. Explain the example in the opening. |
+| A standard implementation issue puts its only concrete example under acceptance criteria. ISS-001.D alone fails. | 47/48 | 9.8 | HOLD. Explain the example in the opening. |
+| A maintenance overview omits the update trigger. ISS-001.D alone fails. | 47/48 | 9.8 | HOLD. State what makes the update eligible. |
+| A maintenance overview names the pending release and cooldown. Dependencies is F. | 48/48 | 10.0 | HOLD. Recheck release eligibility before assignment. |
 | The opening example is complete but a recommended contrasting test is missing. ISS-009.D alone fails. | 47/48 | 9.8 | ELIGIBLE. Recommend the contrasting test. |
 | A source for an obligation cannot be inspected. ISS-002.A is U. | 47/48 | 9.8 provisional | HOLD. Verify the decision. |
 | The specification is complete and execution is explicitly pending. | 48/48 | 10.0 | HOLD. Ready for assignment once authorized. |

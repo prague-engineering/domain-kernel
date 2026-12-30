@@ -75,8 +75,11 @@ class Scorecard:
 
     @classmethod
     def _read_rows(cls, *, markdown: str) -> dict[str, str]:
-        if not markdown.startswith("# Issue readiness review · v1.2\n"):
-            msg = "Use the v1.2 scorecard and complete the ambiguity challenge."
+        # Both revisions use the same evidence rows and scoring rules.
+        if not markdown.startswith(
+            ("# Issue readiness review · v1.3\n", "# Issue readiness review · v1.2\n")
+        ):
+            msg = "Use the v1.3 scorecard and complete the ambiguity challenge."
             raise ValueError(msg)
         rows: dict[str, str] = {}
         for line in markdown.splitlines():
