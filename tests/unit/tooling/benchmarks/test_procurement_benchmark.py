@@ -7,13 +7,15 @@ from pathlib import Path
 import pytest
 
 from benchmarks.evaluation import EvaluationError
-from benchmarks.procurement import MeteredLuna
+from benchmarks.procurement import MeteredLuna, evaluate_procurement
 from benchmarks.procurement_data import (
     Corpus,
+    EvidenceKey,
     Fixture,
     KeySet,
     Packet,
     PacketKey,
+    Question,
     Slot,
     Source,
     Target,
@@ -38,7 +40,6 @@ from benchmarks.procurement_score import (
     Submission,
     SubmittedPacket,
     digest,
-    evaluate_procurement,
     fixture_passes,
     select_review,
     submission_campaign,
@@ -313,6 +314,13 @@ def test_external_graph_without_review_can_be_scored_on_the_same_key() -> None:
                 kind="concept",
                 meaning="The reported outcome of a lot",
                 disposition="required",
+                evidence=(
+                    EvidenceKey(
+                        source="notice",
+                        locator="page 1",
+                        quote="The evening service lot closed without award.",
+                    ),
+                ),
             ),
             Target(
                 id="closure",
@@ -437,3 +445,82 @@ def test_data_fixture_checks_the_bound_in_the_proposed_rule(*, bound: int, passe
         )
         == passes
     )
+
+
+@pytest.mark.parametrize(("anchor", "hits"), [("A1", 2), ("A2", 1), ("unmapped", None)])
+def test_procurement_requires_independent_evidence_for_each_occurrence(
+    anchor: str, hits: int | None
+) -> None:
+    examples = (("lot", "No award", "A1"), ("reason", "Reason unknown", "A2"))
+    packet = _award_packet().model_copy(
+        update={"questions": tuple(Question(id=name, text=name) for name, _, _ in examples)}
+    )
+    targets = tuple(
+        Target(
+            id=name,
+            question=name,
+            kind="concept",
+            meaning=value,
+            disposition="required",
+            evidence=()
+            if anchor == "unmapped"
+            else (EvidenceKey(source="notice", locator=cell, quote=value),),
+        )
+        for name, value, cell in examples
+    )
+    citations = tuple(
+        Anchor(
+            source="notice",
+            revision="sha256:" + packet.sources[0].sha256,
+            locator=cell,
+            quote=value,
+        )
+        for _, value, cell in examples
+    )
+    proposals = tuple(
+        Proposal(
+            id=f"p{i}",
+            title=name,
+            kind="concept",
+            meaning=value,
+            evidence=(citations[1 if anchor == "A2" else i],),
+        )
+        for i, (name, value, _) in enumerate(examples)
+    )
+    corpus = Corpus(packets=(packet,))
+    campaign = submission_campaign(
+        submission=Submission(
+            corpus_sha256="public",
+            split="development",
+            packets=(SubmittedPacket(packet=packet.id, proposals=proposals),),
+        ),
+        corpus=corpus,
+        keys_sha256="key",
+    )
+    review = Review(
+        reviewer="first",
+        grades=tuple(Grade(proposal=p.id, verdict="match", target=p.title) for p in proposals),
+    )
+
+    result = evaluate_procurement(
+        corpus=corpus,
+        keys=KeySet(
+            corpus_sha256="public", packets=(PacketKey(packet=packet.id, targets=targets),)
+        ),
+        campaign=campaign,
+        judgments=Judgments(
+            packets=(
+                Judgment(
+                    blind_id=campaign.outcomes[0].blind.id,
+                    first=review,
+                    second=review.model_copy(update={"reviewer": "other"}),
+                ),
+            )
+        ),
+    )
+    measures = dict(result.cases[0].output.measures)
+    assert measures.get("correct") == hits
+    assert measures.get("recovered") == hits
+    assert measures.get("supported_links") == hits
+    if hits is None:
+        assert measures["unmapped.missing_evidence"] == len(targets)

@@ -173,6 +173,13 @@ def reconcile_checks(
     return Review(checked.without(pending), pending, invalid)
 
 
+def all_required(*results: bool | None) -> bool | None:
+    """One witnessed failure settles the result even beside an unknown requirement."""
+    if False in results:
+        return False
+    return True if results and None not in results else None
+
+
 class Delivery(Artifact):
     """One assigned task remains in the denominator however it ended."""
 
@@ -234,13 +241,7 @@ class Summary(Artifact):
                 if all(r.outcome is True for r in results if r.family == family)
             )
         )
-        met = (
-            False
-            if any(r.outcome is False for r in results)
-            else None
-            if missing
-            else bool(results)
-        )
+        met = all_required(*(r.outcome for r in results))
         return cls(
             assigned=len(results),
             usable=usable,

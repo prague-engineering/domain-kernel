@@ -4,8 +4,8 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, override
 
 from benchmarks.diagnostics.recording import Attempt, Work, envelope, request_digest
-from benchmarks.diagnostics.trace import Arm, Artifact, Digest, Stage, Trace, fingerprint
-from benchmarks.diagnostics.views import Kind, Link, Outputs, RecordedBlind, View
+from benchmarks.diagnostics.trace import Arm, Artifact, Digest, Stage, fingerprint
+from benchmarks.diagnostics.views import Kind, Outputs, RecordedBlind, View
 from benchmarks.procurement_run import DirectDraft, run_packet
 from domain_kernel import ModelGateway, ModelRequest, ModelResponse
 from domain_kernel.discovery.application.errors.dispatch_denied_error import DispatchDeniedError
@@ -91,30 +91,6 @@ class Reconstruction(Artifact):
             return self.matches(work) and View.from_blind(self.terminal).same_model(outputs.handoff)
         except ValueError:
             return False
-
-    def supports(
-        self, *, work: Work, traces: tuple[Trace, ...], links: tuple[Link, ...], outputs: Outputs
-    ) -> bool:
-        """Check the full handoff before matching independent marks to indexed outputs."""
-        terminal = outputs.handoff
-        if not terminal or not self.same_output(work=work, outputs=outputs):
-            return False
-        answers = checkpoint_targets(work, outputs)
-        requested = tuple(
-            (trace.key.question, trace.key.observable, row.stage, value)
-            for trace in traces
-            for row in trace.rows
-            if row.stage in answers and row.state == "observed" and row.reading
-            for value in row.reading.value
-        )
-        raw_positions = {(m.kind, m.position) for m in links if m.stage == Stage.RAW}
-        if raw_positions != answers[Stage.RAW].keys():
-            return False
-        return tuple(
-            (m.question, m.observable, m.stage, m.value) for m in links
-        ) == requested and all(
-            link.quote == answers[link.stage].get((link.kind, link.position)) for link in links
-        )
 
 
 @dataclass(kw_only=True)

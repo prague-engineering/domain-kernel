@@ -12,11 +12,9 @@ from urllib.parse import quote
 from benchmarks.procurement_data import Record
 
 if TYPE_CHECKING:
-    from pydantic_evals.reporting import EvaluationReport
     from rdflib import Graph
 
-    from benchmarks.evaluation import Evidence
-    from benchmarks.procurement_data import Corpus, Fixture, KeySet, PacketKey
+    from benchmarks.procurement_data import Corpus, Fixture, PacketKey
 
 type Verdict = Literal["match", "extension", "duplicate", "case_specific", "unsupported"]
 type Relation = Literal["equivalent", "narrower", "broader", "related"]
@@ -463,19 +461,6 @@ def _seed_targets(key: PacketKey) -> set[str]:
     return {m.target for m in key.mappings if m.seeded and m.target in observable}
 
 
-def _verify_review_evidence(*, review: Review, blind: Blind, key: PacketKey) -> None:
-    proposals = {p.id: p for p in blind.proposals}
-    targets = {target.id: target for target in key.targets}
-    for grade in review.grades:
-        if grade.verdict not in ("match", "extension"):
-            continue
-        proposal = proposals[grade.proposal]
-        if not proposal.evidence:
-            raise ValueError("Credit requires at least one reopenable source witness.")
-        if grade.target is not None and targets[grade.target].kind != proposal.kind:
-            raise ValueError("Match the kind of the observable schema meaning.")
-
-
 def _mapping_counts(*, outcome: Outcome, key: PacketKey, review: Review) -> Counter[str]:
     result: Counter[str] = Counter()
     required = {target.id for target in key.targets if target.disposition == "required"}
@@ -555,13 +540,14 @@ def _clarification_counts(*, blind: Blind, review: Review, expected: set[str]) -
     return counts
 
 
-def _measure_outcome(
+def review_counts(
     *,
     outcome: Outcome,
     key: PacketKey,
     judgment: Judgment,
     local_judgment: Judgment | None = None,
-) -> Counter[str]:
+) -> tuple[Counter[str], Review]:
+    """Keep graph, clarification and mapping checks independent of semantic credit."""
     proposed = {p.id for p in outcome.blind.proposals}
     required = {target.id for target in key.targets if target.disposition == "required"}
     optional = frozenset(t.id for t in key.targets if t.disposition == "optional")
@@ -583,20 +569,17 @@ def _measure_outcome(
             raise ValueError("The late view reviews mapping suggestions on the shared local draft.")
         review = review.model_copy(update={"mappings": mapping_review.mappings})
     review.verify_proposals(proposals=proposed, required=required, optional=optional)
-    # These are signed procurement verdicts. There are no independent SDK claim links
-    # or sealed question observations in an imported review.
+    # Retain votes as votes. Only the bound SDK report supplies semantic credit.
     result.update(g.verdict for g in review.grades)
     result.update(
         {
             "proposals": len(proposed),
             "required": len(required),
-            "correct": sum(g.credited for g in review.grades),
-            "recovered": sum(g.credited and g.verdict == "match" for g in review.grades),
             "unsupported_bounds": sum(g.unsupported_bound for g in review.grades),
             "lost_conditions": sum(g.lost_critical_condition for g in review.grades),
         }
     )
-    _verify_review_evidence(review=review, blind=outcome.blind, key=key)
+
     result.update(_mapping_counts(outcome=outcome, key=key, review=review))
     result.update(
         _clarification_counts(blind=outcome.blind, review=review, expected=expected_clarifications)
@@ -620,86 +603,4 @@ def _measure_outcome(
         if f.critical
     }
     result["critical_failed"] = sum(not checked[family] for family in critical)
-    return result
-
-
-def _campaign_outputs(
-    *, campaign: Campaign, judgments: Judgments, packet_ids: set[str], arms: tuple[Arm, ...]
-) -> tuple[dict[tuple[str, Arm], Outcome], dict[str, Judgment]]:
-    cases: dict[tuple[str, Arm], Outcome] = {(o.packet, o.arm): o for o in campaign.outcomes}
-    reviews = {item.blind_id: item for item in judgments.packets}
-    blind_ids = {row.blind.id for row in cases.values()}
-    if (
-        len(cases) != len(campaign.outcomes)
-        or len(blind_ids) != len(cases)
-        or len(reviews) != len(judgments.packets)
-        or not reviews.keys() <= blind_ids
-        or any(p not in packet_ids or arm not in arms for p, arm in cases)
-    ):
-        raise ValueError("Use distinct, expected run outcomes and original blind review IDs.")
-    for (packet, arm), outcome in cases.items():
-        if outcome.local_sha256 != digest(blind=outcome.blind):
-            raise ValueError("Saved proposal contents differ from their run digest.")
-        if (
-            arm == "late"
-            and (open_outcome := cases.get((packet, "open"))) is not None
-            and open_outcome.local_sha256 != outcome.local_sha256
-        ):
-            raise ValueError("Late mapping must use the identical frozen draft.")
-    return cases, reviews
-
-
-def evaluate_procurement(
-    *, corpus: Corpus, keys: KeySet, campaign: Campaign, judgments: Judgments
-) -> EvaluationReport[str, Evidence, None]:
-    """Grade saved outputs and preserve missing work and independent-review status."""
-    packets = {p.id: p for p in corpus.packets if p.split == campaign.split}
-    keys_by_packet = {k.packet: k for k in keys.packets}
-    expected_arms: tuple[Arm, ...] = ARMS
-    if campaign.protocol == "external":
-        expected_arms = ("external",)
-    elif campaign.split == "development":
-        expected_arms = (*ARMS, "default-cap")
-    cases, reviews = _campaign_outputs(
-        campaign=campaign, judgments=judgments, packet_ids=set(packets), arms=expected_arms
-    )
-
-    from benchmarks import evaluation  # noqa: PLC0415 -- Records are framework-independent.
-
-    roster: dict[str, tuple[str, Arm]] = {
-        sha256(f"{campaign.corpus_sha256}/{campaign.split}/{packet}/{arm}".encode()).hexdigest()[
-            :24
-        ]: (packet, arm)
-        for packet in packets
-        for arm in expected_arms
-    }
-
-    def inspect_saved(identity: str) -> evaluation.Evidence:
-        packet, arm = roster[identity]
-        outcome = cases.get((packet, arm))
-        if outcome is None:
-            return evaluation.Evidence(
-                identity=identity, delivery="absent", assessed=False, measures=()
-            )
-        review = reviews.get(outcome.blind.id)
-        base = cases.get((packet, "open")) if arm == "late" else None
-        shared = reviews.get(base.blind.id) if base else None
-        graded = review is not None and (arm != "late" or shared is not None)
-        counts = (
-            _measure_outcome(
-                outcome=outcome,
-                key=keys_by_packet[packet],
-                judgment=review,
-                local_judgment=shared,
-            )
-            if review is not None and graded
-            else Counter[str]()
-        )
-        return evaluation.Evidence(
-            identity=identity,
-            delivery="complete" if outcome.complete else "incomplete",
-            assessed=graded,
-            measures=tuple(sorted(counts.items())),
-        )
-
-    return evaluation.evaluate(assigned=tuple(roster), read=inspect_saved)
+    return result, review

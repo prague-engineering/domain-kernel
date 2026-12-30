@@ -17,6 +17,7 @@ from benchmarks.diagnostics.grading import (
     Review,
     Summary,
     Vote,
+    all_required,
     reconcile_checks,
 )
 from benchmarks.diagnostics.observations import Diagnostic, EditMark, inspect_trace, receipts
@@ -38,6 +39,7 @@ from benchmarks.diagnostics.trace import (
     Artifact,
     BlindId,
     Digest,
+    Key,
     Stage,
     Text,
     Trace,
@@ -58,6 +60,11 @@ class Method(Artifact):
     kinds: tuple[Kind, ...]
     negative_probes: Digest
     reference: scoring.Reference | None = None
+
+    @property
+    def handoff(self) -> Stage:
+        """Locate the automation boundary on the actual method path."""
+        return Stage.NORMALIZED if self.arm == "direct" else Stage.RECONCILED
 
     def expectation_pin(self) -> str:
         """Both arms must agree with the independently frozen observable key."""
@@ -241,6 +248,50 @@ class _Projection:
     targets: dict[Stage, dict[tuple[Kind, int], str]]
     links: tuple[Link, ...]
     method: Method
+    kinds: dict[tuple[str, str], Kind]
+    extras: frozenset[tuple[str, str]]
+
+    @classmethod
+    def bind(cls, row: Submission, method: Method, links: tuple[Link, ...]) -> Self:
+        """Index expected probes and actual additional occurrences separately."""
+        targets = checkpoint_targets(row.work, row.outputs)
+        expected: dict[tuple[str, str], Kind] = {
+            (q, n): k for (q, n, _), k in zip(method.probes, method.kinds, strict=True)
+        }
+        actual = targets.get(method.handoff, {})
+        extras: dict[tuple[str, str], Kind] = {
+            (m.question, m.observable): m.kind
+            for m in links
+            if m.stage == method.handoff
+            and m.kind != "clarification"
+            and m.observable == f"p{m.position}"
+            and (m.question, m.observable) not in expected
+            and any(q == m.question for q, _ in expected)
+            and actual.get((m.kind, m.position)) == m.value == m.quote
+        }
+        return cls(targets, links, method, expected | extras, frozenset(extras))
+
+    def covers(self, row: Submission, review: Review | None) -> bool:
+        """Account for every output position. Individual trace readings are checked in resolve."""
+        subjects = {(t.key.question, t.key.observable) for t in row.traces}
+        raw = {(m.kind, m.position) for m in self.links if m.stage == Stage.RAW}
+        return (
+            self.kinds.keys() <= subjects | self.extras
+            and raw == self.targets[Stage.RAW].keys()
+            and len(set(self.links)) == len(self.links)
+            and all(
+                self.targets.get(m.stage, {}).get((m.kind, m.position)) == m.quote
+                for m in self.links
+            )
+            and row.outputs.coverage(
+                handoff=self.method.handoff,
+                links=self.links,
+                kinds=self.kinds,
+                unsupported=review.confirmed.unsupported if review else (),
+                proposal_only=self.method.reference is not None
+                and all(a.reviewed is None and a.reopened is None for a in row.packet().answers),
+            )
+        )
 
     def supports(self, trace: Trace, stage: Stage, values: tuple[str, ...]) -> bool | None:
         """Distinguish a contradiction from an incomplete independent inventory."""
@@ -248,10 +299,7 @@ class _Projection:
         if actual is None:
             return None
         key = (trace.key.question, trace.key.observable)
-        kinds = {
-            (q, name): kind
-            for (q, name, _), kind in zip(self.method.probes, self.method.kinds, strict=True)
-        }
+        kinds = self.kinds
         candidates = tuple(m for m in self.links if m.stage == stage)
         marks = tuple(m for m in candidates if (m.question, m.observable) == key)
         if tuple(m.value for m in marks) != values:
@@ -294,7 +342,7 @@ class _Projection:
         rule: Rule,
     ) -> Diagnostic:
         """Resolve the checkpoint evidence and scoped judgment once for this fact."""
-        handoff = Stage.RECONCILED if self.method.arm == "open" else Stage.NORMALIZED
+        handoff = self.method.handoff
         name = trace.key.observable
         late = (Stage.REVIEWED, Stage.REOPENED)
         pending: frozenset[tuple[str, str]] = review.pending if review else frozenset()
@@ -358,20 +406,8 @@ class Decision:
     diagnostics: tuple[Diagnostic, ...] = ()
     grade: Assessment | None = None
     critical: int | None = None
-    settled: Assessment | None = None
-    handoff_pending: bool = True
-
-    def proven_failure(self) -> bool:
-        """An agreed omission or negative check survives unrelated uncertainty."""
-        if self.settled is None:
-            return False
-        return (
-            any(d.omitted for d in self.diagnostics)
-            or bool(self.settled.failed_probes)
-            or any(
-                d.confirmed and d.observable in self.settled.unsupported for d in self.diagnostics
-            )
-        )
+    judgment: bool | None = None
+    disputed_emissions: bool = False
 
 
 class Witness(Artifact):
@@ -424,40 +460,12 @@ class Witness(Artifact):
             < authority.expires_at
         )
 
-    def covers(self, submission: Submission, method: Method, review: Review | None) -> bool:
-        """Test the item links independently of a sealed judgment of harm."""
-        kinds: dict[tuple[str, str], Kind] = {
-            (q, o): kind for (q, o, _), kind in zip(method.probes, method.kinds, strict=True)
-        }
-        return (
-            self.reconstruction is not None
-            and self.reconstruction.supports(
-                work=submission.work,
-                traces=submission.traces,
-                links=self.links,
-                outputs=submission.outputs,
-            )
-            and submission.outputs.coverage(
-                handoff=Stage.RECONCILED if method.arm == "open" else Stage.NORMALIZED,
-                links=self.links,
-                kinds=kinds,
-                unsupported=review.confirmed.unsupported if review else (),
-                proposal_only=method.reference is not None
-                and all(
-                    a.reviewed is None and a.reopened is None for a in submission.packet().answers
-                ),
-            )
-        )
-
     def diagnostics(
-        self, submission: Submission, review: Review | None, rule: Rule, method: Method
+        self, submission: Submission, review: Review | None, rule: Rule, projection: _Projection
     ) -> tuple[Diagnostic, ...]:
         """Retain disputed observations for inspection without confirming them."""
         sends = (
             receipts(submission.work) if submission.work.transport_identities is not None else {}
-        )
-        projection = _Projection(
-            checkpoint_targets(submission.work, submission.outputs), self.links, method
         )
         result: list[Diagnostic] = []
         for trace, answer in zip(submission.traces, submission.packet().answers, strict=True):
@@ -528,15 +536,32 @@ class Finding(Artifact):
     category: Text
     handoff_success: bool | None = None
     completed: bool = False
-    matched: bool = False
     verified_sends: bool = False
-    successful: bool = False
     metrics: dict[str, float | None]
     checkpoints: dict[str, scoring.Snapshot]
     terminal: Terminal | None
     reason: Text
     limitations: tuple[Text, ...]
     diagnostics: tuple[Diagnostic, ...] = ()
+
+    @property
+    def successful(self) -> bool:
+        """Use the same decision for every summary."""
+        return self.delivery.outcome is True
+
+    def paired(self, name: str) -> float | None:
+        """Actual sends survive partial delivery. Never compare a partial run as a full run."""
+        if not self.verified_sends:
+            return None
+        if not self.completed and name not in (
+            "calls",
+            "input_bytes",
+            "output_bytes",
+            "corrections",
+            "retries",
+        ):
+            return None
+        return self.metrics.get(name)
 
 
 class ProfileReport(Artifact):
@@ -591,13 +616,8 @@ class ProfileReport(Artifact):
             b = cells[variant, trial, "direct"]
             values: dict[str, float | None] = {}
             for key in sorted(a.metrics.keys() | b.metrics.keys()):
-                x, y = a.metrics.get(key), b.metrics.get(key)
-                eligible = (
-                    a.verified_sends and b.verified_sends
-                    if key in ("calls", "input_bytes", "output_bytes", "corrections", "retries")
-                    else a.matched and b.matched
-                )
-                values[key] = y - x if x is not None and y is not None and eligible else None
+                x, y = a.paired(key), b.paired(key)
+                values[key] = y - x if x is not None and y is not None else None
             result.append(scoring.Pair(family=a.delivery.family, trial=trial, difference=values))
         return tuple(result)
 
@@ -840,9 +860,14 @@ class Study:
         if missing := expected - present:
             reasons.append("incomplete observable roster")
             reasons.extend(f"absent trace {q}/{name}" for q, name in sorted(missing))
-        decision = self._assess(
-            submission, receipt if attributable else None, item, method, reasons
-        )
+        projection = _Projection.bind(submission, method, receipt.links if receipt else ())
+        if not self._observed(task, item, method, submission, projection):
+            reasons.append("unrelated observations")
+            decision = Decision()
+        else:
+            decision = self._assess(
+                submission, receipt if attributable else None, item, reasons, projection
+            )
         grade, critical, diagnostics = decision.grade, decision.critical, decision.diagnostics
         reasons.extend(
             self._limitations(
@@ -852,45 +877,47 @@ class Study:
         scope = frozenset(
             stage
             for stage in Stage
-            if {(d.question, d.observable) for d in diagnostics if stage in d.verified} == expected
+            if {(d.question, d.observable) for d in diagnostics if stage in d.verified} >= expected
         )
         scores = _scores(submission, method, receipt, item, scope)
         for name, score in scores.items():
             reasons.extend(
                 f"{name}/{subject} lacks a unique SDK mapping" for subject in score.unresolved
             )
-        measured = _measures(submission, scope, scores)
+        measured = _measures(submission, scope, scores, expected, decision)
         measured["veto"] = int(bool(critical)) if critical is not None else None
         measured["critical_changes"] = critical
-        matched = (
+        verified = (
             attributable
             and ordered
-            and not work.consumption_issues(conditions)
+            and receipt is not None
+            and receipt.effective_limits == profile.limits
+            and work.transport_identities is not None
+            and work.transport_endpoints is not None
+        )
+        completed = (
+            attributable
+            and ordered
+            and work.terminal == "complete"
+            and work.finished_stages()
             and submission.clock is not None
             and submission.clock.end == "complete"
-            and receipt is not None
-            and not receipt.measurement_issues(submission)
         )
-        handoff = (
-            _handoff(submission, method, receipt, decision.settled, scores.get("handoff"))
-            if matched
-            else None
-        )
-        if handoff is True and decision.handoff_pending:
-            handoff = None
-        if method.reference:
-            if handoff is None:
-                reasons.append("missing handoff or consumer probe")
-            if set(scores) != {"handoff", "reviewed", "reopened"}:
-                reasons.append("incomplete checkpoint evidence")
+        handoff = _handoff(method, receipt if attributable else None, decision, scores, reasons)
         delivery = Delivery(
             blind_id=task.blind_id,
             family=item.family,
             grade=grade,
             confirmed_harm=bool(critical),
-            semantic_success=False
-            if decision.proven_failure()
-            else _success(grade, scores, handoff=handoff, keyed=method.reference is not None),
+            semantic_success=all_required(
+                not grade.labels() if grade else None,
+                handoff if method.reference else decision.judgment,
+                *(
+                    score.successful() if not score.unresolved else None
+                    for name, score in scores.items()
+                    if name != "handoff"
+                ),
+            ),
             clock=submission.clock,
             complete=not reasons,
             failed=work.terminal in {"failed", "incomplete", "ineligible"}
@@ -907,20 +934,8 @@ class Study:
             metrics=measured,
             checkpoints=scores,
             handoff_success=handoff,
-            completed=work.terminal == "complete"
-            and work.finished_stages()
-            and submission.clock is not None
-            and submission.clock.end == "complete"
-            and attributable
-            and ordered,
-            matched=matched,
-            verified_sends=attributable
-            and ordered
-            and receipt is not None
-            and receipt.effective_limits == profile.limits
-            and work.transport_identities is not None
-            and work.transport_endpoints is not None,
-            successful=delivery.outcome is True,
+            completed=completed,
+            verified_sends=verified,
             delivery=delivery,
             terminal=work.terminal,
             reason=work.reason,
@@ -962,8 +977,6 @@ class Study:
         material = next(m for m in self.methods.materials if m.variant == task.variant)
         if not material.matches(work, extraction_only=self.plan.scope == "extraction-only"):
             reasons.append("effective request differs from common inputs")
-        if not self._observed(task, item, method, submission):
-            reasons.append("unrelated observations")
         return reasons
 
     def _assess(
@@ -971,16 +984,16 @@ class Study:
         row: Submission,
         witness: Witness | None,
         item: Fixture,
-        method: Method,
         reasons: list[str],
+        projection: _Projection,
     ) -> Decision:
         if not witness:
             return Decision()
         review = self._review(row, witness, item)
-        covered = witness.covers(row, method, review)
+        covered = projection.covers(row, review)
         if not covered:
             reasons.append("unverified or uncovered model output")
-        diagnostics = witness.diagnostics(row, review, self.plan.rule, method)
+        diagnostics = witness.diagnostics(row, review, self.plan.rule, projection)
         if review is None:
             reasons.append("unresolved judgment")
             return Decision(diagnostics=diagnostics)
@@ -999,49 +1012,61 @@ class Study:
             + int(checked.unsupported_consequential)
         )
         valid = not review.pending and not review.invalid_resolution
-        complete = covered and valid and _consistent(row, checked, rule, diagnostics)
+        extras = {name for _, name in projection.extras}
+        complete = covered and valid and _consistent(row, checked, rule, diagnostics, extras)
         if not complete:
             reasons.append("unresolved judgment")
+        adverse = (
+            bool(checked.failed_probes)
+            or not extras.isdisjoint(checked.unsupported)
+            or any(
+                d.omitted or (d.confirmed and d.observable in checked.unsupported)
+                for d in diagnostics
+            )
+        )
+        pending = review.invalid_resolution or any(k != "reviewed_gaps" for k, _ in review.pending)
         return Decision(
             diagnostics=diagnostics,
             grade=checked if complete else None,
-            settled=checked,
-            handoff_pending=review.invalid_resolution
-            or any(category != "reviewed_gaps" for category, _ in review.pending),
+            judgment=False if adverse else None if pending else True,
+            disputed_emissions=any(
+                field == "unsupported" and name in extras for field, name in review.pending
+            ),
             critical=critical if complete else critical or None,
         )
 
-    def _observed(self, task: Task, item: Fixture, method: Method, submission: Submission) -> bool:
+    def _observed(
+        self,
+        task: Task,
+        item: Fixture,
+        method: Method,
+        submission: Submission,
+        projection: _Projection,
+    ) -> bool:
+        extras = projection.extras
+        identities = {(t.key.question, t.key.observable) for t in submission.traces}
         witnessed = tuple(
-            (t.key.question, t.key.observable, t.expected_digest()) for t in submission.traces
+            (t.key.question, t.key.observable, t.expected_digest())
+            for t in submission.traces
+            if t.expected or (t.key.question, t.key.observable) not in extras
         )
-        present = set(witnessed)
-        approved = tuple(probe for probe in method.probes if probe in present)
         return (
-            bool(witnessed)
-            and witnessed == approved
-            and not any(
-                (
-                    t.key.origin,
-                    t.key.run,
-                    t.key.arm,
-                    t.key.profile,
-                    t.key.family,
-                    t.key.variant,
-                    t.key.source,
-                    t.key.parser,
-                    t.key.capture,
-                )
-                != (
-                    self.plan.mode,
-                    task.blind_id,
-                    task.arm,
-                    task.profile,
-                    item.family,
-                    item.variant,
-                    item.source,
-                    item.parser,
-                    item.capture,
+            len(identities) == len(submission.traces)
+            and witnessed == tuple(p for p in method.probes if p[:2] in identities)
+            and all(
+                t.key
+                == Key(
+                    origin=self.plan.mode,
+                    run=task.blind_id,
+                    arm=task.arm,
+                    profile=task.profile,
+                    family=item.family,
+                    variant=item.variant,
+                    source=item.source,
+                    parser=item.parser,
+                    capture=item.capture,
+                    question=t.key.question,
+                    observable=t.key.observable,
                 )
                 for t in submission.traces
             )
@@ -1105,7 +1130,11 @@ class Study:
 
 
 def _consistent(
-    row: Submission, checked: Assessment, rule: Rule, diagnostics: tuple[Diagnostic, ...]
+    row: Submission,
+    checked: Assessment,
+    rule: Rule,
+    diagnostics: tuple[Diagnostic, ...],
+    extras: set[str],
 ) -> bool:
     """A complete grade covers the whole measured inventory without contradictions."""
     gaps = {
@@ -1120,60 +1149,62 @@ def _consistent(
         and set(checked.omitted) == {d.observable for d in diagnostics if d.omitted}
         and set(checked.critical) <= set(rule.critical_errors)
         and gaps <= set(checked.reviewed_gaps) <= names
-        and set(checked.unsupported) <= names
+        and set(checked.unsupported) <= names | extras
     )
 
 
 def _handoff(
-    row: Submission,
     method: Method,
     receipt: Witness | None,
-    grade: Assessment | None,
-    score: scoring.Snapshot | None,
+    decision: Decision,
+    scores: dict[str, scoring.Snapshot],
+    reasons: list[str],
 ) -> bool | None:
-    """Compare the proposal to the frozen key before any later intervention."""
-    if not method.reference or not receipt or not grade or not score or score.unresolved:
+    """Judge every consumer answer before combining the independent checks."""
+    reference = method.reference
+    score = scores.get("handoff")
+    if reference and set(scores) != {"handoff", "reviewed", "reopened"}:
+        reasons.append("incomplete checkpoint evidence")
+    if not reference or not receipt:
         return None
-    if len(receipt.answers) != len(method.reference.answers) or None in receipt.answers:
-        return None
-    answers = row.packet().answers
-    if len(answers) != len(method.probes) or any(a.handoff is None for a in answers):
-        return None
-    return (
-        score.successful()
-        and receipt.answers == method.reference.answers
-        and not any(field != "reviewed_gaps" for field, _ in grade.labels())
-        and all(a.handoff == t.expected for a, t in zip(answers, row.traces, strict=True))
+    answers = receipt.answers
+    probes = (
+        all_required(
+            *(
+                None if value is None else value == expected
+                for value, expected in zip(answers, reference.answers, strict=True)
+            )
+        )
+        if len(answers) == len(reference.answers)
+        else None
+    )
+    result = all_required(
+        probes,
+        decision.judgment,
+        None
+        if not score or score.unresolved or decision.disputed_emissions
+        else score.successful(),
     )
 
-
-def _success(
-    grade: Assessment | None,
-    scores: dict[str, scoring.Snapshot],
-    *,
-    handoff: bool | None,
-    keyed: bool,
-) -> bool | None:
-    if grade is not None and grade.labels():
-        return False
-    if handoff is False or any(not s.successful() and not s.unresolved for s in scores.values()):
-        return False
-    if (
-        grade is None
-        or any(s.unresolved for s in scores.values())
-        or (keyed and (handoff is None or set(scores) != {"handoff", "reviewed", "reopened"}))
-    ):
-        return None
-    return True
+    if result is None:
+        reasons.append("missing handoff or consumer probe")
+    return result
 
 
 def _measures(
     submission: Submission,
     scope: frozenset[Stage],
     scores: dict[str, scoring.Snapshot],
+    expected: set[tuple[str, str]],
+    decision: Decision,
 ) -> dict[str, float | None]:
     measured = _resources(submission)
-    measured.update(_changes(submission.traces, scope))
+    measured.update(
+        _changes(
+            tuple(t for t in submission.traces if (t.key.question, t.key.observable) in expected),
+            scope,
+        )
+    )
     for checkpoint, score in scores.items():
         for field, count in (
             ("recall", score.recall),
@@ -1189,6 +1220,9 @@ def _measures(
                 else count.rate()
             )
         measured[checkpoint + ".unwarranted"] = score.unwarranted
+    if decision.disputed_emissions:
+        for field in ("precision", "evidence", "sufficient"):
+            measured[f"handoff.{field}"] = None
     measured["assigned.recall"] = measured.get("handoff.recall")
     return measured
 
@@ -1203,7 +1237,7 @@ def _scores(
     """Score only witnessed checkpoints, counting every emission in each available view."""
     if not receipt or not method.reference:
         return {}
-    handoff = Stage.RECONCILED if method.arm == "open" else Stage.NORMALIZED
+    handoff = method.handoff
     rubric = scoring.Rubric.bind(method.reference, source=item.source)
     return {
         name: scoring.checkpoint(
@@ -1248,10 +1282,23 @@ def _resources(row: Submission | None) -> dict[str, float | None]:
     }
 
 
+def _recovered(trace: Trace, values: tuple[str, ...]) -> bool:
+    """Extra emissions affect precision. Count each ordered required meaning only once."""
+    if not trace.expected:
+        return not values
+    remaining = iter(values)
+    return all(value in remaining for value in trace.expected)
+
+
 def _changes(traces: tuple[Trace, ...], scope: frozenset[Stage]) -> dict[str, float | None]:
     """Full measures require the complete frozen scope at each endpoint."""
     actual = {
-        stage: tuple(r.outcome == "ok" for t in traces for r in t.rows if r.stage == stage)
+        stage: tuple(
+            _recovered(t, r.reading.value) if r.reading else False
+            for t in traces
+            for r in t.rows
+            if r.stage == stage
+        )
         for stage in scope
     }
     values: dict[str, float | None] = {}

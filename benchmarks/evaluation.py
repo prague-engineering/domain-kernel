@@ -28,7 +28,7 @@ from pydantic_evals.evaluators import (
 from pydantic_evals.reporting import EvaluationReport, TableResult
 
 FRAMEWORK = version("pydantic-evals")
-SCORING = f"domain-kernel {version('domain-kernel')} / evaluation.report.v1 / diagnostic.v4"
+SCORING = f"domain-kernel {version('domain-kernel')} / evaluation.report.v1 / diagnostic.v5"
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -61,22 +61,19 @@ class Inventory(ReportEvaluator[str, Evidence, None]):
 
     @override
     def evaluate(self, ctx: ReportEvaluatorContext[str, Evidence, None]) -> TableResult:
-        cases = {c.name: c for c in ctx.report.cases}
-        columns = sorted({key for c in ctx.report.cases for key in c.scores})
-        return TableResult(
-            title=f"Discovery evidence · Pydantic Evals {FRAMEWORK} · {SCORING}",
-            columns=["Assignment", "Delivery", "Assessed", *columns],
-            rows=[
-                [
-                    c.name,
-                    c.output.delivery,
-                    c.output.assessed,
-                    *(c.scores[k].value if k in c.scores else None for k in columns),
-                ]
-                for identity in self.assigned
-                if (c := cases.get(identity)) is not None
-            ],
-        )
+        cases = {c.name: c.output for c in ctx.report.cases}
+        return _table(tuple(cases[key] for key in self.assigned if key in cases))
+
+
+def _table(rows: tuple[Evidence, ...]) -> TableResult:
+    columns = sorted({key for row in rows for key, _ in row.measures})
+    return TableResult(
+        title=f"Discovery evidence · Pydantic Evals {FRAMEWORK} · {SCORING}",
+        columns=["Assignment", "Delivery", "Assessed", *columns],
+        rows=[
+            [r.identity, r.delivery, r.assessed, *map(dict(r.measures).get, columns)] for r in rows
+        ],
+    )
 
 
 class EvaluationError(ValueError):
@@ -159,9 +156,9 @@ def _verify(
     if (
         observed.keys() != set(assigned)
         or not isinstance(table, TableResult)
-        or tuple(row[0] for row in table.rows if row) != assigned
+        or table.model_dump_json() != _table(tuple(observed[k] for k in assigned)).model_dump_json()
     ):
-        raise EvaluationError("Unbound or missing report identity", assigned)
+        raise EvaluationError("Changed report schema or evidence", assigned)
     positions = {k: i for i, k in enumerate(assigned)}
     report.cases.sort(key=lambda c: positions[c.name])
     for case in report.cases:

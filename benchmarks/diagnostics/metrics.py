@@ -8,10 +8,10 @@ from typing import Self
 from pydantic import NonNegativeInt, model_validator
 
 import domain_kernel as dk
-from benchmarks.diagnostics.trace import Arm, Artifact, Text, fingerprint
+from benchmarks.diagnostics.trace import Arm, Artifact, Stage, Text, fingerprint
 from benchmarks.diagnostics.views import Link, View
-from benchmarks.procurement_data import EvidenceKey, Target
-from benchmarks.procurement_score import Anchor
+from benchmarks.procurement_data import EvidenceKey, Packet, PacketKey, Target
+from benchmarks.procurement_score import Anchor, Blind, Review
 from domain_kernel import evaluation as ev
 
 ALT = ev.AlternativeId("witnessed-definitions")
@@ -103,26 +103,29 @@ class Rubric:
     case: ev.PreparedCase
     key: ev.BoundExpectations
     guide: ev.Guide
-    reference: Reference
-    revision: str
+    reference: Reference | PacketKey
+    revisions: dict[str, str]
     locations: dict[EvidenceKey, ev.Locator]
     targets: dict[str, Target]
     questions: dict[str, dk.QuestionId]
     unmapped: tuple[str, ...]
 
     @classmethod
-    def bind(cls, reference: Reference, *, source: str) -> Self:
+    def bind(cls, reference: Reference | PacketKey, *, source: str | dict[str, str]) -> Self:
         """Pin a private excerpt index. Its line numbers are not original document offsets."""
         keys = tuple(dict.fromkeys(e for t in reference.targets for e in t.evidence))
-        raw = "\n".join(json.dumps([source, k.source, k.locator, k.quote]) for k in keys).encode()
+        revisions = {k.source: source for k in keys} if isinstance(source, str) else source
+        raw = "\n".join(
+            json.dumps([revisions[k.source], k.source, k.locator, k.quote]) for k in keys
+        ).encode()
         pin = ev.SourcePin(
             source=dk.SourceId("excerpts"),
             revision=dk.SourceRevisionId("sha256:" + fingerprint(raw)),
         )
         questions = {t.question: dk.QuestionId(f"q{i}") for i, t in enumerate(reference.targets)}
         case = ev.EvaluationCase(
-            id=ev.CaseId("case-" + reference.digest()),
-            family=ev.FamilyId("source-" + source),
+            id=ev.CaseId("case-" + fingerprint(reference.model_dump_json().encode())),
+            family=ev.FamilyId("source-" + fingerprint(raw)),
             ancestry=(),
             split=ev.Split.DEVELOPMENT,
             track=ev.Track.COMMON,
@@ -140,15 +143,16 @@ class Rubric:
         )
         prepared = asyncio.run(case.prepare(bindings={pin: raw}))
         locations = {k: prepared.locate(pin=pin, line=i) for i, k in enumerate(keys, 1)}
-        required = {t.id: t for t in reference.targets if t.disposition == "required"}
+        required = {t.id: t for t in reference.targets if t.disposition in ("required", "optional")}
         concepts = {name for name, t in required.items() if t.kind == "concept"}
         targets = {
             name: t
             for name, t in required.items()
             if t.kind != "relationship" or (t.roles and set(t.roles) <= concepts)
         }
-        observed = tuple(
-            ev.Observable(
+
+        def observable(t: Target) -> ev.Observable:
+            return ev.Observable(
                 id=ev.ObservableId(t.id),
                 question=questions[t.question],
                 meaning=t.meaning,
@@ -160,8 +164,8 @@ class Rubric:
                     ),
                 ),
             )
-            for t in targets.values()
-        )
+
+        observed = tuple(observable(t) for t in targets.values() if t.disposition == "required")
         alternatives = (
             (
                 ev.Alternative(
@@ -169,6 +173,7 @@ class Rubric:
                     slots=tuple(
                         ev.EmissionSlot(id=ev.SlotId(t.id), kind=dk.DefinitionKind(t.kind))
                         for t in targets.values()
+                        if t.disposition == "required"
                     ),
                     assignments=tuple(
                         ev.Assignment(observable=o.id, slot=ev.SlotId(o.id.value), role="meaning")
@@ -185,14 +190,28 @@ class Rubric:
             probes=(),
             outcome=ev.Outcome.FACTS if observed else ev.Outcome.ABSTENTION,
             rubric=ev.Rubric(
-                id=ev.RubricId("diagnostic-v4"),
+                id=ev.RubricId("diagnostic-v5"),
                 description="Compare witnessed meanings and excerpt groups.",
             ),
         ).bind(case=prepared)
         guide = ev.Guide(
+            extras=tuple(
+                ev.Extra(
+                    name=t.id,
+                    kind=dk.DefinitionKind(t.kind),
+                    part="meaning",
+                    fact=_fact(t),
+                    evidence=observable(t),
+                    source=t.roles[0] if t.roles else None,
+                    target=t.roles[1] if t.roles else None,
+                )
+                for t in targets.values()
+                if t.disposition == "optional"
+            ),
             meanings=tuple(
                 ev.Meaning(observable=ev.ObservableId(t.id), fact=_fact(t))
                 for t in targets.values()
+                if t.disposition == "required"
             ),
             links=tuple(
                 ev.Link(
@@ -202,7 +221,7 @@ class Rubric:
                     target=ev.SlotId(t.roles[1]),
                 )
                 for t in targets.values()
-                if t.kind == "relationship" and t.roles
+                if t.disposition == "required" and t.kind == "relationship" and t.roles
             ),
         )
         return cls(
@@ -210,7 +229,7 @@ class Rubric:
             key=key,
             guide=guide,
             reference=reference,
-            revision=source,
+            revisions=revisions,
             locations=locations,
             targets=targets,
             questions=questions,
@@ -222,7 +241,7 @@ class Rubric:
         matches = [
             key
             for key in self.locations
-            if anchor.revision.removeprefix("sha256:") == self.revision
+            if anchor.revision.removeprefix("sha256:") == self.revisions.get(key.source)
             and key.source == anchor.source
             and key.locator == anchor.locator
             and key.quote in anchor.quote
@@ -237,7 +256,7 @@ class Rubric:
         return replace(next(iter(self.locations.values())), line=len(self.locations) + 1)
 
     def observe(
-        self, view: View, *, links: tuple[Link, ...], identity: str, stage: ev.Stage
+        self, view: View | Blind, *, links: tuple[Link, ...], identity: str, stage: ev.Stage
     ) -> tuple[ev.Report, tuple[str, ...]]:
         """Keep occurrences distinct. Do not infer slots or endpoint roles from proposal titles."""
         items: list[ev.Emission] = []
@@ -331,7 +350,7 @@ def _count(*ratios: ev.Ratio) -> Count:
 
 
 def checkpoint(
-    view: View,
+    view: View | Blind,
     *,
     links: tuple[Link, ...],
     rubric: Rubric,
@@ -361,6 +380,61 @@ def checkpoint(
         unwarranted=len(view.clarifications) - len({i for _, i in justified}),
         unresolved=unknown,
     )
+
+
+def procurement_credit(
+    *, packet: Packet, review: Review, blind: Blind, key: PacketKey
+) -> dict[str, int]:
+    """Bind the signed interpretation to the independent source key before SDK scoring."""
+    targets = {t.id: t for t in key.targets if t.disposition in ("required", "optional")}
+    if not targets:
+        return {}
+    revisions = {s.id: s.sha256 for s in packet.sources}
+    missing = sum(
+        not t.evidence or any(e.source not in revisions for e in t.evidence)
+        for t in targets.values()
+    )
+    if missing:
+        return {"unmapped.missing_evidence": missing}
+    grades = {g.proposal: g for g in review.grades}
+    marks: list[Link] = []
+    for i, proposal in enumerate(blind.proposals, 1):
+        grade = grades[proposal.id]
+        if not grade.credited:
+            continue
+        if not proposal.evidence:
+            raise ValueError("Credit requires at least one reopenable source witness.")
+        if grade.target is None:
+            return {"unmapped.extension": 1}
+        target = targets[grade.target]
+        if target.kind != proposal.kind:
+            raise ValueError("Match the kind of the observable schema meaning.")
+        marks.append(
+            Link(
+                question=target.question,
+                observable=target.id,
+                stage=Stage.NORMALIZED,
+                value=target.meaning,
+                quote=proposal.meaning,
+                kind=proposal.kind,
+                position=i,
+            )
+        )
+
+    rubric = Rubric.bind(
+        key.model_copy(update={"targets": tuple(targets.values())}), source=revisions
+    )
+    scored = checkpoint(
+        blind, links=tuple(marks), identity=blind.id, stage=ev.Stage.PENDING, rubric=rubric
+    )
+    if scored.unresolved:
+        return {"unmapped.claim": len(scored.unresolved)}
+    return {
+        "correct": scored.precision.hits,
+        "recovered": scored.recall.hits,
+        "supported_links": scored.evidence.hits,
+        "links": scored.evidence.total,
+    }
 
 
 class Span(Artifact):

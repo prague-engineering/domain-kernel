@@ -117,3 +117,42 @@ def test_join_uses_opaque_identity_even_if_cases_finish_out_of_order(
     (table,) = report.analyses
     assert isinstance(table, TableResult)
     assert tuple(r[0] for r in table.rows) == ASSIGNED
+
+
+@pytest.mark.parametrize(
+    "damage", ["veto", "marker", "bool", "missing", "extra", "header", "title"]
+)
+def test_table_is_verified_in_full_before_export(
+    monkeypatch: pytest.MonkeyPatch, damage: str
+) -> None:
+    render = Inventory.evaluate
+
+    def alter(self: Inventory, ctx: ReportEvaluatorContext[str, Evidence, None]) -> TableResult:
+        table = render(self, ctx)
+        match damage:
+            case "veto":
+                table.rows[0][-1] = 0
+            case "marker":
+                table.rows[0][1] = PRIVATE
+            case "bool":
+                table.rows[0][2] = 0
+            case "missing":
+                _ = table.rows[0].pop()
+            case "extra":
+                table.rows[0].append(PRIVATE)
+            case "header":
+                table.columns[-1] = PRIVATE
+            case "title":
+                table.title = PRIVATE
+            case _:
+                pytest.fail(damage)
+        return table
+
+    def known(identity: str) -> Evidence:
+        return replace(_saved(identity), measures=(("veto", 1.0),))
+
+    monkeypatch.setattr(Inventory, "evaluate", alter)
+    with pytest.raises(EvaluationError) as caught:
+        _ = evaluate(assigned=ASSIGNED, read=known)
+    assert PRIVATE not in str(caught.value)
+    assert caught.value.assigned == ASSIGNED

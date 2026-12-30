@@ -44,9 +44,12 @@ subcommand to select a different workspace.
 The four commands above work offline. Run `evaluate` in a network-disabled
 environment without telemetry exporters. Use the same private directory
 as `submit`. Missing outputs and pending judgments remain in the assigned
-inventory. The table shows exact counts for reviewed proposals, mappings,
-clarifications and executable graph checks. A successful evaluation can
-include negative grades and unsuccessful reader operations.
+inventory. Keep review votes separate from SDK credit. The SDK checks each
+mapped claim against the frozen meaning and source anchors. Inspect
+`unmapped.*` counts when the key or mapping cannot support a score.
+Mappings, clarifications and executable graph checks retain their own
+counts. A successful evaluation can include negative grades and failed
+reader operations.
 
 The single-packet `smoke` command sends live requests and can incur charges.
 It needs separate approval. The [capture operation](procurement_run.py)

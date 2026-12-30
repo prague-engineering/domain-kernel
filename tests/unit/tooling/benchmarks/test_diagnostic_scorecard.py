@@ -4,7 +4,7 @@ import pytest
 from pydantic_evals.reporting import TableResult
 
 from benchmarks.diagnostics.metrics import Reference, Rubric, Snapshot, checkpoint
-from benchmarks.diagnostics.study import Ledger, Submission
+from benchmarks.diagnostics.study import Ledger, Study, Submission, Witness
 from benchmarks.diagnostics.trace import Stage, Trace
 from benchmarks.diagnostics.views import Link, View
 from benchmarks.procurement_data import EvidenceKey, Target
@@ -281,7 +281,8 @@ def test_conflicting_reading_cannot_move_a_pair_or_rank(
     )
     report = study.reconcile(tuple(rows), witnesses=tuple(hosts))[0]
     finding = report.findings[index]
-    assert finding.matched
+    assert finding.verified_sends
+    assert finding.completed
     assert not report.ranking()
     assert stage in finding.diagnostics[0].gaps
     assert not any(loss.exact for loss in finding.diagnostics[0].losses)
@@ -411,12 +412,9 @@ def test_assess_the_emissions_and_the_dispute_separately(variant: str) -> None:
         assert not finding.diagnostics[0].confirmed
 
 
-@pytest.mark.parametrize("index", [0, 1], ids=["compact", "direct"])
-@pytest.mark.parametrize("consequential", [False, True])
-@pytest.mark.parametrize("cited", [False, True])
-def test_verified_extra_is_an_error_even_when_uncited(
-    index: int, *, consequential: bool, cited: bool
-) -> None:
+def _with_fee(
+    index: int, layout: str, *, consequential: bool, cited: bool
+) -> tuple[Study, Submission, Witness, Submission, Witness]:
     key = _reference()
     study = simulated_study(reference=key)
     task = study.plan.tasks[index]
@@ -444,7 +442,9 @@ def test_verified_extra_is_an_error_even_when_uncited(
             }
         )
     holiday, note = emitted.traces
-    values = ("record the date", fee)
+    grouped = layout == "grouped"
+    subject = "minor note" if grouped else "p3"
+    values = (*note.expected, fee) if grouped else note.expected
     stages = (
         Stage.RAW,
         Stage.CITED,
@@ -454,13 +454,26 @@ def test_verified_extra_is_an_error_even_when_uncited(
         Stage.ADMITTED,
         Stage.RECONCILED,
     )
+    traces: tuple[Trace, ...] = (holiday, _change(note, stages, values))
+    if layout == "traced":
+        extra_trace = Trace.collect(
+            key=note.key.model_copy(update={"observable": subject}),
+            expected=(),
+            grounded_gap=note.grounded_gap,
+            readings={
+                r.stage: r.reading.model_copy(update={"value": (fee,) if r.stage in stages else ()})
+                for r in note.rows
+                if r.reading
+            },
+        )
+        traces = (*traces, extra_trace)
     harm = original.initial[0].assessment.model_copy(
-        update={"unsupported": ("minor note",), "unsupported_consequential": consequential}
+        update={"unsupported": (subject,), "unsupported_consequential": consequential}
     )
     row = _reseal(
         emitted.model_copy(
             update={
-                "traces": (holiday, _change(note, stages, values)),
+                "traces": traces,
                 "outputs": original.outputs.model_copy(update={"handoff": emitted.outputs.handoff}),
                 "initial": tuple(
                     v.model_copy(update={"assessment": harm}) for v in original.initial
@@ -472,7 +485,11 @@ def test_verified_extra_is_an_error_even_when_uncited(
     for mark in host.links:
         links.append(mark)
         if mark.observable == "minor note" and mark.stage in stages:
-            links.append(mark.model_copy(update={"position": 3, "quote": fee, "value": fee}))
+            links.append(
+                mark.model_copy(
+                    update={"observable": subject, "position": 3, "quote": fee, "value": fee}
+                )
+            )
     edits = tuple(
         edit.model_copy(update={"before": values, "proposed": values})
         if edit.observable == "minor note"
@@ -480,6 +497,12 @@ def test_verified_extra_is_an_error_even_when_uncited(
         for edit in host.edits
         if edit.observable in FACTS
     )
+    if layout == "traced":
+        edits += tuple(
+            edit.model_copy(update={"observable": subject, "before": (fee,), "proposed": (fee,)})
+            for edit in edits
+            if edit.observable == "minor note"
+        )
     host = host.model_copy(
         update={
             "links": tuple(links),
@@ -491,10 +514,31 @@ def test_verified_extra_is_an_error_even_when_uncited(
         }
     )
 
-    report = study.reconcile((row,), witnesses=(host,))[0]
+    peer = simulated_submission(study.plan.tasks[1 - index], 2 - index)
+    other = observed_witness(study, peer).model_copy(update={"answers": key.answers})
+    return study, row, host, peer, other
+
+
+@pytest.mark.parametrize("index", [0, 1], ids=["compact", "direct"])
+@pytest.mark.parametrize("consequential", [False, True])
+@pytest.mark.parametrize("cited", [False, True])
+@pytest.mark.parametrize("layout", ["grouped", "separate", "traced"])
+def test_verified_extra_is_an_error_even_when_uncited(
+    index: int, layout: str, *, consequential: bool, cited: bool
+) -> None:
+    study, row, host, peer, other = _with_fee(
+        index, layout, consequential=consequential, cited=cited
+    )
+    report = study.reconcile((row, peer), witnesses=(host, other))[0]
     finding = report.findings[index]
+    assert finding.completed
+    assert finding.delivery.grade == host.checked
     score = finding.checkpoints["handoff"]
-    assert finding.delivery.grade == harm
+    diff = report.pairs()[0].difference
+    assert diff["calls"] == -1
+    assert diff["raw.recovered"] == 0
+    assert diff["normalized.recovered"] == 0
+    assert diff["handoff.precision"] == pytest.approx((1 if index == 0 else -1) / 3)
     assert finding.handoff_success is False
     assert (score.precision.hits, score.precision.total) == (2, 3)
     assert (score.evidence.hits, score.evidence.total) == (2, 2 + int(cited))
@@ -514,6 +558,29 @@ def test_verified_extra_is_an_error_even_when_uncited(
     assert unknown.missing == (row.blind_id,)
     assert incomplete.findings[index].completed
     assert incomplete.findings[index].delivery.grade is None
+
+
+@pytest.mark.parametrize("index", [0, 1])
+@pytest.mark.parametrize("layout", ["grouped", "separate", "traced"])
+def test_disputed_occurrence_cannot_change_precision(index: int, layout: str) -> None:
+    study, row, host, peer, other = _with_fee(index, layout, consequential=False, cited=True)
+    first, second = row.initial
+    disputed = _reseal(
+        row.model_copy(
+            update={
+                "initial": (
+                    first,
+                    second.model_copy(update={"assessment": peer.initial[1].assessment}),
+                )
+            }
+        )
+    )
+    witness = host.model_copy(
+        update={"submission": disputed.digest(), "packet": disputed.output_digest}
+    )
+    pending = study.reconcile((disputed, peer), witnesses=(witness, other))[0]
+    assert pending.pairs()[0].difference.get("handoff.precision") is None
+    assert pending.pairs()[0].difference["calls"] == -1
 
 
 @pytest.mark.parametrize("index", [0, 1], ids=["compact", "direct"])
@@ -750,3 +817,57 @@ def test_a_missing_reading_does_not_unverify_the_actual_sends() -> None:
     assert diff["raw.recovered"] is None
     assert diff["calls"] == -1
     assert diff["reviewed.recovered"] == 0
+
+
+@pytest.mark.parametrize("index", [0, 1])
+@pytest.mark.parametrize(
+    ("first", "second", "result"),
+    [
+        ("defer", "no", True),
+        ("deliver", "no", False),
+        ("defer", "yes", False),
+        ("deliver", None, False),
+        (None, "yes", False),
+        ("defer", None, None),
+        (None, "no", None),
+    ],
+)
+def test_failure_survives_an_unrelated_missing_answer(
+    index: int, first: str | None, second: str | None, *, result: bool | None
+) -> None:
+    study = simulated_study(reference=_reference())
+    row = simulated_submission(study.plan.tasks[index], index + 1)
+    host = observed_witness(study, row).model_copy(update={"answers": (first, second)})
+
+    report = study.reconcile((row,), witnesses=(host,))[0]
+    finding = report.findings[index]
+    assert finding.handoff_success is result
+    assert finding.delivery.outcome is result
+    assert (report.direct if index else report.compact).all_successful is result
+
+
+@pytest.mark.parametrize("index", [0, 1])
+@pytest.mark.parametrize("gap", ["traces", "handoff", "both"])
+def test_operational_measurements_survive_unrelated_gaps(index: int, gap: str) -> None:
+    key = _reference()
+    study = simulated_study(reference=key)
+    rows = [simulated_submission(task, i + 1) for i, task in enumerate(study.plan.tasks[:2])]
+    hosts = [observed_witness(study, r).model_copy(update={"answers": key.answers}) for r in rows]
+    if gap != "handoff":
+        rows[index] = _reseal(rows[index].model_copy(update={"traces": ()}))
+        hosts[index] = hosts[index].model_copy(
+            update={"submission": rows[index].digest(), "packet": rows[index].output_digest}
+        )
+    if gap != "traces":
+        hosts[index] = hosts[index].model_copy(update={"handoff_ns": None})
+
+    result = study.reconcile(tuple(rows), witnesses=tuple(hosts))[0]
+    differences = result.pairs()[0].difference
+    assert result.findings[index].completed
+    assert differences["calls"] == -1
+    assert differences["input_tokens"] == 0
+    assert differences["cost_micro_usd"] == 0
+    if gap != "handoff":
+        assert differences["raw.recovered"] is None
+    if gap != "traces":
+        assert "unverified handoff timing" in result.findings[index].limitations

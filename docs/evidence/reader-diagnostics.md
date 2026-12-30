@@ -314,13 +314,15 @@ then normalize rule references. Withhold an ambiguous reference. An
 empty answer has no link. A contrary mark for the same fact at that
 checkpoint leaves the judgment unresolved. Require coverage in both
 directions, including the first response. Every delivered item needs
-a corresponding mark. A verified unsupported assertion with no anchor
-stays in the precision denominator. It contributes no link. With a
-resolvable but irrelevant anchor it contributes one unsupported link.
+a corresponding mark. Count each emitted claim once. For example, a
+third proposal can appear in the same trace as a required claim or have
+its own mark `p3` under the question. Bind it to the actual position,
+kind and quotation. It adds no required meaning. A verified unsupported
+claim stays in the precision denominator. It contributes no link without
+an anchor and one unsupported link with a resolvable but irrelevant anchor.
 Only a separate confirmed consequential judgment adds this veto.
-An absent judgment leaves coverage incomplete. Keep attributable signed harm, including a
-verified omission when a different observable is missing.
-These checks verify presence and identity.
+An absent judgment leaves coverage incomplete. Keep attributable signed
+harm, including a verified omission when a different observable is missing.
 Independent assessors must still judge the semantic mapping, source
 support, missing facts, ambiguity and negative probes. Withhold an
 unrepresentable projection. Recheck the authorized snapshot separately
@@ -421,8 +423,9 @@ native case per assigned ID, including unstarted work. It allows one
 evaluation, one case at a time, with task and evaluator retries disabled.
 Only an opaque ID, delivery state, assessment coverage and approved
 measurements reach the framework. A failed task, missing check, invalid
-identity or failed report blocks evaluation. Inspect the assigned and
-affected IDs on `EvaluationError` and preserve the original ledger.
+identity or failed report blocks evaluation. Check the native table title,
+columns and every typed cell against the approved evidence before export.
+Inspect the affected IDs on `EvaluationError` and preserve the original ledger.
 
 Pass `export=reports.append` to `study.replay` to collect the native
 table as JSON in a private list of strings. Keep each `ProfileReport`
@@ -436,9 +439,11 @@ to equal the frozen scope. A transition requires both endpoints.
 Two equally incomplete sets cannot establish a tie. Confirmed omissions
 remain measurable, even if an unrelated allegation is pending. A
 contradicted failure leaves a gap. A verified failure makes all-trial
-success false even alongside unknown work. Without a failure, missing
-required evidence leaves success unknown. Only a full set of successful
-assignments makes it true.
+success false even alongside unknown work. For example, a wrong consumer
+answer remains wrong when the next answer is absent. Otherwise an
+unanswered requirement leaves success unknown. A missing semantic trace
+or handoff timestamp leaves independently verified calls, usage and costs
+intact. Compare partial sends separately from full completion.
 
 - Inspect `findings` for each trial, its limitations, raw checkpoint
   numerators and denominators, measured resources, review fixes and
