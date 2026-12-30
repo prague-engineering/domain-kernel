@@ -9,7 +9,6 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import domain_kernel as dk
-from development.public_api import document_ledger as ledger
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -43,6 +42,9 @@ class TextParser:
 
 def office_input(*, inputs: Path, excel: bool, revised: bool = False) -> dk.Excel | dk.Word:
     """Replace the marked amount without changing the address or the Office profile."""
+    # Detached adapter tests use TextParser without the checkout's Office fixtures.
+    from development.public_api import document_ledger as ledger  # noqa: PLC0415
+
     if excel:
         rows = (*ledger.ROWS[:2], ("B", "€480"), ledger.ROWS[3]) if revised else ledger.ROWS
         _ = (inputs / "orders.xlsx").write_bytes(ledger.order_xlsx(rows=rows))

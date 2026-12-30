@@ -91,7 +91,14 @@ def s3_api(*, s3_config: S3Reader) -> Generator[S3Client]:
         yield client
 
 
-@pytest.mark.parametrize("maximum", [_LIMITS.max_source_bytes, len(_CONTENT), sys.maxsize])
+@pytest.mark.parametrize(
+    "maximum",
+    [
+        pytest.param(_LIMITS.max_source_bytes, id="configured"),
+        pytest.param(len(_CONTENT), id="exact-size"),
+        pytest.param(sys.maxsize, id="platform-maximum"),
+    ],
+)
 async def test_s3_pages_and_reads_the_inspected_version(
     *, s3_api: S3Client, s3_config: S3Reader, maximum: int
 ) -> None:
