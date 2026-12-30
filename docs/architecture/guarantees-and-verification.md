@@ -432,8 +432,10 @@ An unknown representation has no approved mapping. Obtain blinded judgments
 and independent adjudication, issue a revised rubric and call `rescore` with
 the complete affected roster. The host owns roster completeness and arm identity.
 This SDK operation neither runs readers nor manages protected datasets.
-The historical [procurement study](../../benchmarks/procurement_score.py)
-keeps its own version and zero-denominator convention.
+The [historical procurement results](../evidence/dk1-017-scoring.md#historical-conventions)
+retain their original zero-denominator convention. The current
+[diagnostic suite](../evidence/reader-diagnostics.md#reconcile-the-technical-comparison)
+uses Pydantic Evals over saved records. Its SDK counts retain empty denominators.
 
 ### Evidence of implementation
 

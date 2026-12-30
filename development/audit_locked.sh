@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Issue #95 approval covers PR #170 and its first confirmed merge run only.
+# Issue #85 approval covers the discovery execution limits PR and its first confirmed merge run only.
 # Local audits, tags, schedules, dispatches and all other changes stay strict.
 set -euo pipefail
 
@@ -16,7 +16,7 @@ if approved_scope && today=$(date -u +%F) && [[ "$today" =~ ^[0-9]{4}-[0-9]{2}-[
      jq -e --arg id "$advisory" '.id == $id and .withdrawn == null and
        .modified == "2026-12-22T00:45:13.627279936Z" and
        [.affected[].ranges[].events[]] == [{"introduced":"0"},{"last_affected":"13.0.0"}]' > /dev/null; then
-  echo "::notice::PR #170 accepts $advisory only for Pillow 13.0.0 until a fix, newer release or 2027-01-07 UTC."
+  echo "::notice::Issue #85 accepts $advisory only for Pillow 13.0.0 until a fix, newer release or 2027-01-07 UTC."
   uv audit --locked --ignore-until-fixed "$advisory"
   echo "pillow=$advisory" >> "$GITHUB_OUTPUT"
 else

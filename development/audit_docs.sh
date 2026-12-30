@@ -19,7 +19,6 @@ reviewed_inputs() {
 e6ad3d36fcef5ef473e55a25b5ef58ba4f6aa517072ab878538a3b43a19716b3  package.json
 f6ba4236508cf0ed21602a3b1f4a6674ccc2b6fd6eeef0cad9b3e5ef198ea3d6  apps/docs/package.json
 af3d5a3125d5a64084488aa130df256521828c44baa9ad34103689494857f390  pnpm-workspace.yaml
-0f8f31a759a7e84e2fc2f9b03b543d88d652fba6639b59f1b29ec55fad93ffd9  pyproject.toml
 HASHES
 }
 
@@ -50,7 +49,7 @@ if now=$(date -u +%s) && [[ "$now" =~ ^[0-9]{10}$ && "$now" < 1798838953 ]] &&
        [.affected[].package | [.ecosystem, .name]] == [["npm","minimatch"]] and
        [.affected[].ranges[]] == [{"type":"SEMVER","events":[{"introduced":"11.0.0"},{"fixed":"11.0.25"}]}])
      ' > /dev/null; then
-  echo "::notice::PR #170 accepts $advisory only for docs minimatch 11.0.10 until 2027-01-01 21:29:13 UTC."
+  echo "::notice::Issue #85 accepts $advisory only for docs minimatch 11.0.10 until 2027-01-01 21:29:13 UTC."
 else
   exit "$status"
 fi

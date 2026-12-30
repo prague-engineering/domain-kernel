@@ -5,27 +5,21 @@ from __future__ import annotations
 import re
 from collections import Counter
 from hashlib import sha256
-from random import Random
 from secrets import token_hex
-from statistics import mean
 from typing import TYPE_CHECKING, Literal
 from urllib.parse import quote
 
-from benchmarks.procurement_data import STRATA, Record
+from benchmarks.procurement_data import Record
 
 if TYPE_CHECKING:
     from rdflib import Graph
 
-    from benchmarks.procurement_data import Corpus, Fixture, KeySet, PacketKey
+    from benchmarks.procurement_data import Corpus, Fixture, PacketKey
 
 type Verdict = Literal["match", "extension", "duplicate", "case_specific", "unsupported"]
 type Relation = Literal["equivalent", "narrower", "broader", "related"]
 type Arm = Literal["open", "late", "guided", "direct", "default-cap", "external"]
 ARMS: tuple[Arm, ...] = ("open", "late", "guided", "direct")
-MIN_PRECISION = 0.90
-MIN_RECALL = 0.80
-MIN_SEEDED_COVERAGE = 0.80
-MIN_BOOTSTRAP_GROUPS = 2
 NO_OPTIONAL_TARGETS: frozenset[str] = frozenset()
 
 
@@ -195,6 +189,15 @@ class Grade(Record):
     lost_critical_condition: bool = False
     reason: str = ""
 
+    @property
+    def credited(self) -> bool:
+        """A missing critical condition or unsupported bound invalidates the proposal."""
+        return (
+            self.verdict in ("match", "extension")
+            and not self.unsupported_bound
+            and not self.lost_critical_condition
+        )
+
 
 class MappingGrade(Record):
     """Judge the relation that the system actually suggested."""
@@ -231,6 +234,28 @@ class Review(Record):
     clarifications: tuple[ClarificationGrade, ...] = ()
     corrections: tuple[str, ...] = ()
 
+    def verify_proposals(
+        self,
+        *,
+        proposals: set[str],
+        required: set[str],
+        optional: frozenset[str] = NO_OPTIONAL_TARGETS,
+    ) -> None:
+        """Check the signed one-to-one assignment, including keyed optional extensions."""
+        if len(proposals) != len(self.grades) or {g.proposal for g in self.grades} != proposals:
+            raise ValueError("Every issued proposal needs exactly one judgment.")
+        claimed: set[str] = set()
+        for grade in self.grades:
+            if grade.verdict == "match" or (
+                grade.verdict == "extension" and grade.target is not None
+            ):
+                allowed = required if grade.verdict == "match" else optional
+                if grade.target is None or grade.target not in allowed or grade.target in claimed:
+                    raise ValueError("Use one-to-one matches to keyed observable meanings.")
+                claimed.add(grade.target)
+            elif grade.target is not None:
+                raise ValueError("Only observed meanings can be assigned targets.")
+
 
 class Judgment(Record):
     """Retain two primary judgments and a third resolution when they differ."""
@@ -245,40 +270,6 @@ class Judgments(Record):
     """Signed review file keyed by blind output identifiers."""
 
     packets: tuple[Judgment, ...]
-
-
-def tally(
-    *,
-    review: Review,
-    proposals: set[str],
-    required: set[str],
-    optional: frozenset[str] = NO_OPTIONAL_TARGETS,
-) -> Counter[str]:
-    """Apply one-to-one observable credit and keep both denominators."""
-    rows = {item.proposal: item for item in review.grades}
-    if len(rows) != len(review.grades) or rows.keys() != proposals:
-        raise ValueError("Every issued proposal needs exactly one judgment.")
-    claimed = set[str]()
-    counts: Counter[str] = Counter(proposals=len(proposals), required=len(required))
-    for item in rows.values():
-        if item.verdict == "match" or (item.verdict == "extension" and item.target is not None):
-            allowed = required if item.verdict == "match" else optional
-            if item.target is None or item.target not in allowed or item.target in claimed:
-                raise ValueError("Use one-to-one matches to keyed observable meanings.")
-            claimed.add(item.target)
-        elif item.target is not None:
-            raise ValueError("Only observed meanings can be assigned targets.")
-        counts[item.verdict] += 1
-        credited = (
-            item.verdict in ("match", "extension")
-            and not item.unsupported_bound
-            and not item.lost_critical_condition
-        )
-        counts["correct"] += int(credited)
-        counts["recovered"] += int(credited and item.verdict == "match")
-        counts["unsupported_bounds"] += int(item.unsupported_bound)
-        counts["lost_conditions"] += int(item.lost_critical_condition)
-    return counts
 
 
 def digest(*, blind: Blind) -> str:
@@ -470,19 +461,6 @@ def _seed_targets(key: PacketKey) -> set[str]:
     return {m.target for m in key.mappings if m.seeded and m.target in observable}
 
 
-def _verify_review_evidence(*, review: Review, blind: Blind, key: PacketKey) -> None:
-    proposals = {p.id: p for p in blind.proposals}
-    targets = {target.id: target for target in key.targets}
-    for grade in review.grades:
-        if grade.verdict not in ("match", "extension"):
-            continue
-        proposal = proposals[grade.proposal]
-        if not proposal.evidence:
-            raise ValueError("Credit requires at least one reopenable source witness.")
-        if grade.target is not None and targets[grade.target].kind != proposal.kind:
-            raise ValueError("Match the kind of the observable schema meaning.")
-
-
 def _mapping_counts(*, outcome: Outcome, key: PacketKey, review: Review) -> Counter[str]:
     result: Counter[str] = Counter()
     required = {target.id for target in key.targets if target.disposition == "required"}
@@ -562,13 +540,14 @@ def _clarification_counts(*, blind: Blind, review: Review, expected: set[str]) -
     return counts
 
 
-def _measure_outcome(
+def review_counts(
     *,
     outcome: Outcome,
     key: PacketKey,
     judgment: Judgment,
     local_judgment: Judgment | None = None,
-) -> Counter[str]:
+) -> tuple[Counter[str], Review]:
+    """Keep graph, clarification and mapping checks independent of semantic credit."""
     proposed = {p.id for p in outcome.blind.proposals}
     required = {target.id for target in key.targets if target.disposition == "required"}
     optional = frozenset(t.id for t in key.targets if t.disposition == "optional")
@@ -577,7 +556,7 @@ def _measure_outcome(
     # Check the two input reviews as well as the resolved review.
     local = local_judgment or judgment
     for row in (local.first, local.second):
-        _ = tally(review=row, proposals=proposed, required=required, optional=optional)
+        row.verify_proposals(proposals=proposed, required=required, optional=optional)
         _ = _clarification_counts(blind=outcome.blind, review=row, expected=expected_clarifications)
     first_grades = {g.proposal: (g.verdict, g.target) for g in local.first.grades}
     second_grades = {g.proposal: (g.verdict, g.target) for g in local.second.grades}
@@ -589,8 +568,18 @@ def _measure_outcome(
         if mapping_review.grades or mapping_review.checks or mapping_review.clarifications:
             raise ValueError("The late view reviews mapping suggestions on the shared local draft.")
         review = review.model_copy(update={"mappings": mapping_review.mappings})
-    result.update(tally(review=review, proposals=proposed, required=required, optional=optional))
-    _verify_review_evidence(review=review, blind=outcome.blind, key=key)
+    review.verify_proposals(proposals=proposed, required=required, optional=optional)
+    # Retain votes as votes. Only the bound SDK report supplies semantic credit.
+    result.update(g.verdict for g in review.grades)
+    result.update(
+        {
+            "proposals": len(proposed),
+            "required": len(required),
+            "unsupported_bounds": sum(g.unsupported_bound for g in review.grades),
+            "lost_conditions": sum(g.lost_critical_condition for g in review.grades),
+        }
+    )
+
     result.update(_mapping_counts(outcome=outcome, key=key, review=review))
     result.update(
         _clarification_counts(blind=outcome.blind, review=review, expected=expected_clarifications)
@@ -614,240 +603,4 @@ def _measure_outcome(
         if f.critical
     }
     result["critical_failed"] = sum(not checked[family] for family in critical)
-    return result
-
-
-def metrics(*, counts: Counter[str]) -> dict[str, float]:
-    """Compute bounded micro precision, recall, and F1 from explicit counts."""
-    precision = counts["correct"] / counts["proposals"] if counts["proposals"] else 0.0
-    recall = counts["recovered"] / counts["required"] if counts["required"] else 0.0
-    return {
-        "precision": precision,
-        "recall": recall,
-        "f1": 2 * precision * recall / (precision + recall) if precision + recall else 0.0,
-    }
-
-
-def _decision_metrics(*, counts: Counter[str]) -> dict[str, object]:
-    emitted, expected, matched, extensions = (
-        counts[name]
-        for name in (
-            "emitted_clarifications",
-            "expected_clarifications",
-            "clarification_match",
-            "clarification_extension",
-        )
-    )
-    clarity = Counter(
-        correct=matched + extensions, proposals=emitted, recovered=matched, required=expected
-    )
-    scores = metrics(counts=clarity)
-    return {
-        "clarifications": {
-            "emitted": emitted,
-            "expected": expected,
-            "matched": matched,
-            "extensions": extensions,
-            "missed": expected - matched,
-            "unnecessary": counts["clarification_unnecessary"],
-            "duplicates": counts["clarification_duplicate"],
-            "precision": scores["precision"] if emitted else None,
-            "recall": scores["recall"] if expected else None,
-            "f1": scores["f1"] if expected else None,
-        },
-        "joint": metrics(counts=counts + clarity),
-    }
-
-
-def _paired(
-    *, left: dict[str, Counter[str]], right: dict[str, Counter[str]], strata: dict[str, str]
-) -> dict[str, float] | None:
-    if left.keys() != right.keys() or not left:
-        return None
-    rng = Random(42)  # noqa: S311 -- Reproducible paired bootstrap.
-    pools = [sorted(p for p in left if strata[p] == stratum) for stratum in STRATA]
-    if any(len(pool) < MIN_BOOTSTRAP_GROUPS for pool in pools):
-        return None
-
-    def difference(ids: list[str]) -> float:
-        totals = (sum((rows[p] for p in ids), Counter[str]()) for rows in (left, right))
-        one, two = (metrics(counts=total)["f1"] for total in totals)
-        return two - one
-
-    draws = sorted(
-        difference([p for pool in pools for p in rng.choices(pool, k=len(pool))])
-        for _ in range(2_000)
-    )
-    return {"delta_f1": difference(sorted(left)), "lower95": draws[50], "upper95": draws[1949]}
-
-
-def _campaign_outputs(
-    *, campaign: Campaign, judgments: Judgments, packet_ids: set[str], arms: tuple[Arm, ...]
-) -> tuple[dict[tuple[str, Arm], Outcome], dict[str, Judgment]]:
-    cases: dict[tuple[str, Arm], Outcome] = {(o.packet, o.arm): o for o in campaign.outcomes}
-    reviews = {item.blind_id: item for item in judgments.packets}
-    blind_ids = {row.blind.id for row in cases.values()}
-    if (
-        len(cases) != len(campaign.outcomes)
-        or len(blind_ids) != len(cases)
-        or len(reviews) != len(judgments.packets)
-        or not reviews.keys() <= blind_ids
-        or any(p not in packet_ids or arm not in arms for p, arm in cases)
-    ):
-        raise ValueError("Use distinct, expected run outcomes and original blind review IDs.")
-    for (packet, arm), outcome in cases.items():
-        if outcome.local_sha256 != digest(blind=outcome.blind):
-            raise ValueError("Saved proposal contents differ from their run digest.")
-        if (
-            arm == "late"
-            and (open_outcome := cases.get((packet, "open"))) is not None
-            and open_outcome.local_sha256 != outcome.local_sha256
-        ):
-            raise ValueError("Late mapping must use the identical frozen draft.")
-    return cases, reviews
-
-
-def scorecard(
-    *, corpus: Corpus, keys: KeySet, campaign: Campaign, judgments: Judgments
-) -> dict[str, object]:
-    """Grade saved outputs and preserve missing work and independent-review status."""
-    packets = {p.id: p for p in corpus.packets if p.split == campaign.split}
-    keys_by_packet = {k.packet: k for k in keys.packets}
-    expected_arms: tuple[Arm, ...] = ARMS
-    if campaign.protocol == "external":
-        expected_arms = ("external",)
-    elif campaign.split == "development":
-        expected_arms = (*ARMS, "default-cap")
-    cases, reviews = _campaign_outputs(
-        campaign=campaign, judgments=judgments, packet_ids=set(packets), arms=expected_arms
-    )
-
-    results: dict[str, dict[str, object]] = {}
-    graded_by_arm: dict[str, dict[str, Counter[str]]] = {}
-    readiness: dict[str, bool] = {}
-    for arm in expected_arms:
-        totals: Counter[str] = Counter()
-        breakdown: dict[str, Counter[str]] = {}
-        measured: dict[str, Counter[str]] = {}
-        pending: list[str] = []
-        missing: list[str] = []
-        saved = [outcome for (_, mode), outcome in cases.items() if mode == arm]
-        for p in packets.values():
-            key = keys_by_packet[p.id]
-            outcome = cases.get((p.id, arm))
-            original = cases.get((p.id, "open")) if arm == "late" else None
-            shared = reviews.get(original.blind.id) if original is not None else None
-            if outcome is None:
-                missing.append(p.id)
-            elif (review := reviews.get(outcome.blind.id)) is not None and (
-                arm != "late" or shared is not None
-            ):
-                measured[p.id] = _measure_outcome(
-                    outcome=outcome, key=key, judgment=review, local_judgment=shared
-                )
-            else:
-                pending.append(outcome.blind.id)
-            counts = measured.get(
-                p.id,
-                Counter(
-                    required=sum(t.disposition == "required" for t in key.targets),
-                    expected_clarifications=sum(
-                        t.disposition == "clarification" for t in key.targets
-                    ),
-                ),
-            )
-            totals.update(counts)
-            for group in (
-                f"stratum/{p.stratum}",
-                *(f"format/{x}" for x in sorted({s.format for s in p.sources})),
-            ):
-                breakdown.setdefault(group, Counter()).update(counts)
-        quality = metrics(counts=totals)
-        graded_by_arm[arm] = measured
-        seeded = (
-            totals["seeded_found"] / totals["seeded_required"] if totals["seeded_required"] else 0.0
-        )
-        ready = not pending and not missing and totals["complete"] == len(packets)
-        readiness[arm] = (
-            ready
-            and (
-                arm == "late"
-                or (quality["precision"] >= MIN_PRECISION and quality["recall"] >= MIN_RECALL)
-            )
-            and not any(
-                totals[k]
-                for k in (
-                    "unsupported_bounds",
-                    "lost_conditions",
-                    "false_equivalence",
-                    "critical_failed",
-                )
-            )
-            and (arm not in ("late", "guided") or seeded >= MIN_SEEDED_COVERAGE)
-        )
-        results[arm] = {
-            "counts": dict(totals),
-            **quality,
-            **_decision_metrics(counts=totals),
-            "by_stratum_and_format": {
-                k: {**v, **metrics(counts=v), **_decision_metrics(counts=v)}
-                for k, v in breakdown.items()
-            },
-            "packet_macro": {
-                k: mean(metrics(counts=x)[k] for x in measured.values()) for k in quality
-            }
-            if measured
-            else {},
-            "seeded_coverage": seeded,
-            "pending_blind_reviews": pending,
-            "missing_packets": missing,
-            "incomplete_packets": [x.packet for x in saved if not x.complete],
-            "status_counts": dict(Counter(x.status for x in saved)),
-            "failure_counts": dict(Counter(failure for x in saved for failure in x.failures)),
-            "gates_passed": readiness[arm],
-        }
-        if arm != "external":
-            results[arm] |= _operational_metrics(outcomes=saved)
-    acceptance_arms = (
-        ("external",) if campaign.protocol == "external" else ("open", "late", "guided")
-    )
-    return {
-        "split": campaign.split,
-        "protocol": campaign.protocol,
-        "acceptance": (
-            "development"
-            if campaign.split == "development"
-            else "pending"
-            if any(
-                (outcome := cases.get((packet, arm))) is None or outcome.blind.id not in reviews
-                for packet in packets
-                for arm in expected_arms
-            )
-            else "pass"
-            if all(readiness[arm] for arm in acceptance_arms)
-            else "fail"
-        ),
-        "arms": results,
-        "paired_open_vs_direct": _paired(
-            left=graded_by_arm.get("open", {}),
-            right=graded_by_arm.get("direct", {}),
-            strata={p.id: p.stratum for p in packets.values()},
-        ),
-        "paired_open_vs_guided": _paired(
-            left=graded_by_arm.get("open", {}),
-            right=graded_by_arm.get("guided", {}),
-            strata={p.id: p.stratum for p in packets.values()},
-        ),
-    }
-
-
-def _operational_metrics(*, outcomes: list[Outcome]) -> dict[str, float | int]:
-    return {
-        "latency_seconds": sum(x.latency_seconds for x in outcomes),
-        "provider_seconds": sum(x.provider_seconds for x in outcomes),
-        "input_tokens": sum(x.input_tokens for x in outcomes),
-        "output_tokens": sum(x.output_tokens for x in outcomes),
-        "retries": sum(x.retries for x in outcomes),
-        "cost_usd": sum(x.cost_usd for x in outcomes if x.cost_usd is not None),
-        "unpriced_outcomes": sum(x.cost_usd is None for x in outcomes),
-    }
+    return result, review

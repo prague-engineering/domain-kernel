@@ -5,15 +5,19 @@ from datetime import date
 from pathlib import Path
 
 import pytest
-from pydantic import TypeAdapter
+from pydantic_evals.reporting import TableResult
 
-from benchmarks.procurement import MeteredLuna
+from benchmarks.diagnostics.metrics import procurement_credit
+from benchmarks.evaluation import EvaluationError
+from benchmarks.procurement import MeteredLuna, evaluate_procurement
 from benchmarks.procurement_data import (
     Corpus,
+    EvidenceKey,
     Fixture,
     KeySet,
     Packet,
     PacketKey,
+    Question,
     Slot,
     Source,
     Target,
@@ -39,10 +43,8 @@ from benchmarks.procurement_score import (
     SubmittedPacket,
     digest,
     fixture_passes,
-    scorecard,
     select_review,
     submission_campaign,
-    tally,
 )
 from domain_kernel import LangGraphDiscoveryGateway, LiteLLMGateway
 from tests.support.inference import fixture_gateway
@@ -82,39 +84,35 @@ def test_grade_keeps_valid_extensions_and_counts_unrecovered_targets() -> None:
     )
     required = {"required-1", "required-2"}
     proposals = {"p1", "p2", "p3"}
-    measured = tally(review=review, proposals=proposals, required=required)
-    assert measured["correct"] == measured["required"] == len(required)
-    assert measured["recovered"] == 1
-    assert measured["proposals"] == len(proposals)
+    review.verify_proposals(proposals=proposals, required=required)
+    assert [g.credited for g in review.grades] == [True, True, False]
+    assert required - {g.target for g in review.grades} == {"required-2"}
+    match = review.grades[0]
+    assert not match.model_copy(update={"unsupported_bound": True}).credited
+    assert not match.model_copy(update={"lost_critical_condition": True}).credited
 
 
 def test_grade_rejects_multi_credit() -> None:
+    review = Review(
+        reviewer="reviewer-a",
+        grades=(
+            Grade(proposal="p1", verdict="match", target="required-1"),
+            Grade(proposal="p2", verdict="match", target="required-1"),
+        ),
+    )
     with pytest.raises(ValueError, match="one-to-one"):
-        _ = tally(
-            review=Review(
-                reviewer="reviewer-a",
-                grades=(
-                    Grade(proposal="p1", verdict="match", target="required-1"),
-                    Grade(proposal="p2", verdict="match", target="required-1"),
-                ),
-            ),
-            proposals={"p1", "p2"},
-            required={"required-1"},
-        )
+        review.verify_proposals(proposals={"p1", "p2"}, required={"required-1"})
 
 
 def test_keyed_optional_extension_earns_precision_credit_only() -> None:
-    counts = tally(
-        review=Review(
-            reviewer="reviewer-a",
-            grades=(Grade(proposal="extra", verdict="extension", target="optional-meaning"),),
-        ),
-        proposals={"extra"},
-        required={"required-meaning"},
-        optional=frozenset({"optional-meaning"}),
+    grade = Grade(proposal="extra", verdict="extension", target="optional-meaning")
+    review = Review(reviewer="reviewer-a", grades=(grade,))
+    required = {"required-meaning"}
+    review.verify_proposals(
+        proposals={"extra"}, required=required, optional=frozenset({"optional-meaning"})
     )
-    assert counts["correct"] == 1
-    assert counts["recovered"] == 0
+    assert grade.credited
+    assert grade.target not in required
 
 
 def test_offline_cli_has_no_network_requirement(tmp_path: Path) -> None:
@@ -222,9 +220,19 @@ def _award_packet() -> Packet:
     )
 
 
+def _reviewed_counts(table: TableResult) -> dict[str, float]:
+    (reviewed,) = (row for row in table.rows if row[2] is True)
+    assert reviewed[1] == "complete"
+    return {
+        k: v
+        for k, v in zip(table.columns[3:], reviewed[3:], strict=True)
+        if isinstance(v, (int, float))
+    }
+
+
 def _clarification_score(
     *, blind: Blind, review: Review, expected: tuple[str, ...]
-) -> dict[str, object]:
+) -> dict[str, float]:
     packet = _award_packet()
     key = PacketKey(
         packet=packet.id,
@@ -248,7 +256,7 @@ def _clarification_score(
         local_sha256=digest(blind=blind),
         latency_seconds=1.0,
     )
-    report = scorecard(
+    report = evaluate_procurement(
         corpus=Corpus(packets=(packet,)),
         keys=KeySet(corpus_sha256="public", packets=(key,)),
         campaign=Campaign(
@@ -264,8 +272,10 @@ def _clarification_score(
             )
         ),
     )
-    arms = TypeAdapter(dict[str, dict[str, object]]).validate_python(report["arms"])
-    return arms["direct"]
+    arms = ("open", "late", "guided", "direct", "default-cap")
+    assert len(report.rows) == len(arms)
+    assert sum(row[1] == "absent" for row in report.rows) == len(arms) - 1
+    return _reviewed_counts(report)
 
 
 def test_clarification_score_penalizes_unnecessary_and_duplicate_questions() -> None:
@@ -287,26 +297,18 @@ def test_clarification_score_penalizes_unnecessary_and_duplicate_questions() -> 
         ),
     )
     score = _clarification_score(blind=blind, review=review, expected=("closure", "authority"))
-    assert score["precision"] == 0.0
-    assert score["clarifications"] == {
-        "emitted": 3,
-        "matched": 1,
-        "extensions": 0,
-        "unnecessary": 1,
-        "duplicates": 1,
-        "expected": 2,
-        "missed": 1,
-        "precision": 1 / 3,
-        "recall": 0.5,
-        "f1": 0.4,
-    }
-    assert score["joint"] == {"precision": 1 / 3, "recall": 0.5, "f1": 0.4}
+    assert score["proposals"] == 0
+    assert score["emitted_clarifications"] == len(blind.clarifications)
+    assert score["expected_clarifications"] == len(("closure", "authority"))
+    assert score["clarification_match"] == 1
+    assert score["clarification_duplicate"] == 1
+    assert score["clarification_unnecessary"] == 1
 
 
 def test_missing_clarification_judgment_cannot_hide_an_extra_question() -> None:
     blind = Blind(id="case", clarifications=("Who is the buyer?",))
     review = Review(reviewer="a", grades=())
-    with pytest.raises(ValueError, match="Every emitted clarification"):
+    with pytest.raises(EvaluationError, match="task failed"):
         _ = _clarification_score(blind=blind, review=review, expected=())
 
 
@@ -322,6 +324,13 @@ def test_external_graph_without_review_can_be_scored_on_the_same_key() -> None:
                 kind="concept",
                 meaning="The reported outcome of a lot",
                 disposition="required",
+                evidence=(
+                    EvidenceKey(
+                        source="notice",
+                        locator="page 1",
+                        quote="The evening service lot closed without award.",
+                    ),
+                ),
             ),
             Target(
                 id="closure",
@@ -363,7 +372,7 @@ def test_external_graph_without_review_can_be_scored_on_the_same_key() -> None:
             Grade(proposal="a2", verdict="unsupported"),
         ),
     )
-    report = scorecard(
+    report = evaluate_procurement(
         corpus=corpus,
         keys=KeySet(corpus_sha256="public", packets=(key,)),
         campaign=campaign,
@@ -377,16 +386,12 @@ def test_external_graph_without_review_can_be_scored_on_the_same_key() -> None:
             )
         ),
     )
-    arms = TypeAdapter(dict[str, dict[str, object]]).validate_python(report["arms"])
-    assert set(arms) == {"external"}
-    score = arms["external"]
-    half_credit = 0.5
-    assert score["missing_packets"] == []
-    assert score["precision"] == half_credit
-    assert score["recall"] == 1.0
-    assert score["joint"] == {"precision": half_credit, "recall": half_credit, "f1": half_credit}
-    clarifications = TypeAdapter(dict[str, object]).validate_python(score["clarifications"])
-    assert clarifications["missed"] == 1
+    assert len(report.rows) == 1
+    score = _reviewed_counts(report)
+    assert score["required"] == score["recovered"] == score["correct"] == 1
+    assert score["proposals"] == len(view.proposals)
+    assert score["expected_clarifications"] == 1
+    assert score["emitted_clarifications"] == 0
 
 
 @pytest.mark.parametrize(("bound", "passes"), [(1, True), (0, False)])
@@ -448,3 +453,225 @@ def test_data_fixture_checks_the_bound_in_the_proposed_rule(*, bound: int, passe
         )
         == passes
     )
+
+
+@pytest.mark.parametrize(("anchor", "hits"), [("A1", 2), ("A2", 1), ("unmapped", None)])
+def test_procurement_requires_independent_evidence_for_each_occurrence(
+    anchor: str, hits: int | None
+) -> None:
+    examples = (("lot", "No award", "A1"), ("reason", "Reason unknown", "A2"))
+    packet = _award_packet().model_copy(
+        update={"questions": tuple(Question(id=name, text=name) for name, _, _ in examples)}
+    )
+    targets = tuple(
+        Target(
+            id=name,
+            question=name,
+            kind="concept",
+            meaning=value,
+            disposition="required",
+            evidence=()
+            if anchor == "unmapped"
+            else (EvidenceKey(source="notice", locator=cell, quote=value),),
+        )
+        for name, value, cell in examples
+    )
+    citations = tuple(
+        Anchor(
+            source="notice",
+            revision="sha256:" + packet.sources[0].sha256,
+            locator=cell,
+            quote=value,
+        )
+        for _, value, cell in examples
+    )
+    proposals = tuple(
+        Proposal(
+            id=f"p{i}",
+            title=name,
+            kind="concept",
+            meaning=value,
+            evidence=(citations[1 if anchor == "A2" else i],),
+        )
+        for i, (name, value, _) in enumerate(examples)
+    )
+    corpus = Corpus(packets=(packet,))
+    campaign = submission_campaign(
+        submission=Submission(
+            corpus_sha256="public",
+            split="development",
+            packets=(SubmittedPacket(packet=packet.id, proposals=proposals),),
+        ),
+        corpus=corpus,
+        keys_sha256="key",
+    )
+    review = Review(
+        reviewer="first",
+        grades=tuple(Grade(proposal=p.id, verdict="match", target=p.title) for p in proposals),
+    )
+
+    result = evaluate_procurement(
+        corpus=corpus,
+        keys=KeySet(
+            corpus_sha256="public", packets=(PacketKey(packet=packet.id, targets=targets),)
+        ),
+        campaign=campaign,
+        judgments=Judgments(
+            packets=(
+                Judgment(
+                    blind_id=campaign.outcomes[0].blind.id,
+                    first=review,
+                    second=review.model_copy(update={"reviewer": "other"}),
+                ),
+            )
+        ),
+    )
+    measures = _reviewed_counts(result)
+    assert measures.get("correct") == hits
+    assert measures.get("recovered") == hits
+    assert measures.get("supported_links") == hits
+    if hits is None:
+        assert measures["unmapped.missing_evidence"] == len(targets)
+
+
+@pytest.mark.parametrize("variation", ["unused", "missing", "extension", "keyed", "unsupported"])
+def test_optional_procurement_evidence_is_local_to_its_occurrence(variation: str) -> None:
+    packet = _award_packet()
+    examples = ("Lot closed", "Insufficient bids", "Three bidders")
+    targets: list[Target] = []
+    proposals: list[Proposal] = []
+    grades: list[Grade] = []
+    for i, value in enumerate(examples, 1):
+        extra = i == len(examples)
+        name = f"t{i}"
+        key = EvidenceKey(source="notice", locator=f"A{i}", quote=value)
+        if not extra or variation not in ("extension", "unsupported"):
+            targets.append(
+                Target(
+                    id=name,
+                    question="award",
+                    kind="concept",
+                    meaning=value,
+                    disposition="optional" if extra else "required",
+                    evidence=() if extra and variation != "keyed" else (key,),
+                )
+            )
+        if extra and variation == "unused":
+            continue
+        anchor = Anchor(
+            source=key.source,
+            revision="sha256:" + packet.sources[0].sha256,
+            locator=key.locator,
+            quote=value,
+        )
+        proposal = Proposal(
+            id=f"private-item-{i}",
+            title=name,
+            kind="concept",
+            meaning=value,
+            evidence=() if extra and variation == "unsupported" else (anchor,),
+        )
+        proposals.append(proposal)
+        grades.append(
+            Grade(
+                proposal=proposal.id,
+                target=None if extra and variation in ("extension", "unsupported") else name,
+                verdict="match"
+                if not extra
+                else "unsupported"
+                if variation == "unsupported"
+                else "extension",
+            )
+        )
+    scores = procurement_credit(
+        packet=packet,
+        key=PacketKey(packet=packet.id, targets=tuple(targets)),
+        review=Review(reviewer="first", grades=tuple(grades)),
+        blind=Blind(id="award", proposals=tuple(proposals)),
+    )
+    assert scores.get("recovered") == len(examples) - 1
+    assert "private-item-" not in str(scores)
+    assert scores["links"] == (2 if variation in ("unused", "unsupported") else 3)
+    if variation in ("missing", "extension"):
+        assert "correct" not in scores
+        assert "supported_links" not in scores
+        reason = "missing_evidence" if variation == "missing" else "extension"
+        assert scores[f"unmapped.{reason}.p3"] == 1
+    else:
+        expected = 3 if variation == "keyed" else 2
+        assert scores["correct"] == scores["supported_links"] == expected
+        if variation == "unsupported":
+            assert scores["unsupported.p3"] == 1
+
+
+@pytest.mark.parametrize("mapped", [True, False])
+def test_proposal_and_optional_relationship_ids_are_independent(*, mapped: bool) -> None:
+    packet = _award_packet()
+    targets: list[Target] = []
+    proposals: list[Proposal] = []
+    grades: list[Grade] = []
+    for i, (name, value) in enumerate((("lot", "Lot closed"), ("reason", "Insufficient bids"))):
+        key = EvidenceKey(source="notice", locator=f"row {i}", quote=value)
+        targets.append(
+            Target(
+                id=name,
+                question="results",
+                kind="concept",
+                meaning=value,
+                disposition="required",
+                evidence=(key,),
+            )
+        )
+        proposal = Proposal(
+            id=f"issued-{i}",
+            title=f"label-{i}",
+            kind="concept",
+            meaning=value if mapped or i else "Unkeyed description",
+            evidence=(
+                Anchor(
+                    source=key.source,
+                    revision="sha256:" + packet.sources[0].sha256,
+                    locator=key.locator,
+                    quote=value,
+                ),
+            ),
+        )
+        proposals.append(proposal)
+        grades.append(Grade(proposal=proposal.id, target=name, verdict="match"))
+    targets.append(
+        Target(
+            id="count",
+            question="results",
+            kind="concept",
+            meaning="Three bidders",
+            disposition="optional",
+            evidence=(),
+        )
+    )
+    for name in ("lot-count", "issued-0", "lot-count"):
+        relation = Target(
+            id=name,
+            question="results",
+            kind="relationship",
+            roles=("lot", "count"),
+            meaning="Lot has three bidders",
+            disposition="optional",
+            evidence=(
+                EvidenceKey(source="notice", locator="row 3", quote="Lot has three bidders"),
+            ),
+        )
+        counts = procurement_credit(
+            packet=packet,
+            key=PacketKey(packet=packet.id, targets=(*targets, relation)),
+            review=Review(reviewer="first", grades=tuple(grades)),
+            blind=Blind(id="award", proposals=tuple(proposals)),
+        )
+        assert counts == {
+            "unmapped.claim.t4": 1,
+            "links": 2,
+            **(
+                {"correct": 2, "recovered": 2, "supported_links": 2}
+                if mapped
+                else {"unmapped.claim.p1": 1}
+            ),
+        }
