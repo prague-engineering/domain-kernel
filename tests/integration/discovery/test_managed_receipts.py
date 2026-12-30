@@ -36,6 +36,8 @@ pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 _RETRY = 2
 _DISPATCHES = 3
 _CREDENTIAL = "synthetic-transport-key"
+_RESTRICTED = "sk-FIXTURE-ONLY-NOT-A-KEY"
+_REFUSED = ("private-model", "private-id", "private-length", "private-snapshot", "unknown-stop")
 _COUNTS = {
     "prompt_tokens": 0,
     "completion_tokens": 9,
@@ -108,22 +110,7 @@ class _Receiver:
                 metadata = {}
         elif (count > 1 and self.mode == "workflow") or (count > _RETRY and self.mode == "field"):
             output = (await V23Gateway().generate(request=self.requests[-1])).output_json
-        body = json.dumps(
-            {
-                "object": "chat.completion",
-                "created": 1,
-                **metadata,
-                "model": "reported",
-                "model_snapshot": "release-2026" if count == 1 else None,
-                "choices": [
-                    {
-                        "index": 0,
-                        "finish_reason": "length" if self.mode == "length" else "stop",
-                        "message": {"role": "assistant", "content": output},
-                    }
-                ],
-            }
-        ).encode()
+        body = await self._completion(count=count, output=output, metadata=metadata)
         self.replies.append(body)
         status = {
             "error": b"503 Error",
@@ -141,6 +128,37 @@ class _Receiver:
         await writer.drain()
         writer.close()
         await writer.wait_closed()
+
+    async def _completion(self, *, count: int, output: str, metadata: dict[str, object]) -> bytes:
+        model = "reported"
+        snapshot = "release-2026" if count == 1 else None
+        finish = "length" if self.mode in {"length", "private-length"} else "stop"
+        if self.mode in _REFUSED:
+            output = (await V23Gateway().generate(request=self.requests[-1])).output_json
+            if self.mode == "private-model":
+                model = _RESTRICTED
+            elif self.mode == "private-snapshot":
+                snapshot = _RESTRICTED
+            elif self.mode == "unknown-stop":
+                finish = "unsupported-finish"
+            else:
+                metadata["id"] = f"Bearer {_RESTRICTED}"
+        return json.dumps(
+            {
+                "object": "chat.completion",
+                "created": 1,
+                **metadata,
+                "model": model,
+                "model_snapshot": snapshot,
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": finish,
+                        "message": {"role": "assistant", "content": output},
+                    }
+                ],
+            }
+        ).encode()
 
 
 def _transport(path: Path, payload: bytes) -> str:
@@ -684,3 +702,72 @@ async def test_only_actual_provider_metadata_reaches_the_draft_and_replay(
         for values, message in zip(observed, usage, strict=True):
             assert values in message
     assert len(receiver.bodies) == len(replayed) == len(expected)
+
+
+@pytest.mark.parametrize("vendor", [False, True])
+@pytest.mark.parametrize("retained", [False, True])
+@pytest.mark.parametrize("mode", _REFUSED)
+async def test_refused_provider_metadata_cannot_be_admitted_or_replayed(
+    tmp_path: Path,
+    metadata_receiver: _Receiver,
+    caplog: pytest.LogCaptureFixture,
+    *,
+    vendor: bool,
+    retained: bool,
+) -> None:
+    receiver = metadata_receiver
+    server = await asyncio.start_server(receiver.accept, host="127.0.0.1", port=0)
+    journal = tmp_path / "receipts" / "replay.sqlite3"
+    async with server:
+        _, port = TypeAdapter(tuple[str, int]).validate_python(
+            server.sockets[0].getsockname(), strict=True
+        )
+        target, route = _adapter(base=f"http://127.0.0.1:{port}/v1", vendor=vendor)
+        config = dk.ClientConfiguration(
+            base_dir=tmp_path,
+            inference=dk.InferencePolicy(
+                authorized_local_destinations=(target,), offline=True, allow_loopback_http=True
+            ),
+            retention=dk.DataRetentionPolicy(model_requests=retained, model_responses=retained),
+            model_gateway=dk.LocalReplayGateway(
+                path=journal, profile="delivery", gateway=route, retain_responses=True
+            )
+            if retained
+            else route,
+        )
+        _, source = await create_discovery_workspace(path=tmp_path, gateway=None, config=config)
+        client = dk.Client(
+            actor="editor",
+            config=config,
+            integrations=dk.ClientIntegrations(data_authority=SyntheticAuthority()),
+        )
+        model = await (await client.get_project(name="recruitment")).get_model(name="locators")
+        with caplog.at_level("INFO", logger=dk.LiteLLMGateway.__module__):
+            result = await model.discover(sources=[source])
+    project = await dk.Client(
+        actor="editor",
+        config=config,
+        integrations=dk.ClientIntegrations(data_authority=SyntheticAuthority()),
+    ).get_project(name="recruitment")
+    reopened = await project.get_model(name="locators")
+    history = await reopened.get_discovery_history(run_id=result.id)
+    assert history == await model.get_discovery_history(run_id=result.id)
+    assert result.status is dk.RunStatus.FAILED
+    assert result.discovery_id is None
+    assert len(receiver.bodies) == 1
+    (request,) = history.invocations[0].requests
+    (attempt,) = request.attempts
+    (step,) = (s for s in history.outstanding_steps if s.request_id == request.id)
+    assert attempt.report.input_tokens == 0
+    assert attempt.envelope_bytes == len(receiver.replies[0])
+    assert attempt.outcome == "invalid"
+    if vendor or receiver.mode != "unknown-stop":
+        assert attempt.uncertain
+        assert step.dispatch == "possible"
+    assert not attempt.replay.available
+    inventory = await project.inspect_retained_data(source_revision=source)
+    assert not any(i.category is dk.DataCategory.MODEL_RESPONSE for i in inventory.items)
+    assert _RESTRICTED not in repr((history, result, inventory)) + caplog.text
+    for database in [tmp_path / ".domain-kernel" / "state.sqlite3", journal]:
+        if database.exists():
+            assert _RESTRICTED.encode() not in await asyncio.to_thread(database.read_bytes)

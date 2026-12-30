@@ -213,10 +213,14 @@ class RunDiscoveryService(RunDiscovery):
             raise StaleStateError(message="Inspect the exact experiment parent again.")
 
     async def _registration_key(
-        self, *, command: StartDiscoveryCommand, extraction: ExtractProposals
+        self,
+        *,
+        extraction: ExtractProposals,
+        key: str | None,
+        parent: DiscoveryResult | None = None,
+        continuation_of: DiscoveryRunId | None = None,
     ) -> ExecutionKey:
         """Refuse invalid parents and recognize protected retry keys before private writes."""
-        parent, key = command.experiment_from, command.idempotency_key
         version = None
         if parent is not None or key is not None:
             async with self._resources() as read, read.begin(read_only=True):
@@ -225,7 +229,7 @@ class RunDiscoveryService(RunDiscovery):
                 if key is not None:
                     OperationValidation.require_nonblank(value=key, field="Idempotency key")
                     version = await read.discovery_runs.registration_key_version(
-                        scope=self._scope, key=key
+                        scope=self._scope, key=key, continuation_of=continuation_of
                     )
         try:
             return await extraction.history.key(version=version)
@@ -240,7 +244,9 @@ class RunDiscoveryService(RunDiscovery):
     ) -> DiscoveryRun:
         """Check the parent, pin processing, and register one run before inference."""
         parent = command.experiment_from
-        key = await self._registration_key(command=command, extraction=extraction)
+        key = await self._registration_key(
+            extraction=extraction, key=command.idempotency_key, parent=parent
+        )
         policy = extraction.execution_policy(key=key)
         async with self._transaction() as transaction:
             if parent is not None:
@@ -425,7 +431,9 @@ class RunDiscoveryService(RunDiscovery):
         # Coalesce all callers for one immutable parent version while preserving caller attribution.
         """Reserve the linked run and retain its exact parent identity."""
         extraction = self._resume_gateway(run=parent)
-        key = await extraction.history.key()
+        key = await self._registration_key(
+            extraction=extraction, key=request.idempotency_key, continuation_of=parent.snapshot.id
+        )
         policy = extraction.execution_policy(key=key)
         async with self._transaction() as transaction:
             await transaction.discovery_runs.guard(
@@ -489,23 +497,15 @@ class RunDiscoveryService(RunDiscovery):
         """Check stable delivery facts before claiming work. No key I/O in a transaction."""
         async with self._resources() as transaction, transaction.begin(read_only=True):
             stored = await transaction.discovery_runs.get(scope=self._scope, run_id=run_id)
-            unmatched = await DispatchEvidence.unmatched(transaction=transaction, run=stored)
-        ledger = stored.ledger
-        if ledger is None or stored.snapshot.status not in _RECOVERABLE | _IN_FLIGHT:
-            return
-        self._guidance.require_read(prompt=stored.snapshot.prompt, run_id=run_id)
+            ledger = stored.ledger
+            if ledger is None or stored.snapshot.status not in _RECOVERABLE | _IN_FLIGHT:
+                return
+            self._guidance.require_read(prompt=stored.snapshot.prompt, run_id=run_id)
+            await DispatchEvidence.require_complete(transaction=transaction, run=stored)
         extraction = self._resume_gateway(run=stored)
         key = await extraction.history.key(version=ledger.key_version)
         profile = extraction.execution_policy(key=key)
-        if (
-            unmatched
-            or profile.delivery != ledger.profile.delivery
-            or any(
-                not request.complete_history
-                for record in ledger.invocations
-                for request in record.header.requests
-            )
-        ):
+        if profile.delivery != ledger.profile.delivery:
             raise StaleStateError(
                 message="Restore the original discovery delivery policy and complete history."
             )
@@ -653,6 +653,7 @@ class RunDiscoveryService(RunDiscovery):
                 ).snapshot
 
             current = await transaction.discovery_runs.get(scope=self._scope, run_id=identity)
+            await DispatchEvidence.require_complete(transaction=transaction, run=current)
             if current.schema_version != SchemaDiscoveryPolicy.SCHEMA_V23:
                 await transaction.operations.release(invocation=invocation, lease=lease)
                 raise StaleStateError(message="Start a new discovery run with the current SDK.")

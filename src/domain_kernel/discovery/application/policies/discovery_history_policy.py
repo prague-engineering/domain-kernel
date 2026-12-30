@@ -14,6 +14,7 @@ if TYPE_CHECKING:
     from domain_kernel.discovery.domain.identifiers.discovery_draft_id import DiscoveryDraftId
     from domain_kernel.discovery.domain.snapshots.discovery_draft import DiscoveryDraft
     from domain_kernel.discovery.domain.snapshots.discovery_run import DiscoveryRun
+    from domain_kernel.discovery.domain.value_objects.invocation_index import InvocationIndex
     from domain_kernel.discovery.domain.value_objects.logical_request import LogicalRequest
     from domain_kernel.discovery.domain.value_objects.reader_invocation import ReaderInvocation
 
@@ -83,7 +84,8 @@ class DiscoveryHistoryPolicy:
     def _requests(
         cls,
         *,
-        reader: ReaderInvocation,
+        entry: InvocationIndex,
+        reader: ReaderInvocation | None,
         steps: list[DiscoveryStep],
         admitted: DiscoveryDraftId | None,
         replaced: bool,
@@ -91,8 +93,25 @@ class DiscoveryHistoryPolicy:
         """Keep resolved failures in the sequence after a replacement passes validation."""
         finished: set[tuple[str, str]] = set()
         observed: list[DiscoveryStep] = []
-        for index in reversed(range(len(reader.requests))):
-            request = reader.requests[index]
+        requests = {req.id: req for req in reader.requests} if reader else {}
+        for index in reversed(range(len(entry.requests))):
+            slot = entry.requests[index]
+            request = requests.get(slot.id)
+            if request is None:
+                observed.append(
+                    DiscoveryStep(
+                        id=slot.id,
+                        order=len(steps) + index,
+                        operation="request",
+                        dispatch="unknown",
+                        measurement_source="unknown",
+                        completed=False,
+                        invocation_id=entry.id,
+                        request_id=slot.id,
+                        attempt_ids=slot.reservation_ids,
+                    )
+                )
+                continue
             stage = (request.stage, request.stage_pass)
             review = request.stage in (
                 SchemaDiscoveryPolicy.COMPACT_REPAIR_STAGE,
@@ -111,7 +130,8 @@ class DiscoveryHistoryPolicy:
             observed.append(item)
         steps.extend(reversed(observed))
         if (
-            reader.boundary == "compact"
+            reader is not None
+            and reader.boundary == "compact"
             and reader.outcome != "returned"
             and observed
             and all(step.completed for step in observed)
@@ -134,10 +154,11 @@ class DiscoveryHistoryPolicy:
     ) -> None:
         """Avoid representing a stage both as a pending reader and a pending request."""
         state = run.snapshot
-        if not invocations and (run.admissions or run.sealed):
+        index = run.ledger.index if run.ledger else ()
+        if not index and (run.admissions or run.sealed):
             DiscoveryHistoryPolicy._historical(run=run, steps=steps)
             return
-        if not invocations:
+        if not index:
             historical = run.ledger is None
             steps.append(
                 DiscoveryStep(
@@ -152,8 +173,22 @@ class DiscoveryHistoryPolicy:
             )
         owners = {item.frame.invocation_id: item.frame for item in run.admissions}
         predecessors = {item.frame.prior for item in run.admissions if item.frame.prior}
-        for reader in invocations:
-            if not reader.requests or reader.boundary == "custom":
+        readers = {reader.id: reader for reader in invocations}
+        for entry in index:
+            reader = readers.get(entry.id)
+            if not entry.requests and reader is None:
+                steps.append(
+                    DiscoveryStep(
+                        id=entry.id.value,
+                        order=len(steps),
+                        operation="reader",
+                        dispatch="unknown",
+                        measurement_source="unknown",
+                        completed=False,
+                        invocation_id=entry.id,
+                    )
+                )
+            elif reader and (not entry.requests or reader.boundary == "custom"):
                 steps.append(
                     DiscoveryStep(
                         id=reader.id.value,
@@ -165,26 +200,27 @@ class DiscoveryHistoryPolicy:
                         outcome=reader.outcome,
                     )
                 )
-            admitted = owners.get(reader.id)
+            admitted = owners.get(entry.id)
             DiscoveryHistoryPolicy._requests(
+                entry=entry,
                 reader=reader,
                 steps=steps,
                 admitted=admitted.draft_id if admitted else None,
                 replaced=admitted is not None and admitted.draft_id in predecessors,
             )
-            if reader.outcome != "returned":
-                continue
             sealed = (
-                run.sealed if run.sealed and run.sealed.frame.invocation_id == reader.id else None
+                run.sealed if run.sealed and run.sealed.frame.invocation_id == entry.id else None
             )
+            if not (admitted or sealed or (reader and reader.outcome == "returned")):
+                continue
             steps.append(
                 DiscoveryStep(
-                    id=f"{reader.id.value}/admission",
+                    id=f"{entry.id.value}/admission",
                     order=len(steps),
                     operation="admission",
                     dispatch="local",
                     completed=admitted is not None,
-                    invocation_id=reader.id,
+                    invocation_id=entry.id,
                     outcome="admitted" if admitted else "sealed" if sealed else None,
                     draft_id=admitted.draft_id if admitted else sealed.draft.id if sealed else None,
                 )
@@ -205,8 +241,13 @@ class DiscoveryHistoryPolicy:
         # A question pass can leave checks unfinished despite a valid reply.
         # Mapping validates each batch before starting another. A pending mapping
         # after a successful batch belongs to work that never reached reservation.
+        entry = (
+            next((item for item in run.ledger.index if item.id == invocation_id), None)
+            if run.ledger
+            else None
+        )
         requests = (
-            {(req.stage, req.stage_pass): req.id for req in reader.requests} if reader else {}
+            {(slot.stage, slot.stage_pass): slot.id for slot in entry.requests} if entry else {}
         )
         positions = {step.request_id: i for i, step in enumerate(steps) if step.request_id}
         for check, passes in checks.items():
@@ -315,14 +356,20 @@ class DiscoveryHistoryPolicy:
             return ()
         result: list[ReaderInvocation] = []
         for record in run.ledger.invocations:
+            fallback: dict[str, ReplayAvailability] = {}
             for capture in record.captures:
-                _ = availability.setdefault(
-                    capture.attempt_id,
-                    ReplayAvailability(
-                        request="restricted" if capture.request else "omitted",
-                        response="restricted" if capture.response else "omitted",
-                    ),
+                if capture.attempt_id in availability:
+                    continue
+                prior = fallback.get(capture.attempt_id)
+                fallback[capture.attempt_id] = ReplayAvailability(
+                    request="restricted"
+                    if capture.request or (prior and prior.request == "restricted")
+                    else "omitted",
+                    response="restricted"
+                    if capture.response or (prior and prior.response == "restricted")
+                    else "omitted",
                 )
+            availability.update(fallback)
             requests = tuple(
                 replace(
                     req,

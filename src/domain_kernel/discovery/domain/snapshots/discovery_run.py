@@ -66,6 +66,7 @@ class DiscoveryRun:
         if self.ledger is not None and (
             len(self.ledger.processings) != len(tasks)
             or any(item.header.run_id != self.snapshot.id for item in self.ledger.invocations)
+            or any(item.run_id != self.snapshot.id for item in self.ledger.index)
         ):
             raise ValueError("Keep the processing selection of every source in run order.")
         object.__setattr__(self, "tasks", tasks)

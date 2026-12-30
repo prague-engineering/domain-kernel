@@ -23,6 +23,8 @@ from tests.support.inference import fixture_gateway
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from tests.support.persistence.database_backend import DatabaseBackend
+
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
 
@@ -542,3 +544,54 @@ async def test_host_credentials_in_receipt_metadata_do_not_reach_the_journal(
     assert not send.replay.available
     assert result.status == dk.RunStatus.FAILED
     assert len(provider.requests) == 1
+
+
+@pytest.mark.parametrize("outer", [False, True])
+async def test_response_only_replay_is_independent_of_journal_order(
+    tmp_path: Path, database_backend: DatabaseBackend, *, outer: bool
+) -> None:
+    provider = V23Gateway()
+    inner = dk.LocalReplayGateway(
+        path=tmp_path / "inner" / "replay.sqlite3",
+        profile="inner",
+        gateway=provider,
+        retain_responses=not outer,
+    )
+    gateway = dk.LocalReplayGateway(
+        path=tmp_path / "outer" / "replay.sqlite3",
+        profile="outer",
+        gateway=inner,
+        retain_responses=outer,
+    )
+    config = database_backend.config.model_copy(
+        update={
+            "model_gateway": fixture_gateway(gateway),
+            "retention": dk.DataRetentionPolicy(model_requests=False, model_responses=True),
+        }
+    )
+    model, source = await create_discovery_workspace(path=tmp_path, gateway=gateway, config=config)
+    result = await model.discover(sources=[source])
+    assert result.status is dk.RunStatus.NEEDS_REVIEW
+    project = await dk.Client(actor="editor", config=config).get_project(name="recruitment")
+    reopened = await project.get_model(name="locators")
+    history = await reopened.get_discovery_history(run_id=result.id)
+    observed = await project.inspect_retained_data(source_revision=source)
+    replies = tuple(
+        item.reference for item in observed.items if item.category is dk.DataCategory.MODEL_RESPONSE
+    )
+    count = len(provider.requests)
+    assert count == len(replies) == len(history.invocations[0].requests) > 0
+    for target in replies:
+        assert (await project.replay_response(payload=target)).output_json
+    plan = await project.plan_data_removal(targets=replies)
+    assert (await project.remove_data(plan=plan, idempotency_key="remove")).verified
+    after = await model.get_discovery_history(run_id=result.id)
+    assert len(provider.requests) == count
+    for view, expected in (
+        (history, dk.ReplayAvailability(request="omitted", response="available")),
+        (after, dk.ReplayAvailability(request="omitted", response="removed")),
+    ):
+        for request in view.invocations[0].requests:
+            (attempt,) = request.attempts
+            assert attempt.replay == expected
+            assert not attempt.replay.available

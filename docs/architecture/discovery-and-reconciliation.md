@@ -597,7 +597,10 @@ For example, the workspace can still hold a pending dispatch for the same
 project, model and request while the run has lost its latest reservation.
 In that case `request.unmatched_dispatch` is true and
 `request.complete_history` is false. An empty attempt list cannot establish
-that nothing was sent.
+that nothing was sent. If the entire request is missing, its indexed
+position still appears as an outstanding step with unknown dispatch.
+Inspection preserves the order of the surviving steps. Restore the
+missing history before continuing the run.
 
 For a timed-out attempt, keep the same run, invocation, logical request,
 ordinal, predecessor and lease generation. A heartbeat can change the

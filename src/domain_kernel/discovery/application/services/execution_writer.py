@@ -83,7 +83,7 @@ class ExecutionWriter:
                 updated = replace(
                     run,
                     snapshot=replace(run.snapshot, version=run.snapshot.version + 1),
-                    ledger=replace(ledger, invocations=(*rows, record)),
+                    ledger=ledger.checkpoint(invocations=(*rows, record)),
                 )
                 await tx.discovery_runs.save(run=updated, expected_version=run.snapshot.version)
         except BaseException as error:

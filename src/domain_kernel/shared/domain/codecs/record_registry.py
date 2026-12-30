@@ -55,6 +55,7 @@ from domain_kernel.discovery.domain.value_objects.held_relationship import HeldR
 from domain_kernel.discovery.domain.value_objects.interpretation_context import (
     InterpretationContext,
 )
+from domain_kernel.discovery.domain.value_objects.invocation_index import InvocationIndex
 from domain_kernel.discovery.domain.value_objects.invocation_record import InvocationRecord
 from domain_kernel.discovery.domain.value_objects.issued_evidence import IssuedEvidence
 from domain_kernel.discovery.domain.value_objects.journal_read import JournalRead
@@ -76,6 +77,7 @@ from domain_kernel.discovery.domain.value_objects.record_claim import RecordClai
 from domain_kernel.discovery.domain.value_objects.relationship_binding import RelationshipBinding
 from domain_kernel.discovery.domain.value_objects.replay_availability import ReplayAvailability
 from domain_kernel.discovery.domain.value_objects.reported_usage import ReportedUsage
+from domain_kernel.discovery.domain.value_objects.request_slot import RequestSlot
 from domain_kernel.discovery.domain.value_objects.schema_discovery_options import (
     SchemaDiscoveryOptions,
 )
@@ -535,6 +537,8 @@ _RECORDS: tuple[type[object], ...] = (
     JournalRead,
     LogicalRequest,
     ReaderInvocation,
+    RequestSlot,
+    InvocationIndex,
     InvocationRecord,
     CaptureReference,
     ExecutionLedger,

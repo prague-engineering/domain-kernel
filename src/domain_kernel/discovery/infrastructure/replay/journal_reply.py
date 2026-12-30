@@ -14,6 +14,7 @@ from domain_kernel.discovery.application.errors.replay_unavailable_error import 
 from domain_kernel.discovery.application.errors.truncated_response_error import (
     TruncatedResponseError,
 )
+from domain_kernel.discovery.application.policies.attempt_policy import AttemptPolicy
 from domain_kernel.discovery.application.results.model_response import ModelResponse
 from domain_kernel.discovery.application.results.truncated_response import TruncatedResponse
 from domain_kernel.discovery.infrastructure.replay.receipt_keys import ReceiptKeys
@@ -39,11 +40,31 @@ class JournalReply:
         return key.fingerprint("response-entry", (entry, key.body("journal-response", payload)))
 
     @classmethod
+    def checked(
+        cls, *, payload: bytes, coordinated: bool
+    ) -> ModelResponse | TruncatedResponse | _TimedOutResponse:
+        """Keep restricted identifiers out of coordinated replay, including old captures."""
+        try:
+            stored = cls.codec.validate_json(payload)
+        except ValidationError:
+            raise ReplayUnavailableError(
+                message="Restore an intact, compatible response journal."
+            ) from None
+        if (
+            coordinated
+            and not isinstance(stored, _TimedOutResponse)
+            and AttemptPolicy.restricted_metadata(stored)
+        ):
+            raise ReplayUnavailableError(message="The response contains restricted metadata.")
+        return stored
+
+    @classmethod
     def restore(
         cls, *, entry: str | None, root: Path | None, digest: str, payload: bytes
     ) -> ModelResponse:
         """Check the selected version before parsing a response or surfacing its outcome."""
-        if entry is not None and entry.startswith("hmac-sha256:"):
+        coordinated = entry is not None and entry.startswith("hmac-sha256:")
+        if coordinated and entry is not None:
             try:
                 key = ReceiptKeys.load(root=root, create=False)
             except StaleStateError:
@@ -56,12 +77,7 @@ class JournalReply:
         if not hmac.compare_digest(expected.encode(), digest.encode()):
             raise ReplayUnavailableError(message="The local response failed its integrity check.")
 
-        try:
-            stored = cls.codec.validate_json(payload)
-        except ValidationError:
-            raise ReplayUnavailableError(
-                message="Restore an intact, compatible response journal."
-            ) from None
+        stored = cls.checked(payload=payload, coordinated=coordinated)
         if isinstance(stored, TruncatedResponse):
             raise TruncatedResponseError(response=stored)
         if isinstance(stored, _TimedOutResponse):

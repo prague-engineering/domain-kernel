@@ -25,6 +25,9 @@ from domain_kernel.discovery.application.policies.coverage import (
     focused_omissions_policy as focused_omissions,
 )
 from domain_kernel.discovery.application.results.truncated_response import TruncatedResponse
+from domain_kernel.discovery.infrastructure.langgraph.focused_omission_stage import (
+    FocusedOmissionStage,
+)
 from domain_kernel.shared.json_value import JsonValue
 from tests.support.discovery.make_request import make_request
 from tests.support.inference import fixture_gateway
@@ -69,6 +72,8 @@ class _Fixture(ModelGateway):
             assert request.max_output_tokens == focused_omissions.MAX_TOKENS
             if self.scenario == "invalid":
                 return ModelResponse(output_json="malformed", model_id="test")
+            if self.scenario == "after-entry":
+                raise TimeoutError
             if self.scenario == "timeout":
                 _ = await asyncio.Event().wait()
             if self.scenario == "truncate":
@@ -133,7 +138,17 @@ class _Fixture(ModelGateway):
 
 
 @pytest.mark.parametrize(
-    "scenario", ["valid", "invalid", "truncate", "timeout", "reversed", "byte-limit"]
+    "scenario",
+    [
+        "valid",
+        "invalid",
+        "truncate",
+        "timeout",
+        "before-entry",
+        "after-entry",
+        "reversed",
+        "byte-limit",
+    ],
 )
 async def test_focused_pass_preserves_baseline_and_checks_added_roles(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, scenario: str
@@ -150,6 +165,12 @@ async def test_focused_pass_preserves_baseline_and_checks_added_roles(
     baseline = await baseline_gateway.generate(request=req)
     if scenario == "byte-limit":
         req = replace(req, discovery_output_bytes=len(baseline.output_json.encode()))
+    if scenario == "before-entry":
+
+        async def expire_before_entry(*_args: object, **_kwargs: object) -> None:
+            raise TimeoutError
+
+        monkeypatch.setattr(FocusedOmissionStage, "_focused_claims", expire_before_entry)
     if scenario == "timeout":
         monkeypatch.setattr(focused_omissions, "TIMEOUT_SECONDS", 0.05)
     candidate = replace(
@@ -175,11 +196,11 @@ async def test_focused_pass_preserves_baseline_and_checks_added_roles(
         assert "In 1879." in str(current["relationships"][1]["meaning"])
     else:
         assert current == previous
-    calls = (
-        ["extract"]
-        if scenario in {"invalid", "truncate", "timeout"}
-        else ["extract", "verify", "endpoints"]
-    )
+    calls = ["extract", "verify", "endpoints"]
+    if scenario in {"invalid", "truncate", "timeout", "after-entry"}:
+        calls = ["extract"]
+    elif scenario == "before-entry":
+        calls = []
     assert provider.focused == calls
     assert (await candidate.generate(request=req)).output_json == result.output_json
     assert provider.focused == calls

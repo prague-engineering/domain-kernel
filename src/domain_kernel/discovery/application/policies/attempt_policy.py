@@ -8,6 +8,9 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from domain_kernel.discovery.application.errors.dispatch_denied_error import DispatchDeniedError
+from domain_kernel.discovery.application.errors.dispatch_uncertain_error import (
+    DispatchUncertainError,
+)
 from domain_kernel.discovery.application.errors.inference_timeout_error import InferenceTimeoutError
 from domain_kernel.discovery.application.errors.truncated_response_error import (
     TruncatedResponseError,
@@ -47,15 +50,15 @@ class AttemptPolicy:
         return count
 
     @staticmethod
-    def _restricted(value: str) -> bool:
+    def restricted_identifier(value: object) -> bool:
         """Reject recognizable authentication fields supplied as public identifiers."""
-        return _PRIVATE_METADATA.search(value) is not None
+        return isinstance(value, str) and _PRIVATE_METADATA.search(value) is not None
 
     @classmethod
     def restricted_metadata(cls, response: ModelResponse | TruncatedResponse) -> bool:
         """Keep credential-shaped host metadata out of captures and admitted provenance."""
         return any(
-            value and cls._restricted(value)
+            value and cls.restricted_identifier(value)
             for value in (
                 response.model_id,
                 response.provider_request_id,
@@ -71,7 +74,7 @@ class AttemptPolicy:
             or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}", value)
             or (credential and credential in value)
             or value.lower().startswith(("bearer", "https:", "http:"))
-            or cls._restricted(value)
+            or cls.restricted_identifier(value)
         ):
             return None
         return value
@@ -121,6 +124,9 @@ class AttemptPolicy:
     @staticmethod
     def failure(*, attempt: DispatchAttempt, error: BaseException) -> DispatchAttempt:
         """Preserve prior facts without interpreting an exception as proof of delivery."""
+        if isinstance(error, DispatchUncertainError):
+            # A complete HTTP envelope does not settle a rejected vendor handoff.
+            attempt = replace(attempt, uncertain=True)
         if attempt.outcome in ("oversize", "truncated", "invalid", "timeout", "denied"):
             return attempt
         if isinstance(error, asyncio.CancelledError):

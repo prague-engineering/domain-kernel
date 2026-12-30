@@ -243,8 +243,13 @@ before the adapter can send. A failed or unconfirmed commit stops delivery.
 A new transaction then checks for the exact proposed checkpoint. A surviving
 reservation stays possible, including when a lost acknowledgment prevented
 the handoff. No transaction spans a reader callback or provider call.
-A stale lease cannot overwrite its successor's evidence. Inspection
-compares the last reservation of each request with any pending dispatch
+A stale lease cannot overwrite its successor's evidence.
+
+The same fenced write saves an ordered [index](../../src/domain_kernel/discovery/domain/value_objects/invocation_index.py)
+of invocations, request positions and reservation IDs in the run. The index
+outlives removal of a resolved pending marker. Restoration checks surviving
+headers against it and never fills gaps by rebuilding it from those headers.
+Inspection compares the last reservation of each request with any pending dispatch
 in the same scope. The attempt ID binds the request key to a one-way
 commitment to the random dispatch marker. A mismatch leaves the dispatch
 unknown, including when a previous attempt is still visible.

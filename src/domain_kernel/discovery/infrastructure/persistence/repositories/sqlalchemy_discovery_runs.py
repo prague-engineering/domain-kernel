@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, final, override
 from sqlalchemy import select, update
 
 from domain_kernel.discovery.application.protocols.discovery_runs import DiscoveryRuns
-from domain_kernel.discovery.domain.identifiers.discovery_run_id import DiscoveryRunId
+from domain_kernel.discovery.domain.snapshots.discovery_run import DiscoveryRun
 from domain_kernel.discovery.infrastructure.persistence.mappers.discovery_run_mapper import (
     DiscoveryRunMapper,
 )
@@ -19,15 +19,17 @@ from domain_kernel.shared.application.results.page_cursor import PageCursor
 from domain_kernel.shared.domain.codecs.record_codec import RecordCodec
 from domain_kernel.shared.errors.stale_state_error import StaleStateError
 from domain_kernel.shared.hashing import Hashing
+from domain_kernel.shared.infrastructure.persistence.mappers.operation_mapper import OperationMapper
 from domain_kernel.shared.infrastructure.persistence.rows.operation_row import OperationRow
+from domain_kernel.shared.infrastructure.persistence.stored_records import StoredRecords
 from domain_kernel.shared.validators.runtime_type_validation import RuntimeTypeValidation
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
     from sqlalchemy.sql.elements import ColumnElement
 
+    from domain_kernel.discovery.domain.identifiers.discovery_run_id import DiscoveryRunId
     from domain_kernel.discovery.domain.snapshots.discovery_result import DiscoveryResult
-    from domain_kernel.discovery.domain.snapshots.discovery_run import DiscoveryRun
     from domain_kernel.shared.domain.value_objects.model_scope import ModelScope
 
 
@@ -60,14 +62,25 @@ class SqlAlchemyDiscoveryRuns(DiscoveryRuns):
         return await DiscoveryRunLinks.checked(session=self._session, row=row)
 
     @override
-    async def registration_key_version(self, *, scope: ModelScope, key: str) -> str | None:
-        """Look up only a completed discovery registration within this exact scope."""
-        operation = await self._session.get(
-            OperationRow, (scope.project_id.value, scope.model_id.value, "discover", key)
-        )
+    async def registration_key_version(
+        self, *, scope: ModelScope, key: str, continuation_of: DiscoveryRunId | None = None
+    ) -> str | None:
+        """Resolve the caller or coalesced child before allowing private key creation."""
+        owner = (scope.project_id.value, scope.model_id.value)
+        name = "discover" if continuation_of is None else "continue_discovery"
+        operation = await self._session.get(OperationRow, (*owner, name, key))
+        if continuation_of is not None and (operation is None or operation.result_id is None):
+            operation = await self._session.get(
+                OperationRow, (*owner, "link_discovery_continuation", continuation_of.value)
+            )
         if operation is None or operation.result_id is None:
             return None
-        run = await self.get(scope=scope, run_id=DiscoveryRunId(value=operation.result_id))
+        row = await self._session.get(_DiscoveryRow, (*owner, operation.result_id))
+        if row is None or operation.result_kind not in OperationMapper.stored_kinds(
+            kind="discovery_run"
+        ):
+            raise StoredRecords.mismatch(expected=DiscoveryRun, identifier=operation.result_id)
+        run = await DiscoveryRunLinks.checked(session=self._session, row=row)
         return run.ledger.key_version if run.ledger else None
 
     @override

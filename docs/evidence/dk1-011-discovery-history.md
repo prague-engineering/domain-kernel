@@ -1,14 +1,14 @@
 ---
 schema_version: 1
-id: dk1-011-discovery-history-0ff6d9eb
+id: dk1-011-discovery-history-fe90e805
 type: verification
-created_at: "2026-12-29T18:14:43Z"
+created_at: "2026-12-30T03:21:35Z"
 producer:
   skill: application-verification
 subject:
   work_id: DK1-011
   base_revision: 8428a58f2ea85988798d412645ae9f08fd40432f
-  change_reference: "sha256:0ff6d9ebc2b5ee834ef2c329572a08b9a50b825829a2ee60b448951d5b06677f"
+  change_reference: "sha256:fe90e80520257cdd5b7780f5261487173c732f0cd6d011d7c12b3a6cc4348b6d"
   workspace_state: dirty
 tags: [discovery, sqlite, postgresql, recovery, retention, installed-consumer]
 references:
@@ -67,7 +67,8 @@ fixture's local key. It checked the reported key version and the final
 transport, messages, schema and envelope separately. The key stays private.
 The published [vectors][vectors] give exact, reproducible lengths without a key.
 
-On each of Python 3.13.12 and 3.14.3, the receiver counted 62 handoffs
+In the previous installed comparison on Python 3.13.12 and 3.14.3,
+the receiver counted 62 handoffs per interpreter
 under 20 invocations and 56 logical requests. All 62 transport comparisons
 matched. There were 40 successful and 22 invalid outcomes on each version.
 The managed draft had 7,957 bytes and the LiteLLM draft had 8,012 bytes
@@ -103,6 +104,52 @@ each storage backend with capture disabled and enabled. A failed reservation
 and a lost commit reply both produced zero entries. Only the lost reply
 left a committed reservation. A separate [takeover][takeover] changed
 the writer grant while the original invocation and its evidence survived.
+
+## Reopen incomplete history and verify provider replies
+
+The broader SDK runs on the [previous checkpoint](https://github.com/prague-engineering/domain-kernel/commit/dbd716f3b9a66d0fdf4fb1104b0fc3433e6fddd3)
+exposed a registration regression. A completed claim pointing to a missing
+run raised a stale-selection error. Both the original and a new client now
+receive the [workspace incompatibility error][discovery-retry]. The original
+six damage variants cover the previously interrupted workspace selection.
+
+Two earlier deadline failures are also part of the record. The original
+SQLite writer was fenced successfully. The successor exceeded its ten-second
+wait under load. A separate [focused pass][focused] exhausted a 50 ms
+budget without a provider entry. The deadline covers preparation as well
+as the call. Each original case passed once in isolation with its deadline
+unchanged. Separate pre-entry and post-entry expiry controls preserve the
+baseline and distinguish zero from one entry. No timing guarantee follows.
+
+- On SQLite and PostgreSQL, [missing headers][gaps] left an outstanding
+  request in its original position after two fresh reads. This held after
+  successful cleanup and with a pending marker. No additional call occurred.
+- Both [managed routes][rejected] refused synthetic authentication metadata
+  in full or truncated responses. No draft or replayable reply resulted.
+  A rejected LiteLLM stop reason left delivery possible with a measured
+  envelope and zero reported input tokens.
+- [Nested journals][nested-capture] reported an available reply in either
+  order. Public replay succeeded before removal. Removal changed only the
+  reply state and exact replay stayed unavailable.
+- The [continuation controls][continuation-key] refused reuse with a
+  missing child key, also through a new alias and the automatic key.
+  The store stayed absent. Restoring it recovered the saved child.
+  A separate installed control repeated the selector, alias, automatic
+  and changed-parent cases with both a shared and distinct child key
+  version. All 20 refusals across both databases left the key absent,
+  the saved views unchanged and the provider counter steady.
+
+A fresh Python 3.14 installation repeated the two-profile comparison.
+All 62 observed bodies matched their attempt commitments across 56
+logical requests and 20 invocations. The stage validator accepted 40
+outputs and rejected 22. Only synthetic fixtures were retained privately.
+
+The commands below describe the reproducible full selection. The new
+verification targeted the changed execution and recovery paths. The
+earlier format refusals, untouched portable bundle, browser scenarios
+and bounded model use the same inputs and contracts. Their evidence
+remains applicable. The pull request records revision-specific results
+and separate independent assessments.
 
 ## Regression checks
 
@@ -230,6 +277,8 @@ uv pip install --no-deps --python "$py" local/dk1-011/dist/*.whl
     tests/integration/discovery/test_schema_discovery.py::test_v23_maps_after_local_review_and_preserves_draft_if_deferred \
     tests/integration/discovery/test_schema_discovery.py::test_question_led_review_reopens_only_a_grounded_missing_link \
     tests/integration/sdk/test_maintenance.py::test_restored_receipts_need_no_private_key_or_reader \
+    tests/integration/sdk/test_workspace_record_identity.py::test_discovery_retry_cannot_return_a_different_run \
+    tests/integration/discovery/test_focused_omissions.py \
     tests/integration/sdk/test_database_compatibility.py \
     tests/integration/shared/infrastructure/test_postgresql.py \
     tests/unit/shared/infrastructure/test_workspace_format.py \
@@ -237,9 +286,15 @@ uv pip install --no-deps --python "$py" local/dk1-011/dist/*.whl
 ```
 
 The core checks passed for the wheel and source archive on Python 3.13.12
-and 3.14.3. The 72 changed SDK source files matched both distributions
-byte for byte. Each wheel installation matched all 1,135 package files
-in the wheel. The 309-case selection passed 301 cases per interpreter.
+and 3.14.3. The 74 changed SDK source files matched both distributions
+byte for byte. All 1,137 package files matched the wheel on each interpreter.
+The focused wheel checks passed 243 cases on 3.13 and
+72 on 3.14. Both included the six registered-result variants and both
+SQL engines. The earlier, broader installation below used the previous
+checkpoint.
+
+At that checkpoint, each installation matched all 1,135 package files
+in its wheel. The 309-case selection passed 301 cases per interpreter.
 Eight PostgreSQL checks skipped their SQLite parameters. Matching each
 case by name confirmed that all eight ran and passed on PostgreSQL.
 
@@ -343,8 +398,8 @@ checks and integration result belong to the implementation pull request.
 ## Requirement coverage
 
 Open a group for the observation and evidence behind each numbered
-requirement. Each result uses the same tested change as the acceptance
-table. AC-11 covers every group.
+requirement. The table combines the focused checks above with unchanged
+controls from the previous checkpoint. AC-11 covers every group.
 
 <details>
 <summary>REQ-01 · Describe the intended work · AC-01, AC-02</summary>
@@ -583,12 +638,12 @@ table. AC-11 covers every group.
 | REQ-10.3 | PASSED | WS-1 registered `discovery_run` revision 5. SQLite stayed at schema 16 and PostgreSQL advanced to 19. | [family][family], [contract][contract] |
 | REQ-10.4 | PASSED | The existing run checkpoint and both writer grants fenced updates. The stale owner lost write access. | [writer][writer], [takeover][takeover] |
 | REQ-10.5 | PASSED | The existing journal kept its older entries and distinguished new reads from sends. | [historical][historical], [replay][replay] |
-| REQ-10.6 | PASSED | The existing scoped claim returned one run under concurrent registration and an interrupted acknowledgment. | [competing][competing], [registration][registration] |
+| REQ-10.6 | PASSED | The existing scoped claim returned one run under concurrent registration and an interrupted acknowledgment. Missing child keys caused no replacement. | [continuation][continuation-key], [result links][discovery-retry], [competing][competing], [registration][registration] |
 | REQ-10.7 | PASSED | Attempt IDs, ordering and uncertainty stayed readable with retention disabled and after payload removal. | [interruptions][interruptions], [removal][removal] |
 | REQ-10.8 | PASSED | The independent encoder reproduced all nine published benign examples and byte counts. | [vectors][vectors], [frame][frame] |
 | REQ-10.9 | PASSED | Both databases refused the incompatible fixture without changing it. | [sqlite][sqlite], [postgres][postgres] |
 | REQ-10.10 | PASSED | Two outstanding sources remained distinct. Deferred review and unreserved mapping work each appeared once. | [outstanding][outstanding], [questions][questions], [mapping batch][mapping-batch] |
-| REQ-10.11 | PASSED | A surviving dispatch contradicted a missing reservation. A genuine stop before reservation stayed distinguishable. | [missing][missing], [marker][marker], [reservation][reservation] |
+| REQ-10.11 | PASSED | A surviving dispatch contradicted a missing reservation. Missing positions after successful cleanup also stayed unknown. | [gaps][gaps], [missing][missing], [marker][marker], [reservation][reservation] |
 | REQ-10.12 | PASSED | The two source completions, validated stage and successful mapping batch kept their identities through recovery. | [stage stop][stage-stop], [outstanding][outstanding], [mapping batch][mapping-batch] |
 | REQ-10.13 | PASSED | Restricted access limited payload availability. A restored workspace exposed structural facts without the original key. | [authority][authority], [swapped][swapped], [restore][restore] |
 | REQ-10.14 | PASSED | Repeated reads preserved the stored revision and invocation counts. The compared SQLite state bytes were unchanged. | [authority][authority], [process][process] |
@@ -619,46 +674,52 @@ table. AC-11 covers every group.
 [family]: ../../src/domain_kernel/shared/infrastructure/persistence/workspace_format.py
 [contract]: ../../docs/architecture/persistence-and-reliability.md#discovery-attempts-in-ws-1
 [approvals]: ../../tests/integration/discovery/test_discovery_intent.py#L132-L143
-[processing]: ../../tests/integration/discovery/test_discovery_intent.py#L327-L478
-[profiles]: ../../tests/integration/discovery/test_discovery_intent.py#L619-L638
-[deferred]: ../../tests/integration/discovery/test_discovery_intent.py#L665-L735
-[experiments]: ../../tests/integration/discovery/test_discovery_intent.py#L165-L260
-[scope]: ../../tests/integration/discovery/test_discovery_intent.py#L543-L616
-[reuse]: ../../tests/integration/discovery/test_discovery_intent.py#L481-L540
-[competing]: ../../tests/integration/discovery/test_attempt_recovery.py#L261-L284
-[clock]: ../../tests/integration/discovery/test_attempt_recovery.py#L564-L615
-[interruptions]: ../../tests/integration/discovery/test_attempt_recovery.py#L402-L407
-[reservation]: ../../tests/integration/discovery/test_attempt_recovery.py#L43-L93
-[outcomes]: ../../tests/integration/discovery/test_managed_receipts.py#L195-L251
-[handoff]: ../../tests/integration/discovery/test_managed_receipts.py#L455-L535
-[fence]: ../../tests/integration/discovery/test_managed_receipts.py#L538-L594
+[processing]: ../../tests/integration/discovery/test_discovery_intent.py#L350-L501
+[profiles]: ../../tests/integration/discovery/test_discovery_intent.py#L642-L661
+[deferred]: ../../tests/integration/discovery/test_discovery_intent.py#L688-L758
+[experiments]: ../../tests/integration/discovery/test_discovery_intent.py#L165-L263
+[scope]: ../../tests/integration/discovery/test_discovery_intent.py#L566-L639
+[reuse]: ../../tests/integration/discovery/test_discovery_intent.py#L504-L563
+[competing]: ../../tests/integration/discovery/test_attempt_recovery.py#L262-L285
+[clock]: ../../tests/integration/discovery/test_attempt_recovery.py#L565-L616
+[interruptions]: ../../tests/integration/discovery/test_attempt_recovery.py#L403-L408
+[reservation]: ../../tests/integration/discovery/test_attempt_recovery.py#L44-L94
+[outcomes]: ../../tests/integration/discovery/test_managed_receipts.py#L213-L269
+[handoff]: ../../tests/integration/discovery/test_managed_receipts.py#L473-L553
+[fence]: ../../tests/integration/discovery/test_managed_receipts.py#L556-L612
 [limits]: ../../tests/integration/discovery/test_schema_discovery.py#L289-L319
 [repair]: ../../tests/integration/discovery/test_schema_discovery.py#L463-L511
 [outstanding]: ../../tests/integration/discovery/test_schema_discovery.py#L1783-L1829
-[historical]: ../../tests/integration/discovery/test_discovery_history.py#L305-L355
-[removal]: ../../tests/integration/discovery/test_discovery_history.py#L102-L156
-[authority]: ../../tests/integration/discovery/test_discovery_history.py#L160-L250
-[oversize]: ../../tests/integration/discovery/test_discovery_history.py#L253-L302
+[historical]: ../../tests/integration/discovery/test_discovery_history.py#L307-L357
+[removal]: ../../tests/integration/discovery/test_discovery_history.py#L104-L158
+[authority]: ../../tests/integration/discovery/test_discovery_history.py#L162-L252
+[oversize]: ../../tests/integration/discovery/test_discovery_history.py#L255-L304
 [declaration]: ../../tests/integration/discovery/test_connected_pipeline.py#L633-L664
 [reports]: ../../tests/integration/discovery/test_connected_pipeline.py#L668-L704
 [missing]: ../../tests/integration/discovery/test_checkpoint_integrity.py#L331-L365
 [restore]: ../../tests/integration/sdk/test_maintenance.py#L1051-L1083
 [pages]: ../../tests/integration/sources/test_docling_sources.py#L389-L443
-[replay]: ../../tests/integration/discovery/test_attempt_recovery.py#L489-L561
+[replay]: ../../tests/integration/discovery/test_attempt_recovery.py#L490-L562
 [restart-draft]: ../../tests/integration/discovery/test_discovery_recovery.py#L297-L363
 [renewal]: ../../tests/integration/discovery/test_discovery_lease_takeover.py#L231-L300
-[declined]: ../../tests/integration/discovery/test_attempt_recovery.py#L160-L242
+[declined]: ../../tests/integration/discovery/test_attempt_recovery.py#L161-L243
 [ordinal]: ../../tests/integration/discovery/test_discovery_intent.py#L63-L71
-[swapped]: ../../tests/integration/discovery/test_discovery_history.py#L358-L407
-[credentials]: ../../tests/integration/discovery/test_discovery_history.py#L501-L544
-[stage-stop]: ../../tests/integration/discovery/test_attempt_recovery.py#L661-L692
-[registration]: ../../tests/integration/discovery/test_attempt_recovery.py#L618-L658
-[cancellation]: ../../tests/integration/discovery/test_attempt_recovery.py#L326-L365
-[cached]: ../../tests/integration/discovery/test_discovery_history.py#L411-L463
-[marker]: ../../tests/integration/discovery/test_attempt_recovery.py#L696-L754
+[swapped]: ../../tests/integration/discovery/test_discovery_history.py#L360-L409
+[credentials]: ../../tests/integration/discovery/test_discovery_history.py#L503-L546
+[stage-stop]: ../../tests/integration/discovery/test_attempt_recovery.py#L662-L693
+[registration]: ../../tests/integration/discovery/test_attempt_recovery.py#L619-L659
+[cancellation]: ../../tests/integration/discovery/test_attempt_recovery.py#L327-L366
+[cached]: ../../tests/integration/discovery/test_discovery_history.py#L413-L465
+[marker]: ../../tests/integration/discovery/test_attempt_recovery.py#L697-L755
 [key]: ../../tests/integration/discovery/test_discovery_intent.py#L74-L129
-[provider]: ../../tests/integration/discovery/test_managed_receipts.py#L609-L686
+[provider]: ../../tests/integration/discovery/test_managed_receipts.py#L627-L704
 [questions]: ../../tests/integration/discovery/test_schema_discovery.py#L1833-L1881
 [mapping-batch]: ../../tests/integration/discovery/test_schema_discovery.py#L1564-L1601
 [mapping]: ../../tests/integration/discovery/test_schema_discovery.py#L1529-L1561
 [reopened-review]: ../../tests/integration/discovery/test_schema_discovery.py#L640-L722
+[gaps]: ../../tests/integration/discovery/test_attempt_recovery.py#L759-L826
+[continuation-key]: ../../tests/integration/discovery/test_discovery_intent.py#L266-L283
+[rejected]: ../../tests/integration/discovery/test_managed_receipts.py#L710-L773
+[nested-capture]: ../../tests/integration/discovery/test_discovery_history.py#L550-L597
+[discovery-retry]: ../../tests/integration/sdk/test_workspace_record_identity.py#L963-L1044
+[focused]: ../../tests/integration/discovery/test_focused_omissions.py#L153-L206

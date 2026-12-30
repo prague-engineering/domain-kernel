@@ -192,6 +192,7 @@ class DiscoveryIntent:
         return replace(
             run,
             ledger=ExecutionLedger(
+                index=(),
                 intent=key.fingerprint("intent", fields),
                 profile=policy,
                 key_version=key.version,

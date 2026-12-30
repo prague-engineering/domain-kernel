@@ -257,7 +257,30 @@ async def test_experiment_starts_over_and_only_continuation_reads_deferred_span(
         await model.continue_discovery(run_id=parent.id, idempotency_key="continuation")
         == continued
     )
+    await _refuse_missing_continuation_key(
+        model=model, parent=parent, child=continued, path=tmp_path
+    )
     assert len(requests) == count
+
+
+async def _refuse_missing_continuation_key(
+    *, model: dk.Model, parent: dk.DiscoveryResult, child: dk.DiscoveryResult, path: Path
+) -> None:
+    key = path / ".domain-kernel" / "inference" / "receipt-key.sqlite3"
+    backup = key.with_name("original.sqlite3")
+    before = await model.get_audit_history()
+    runs = await model.list_discovery_runs()
+    _ = await asyncio.to_thread(key.rename, backup)
+    for alias in ("continuation", "another-alias", None):
+        with pytest.raises(dk.IdempotencyConflictError):
+            _ = await model.continue_discovery(run_id=parent.id, idempotency_key=alias)
+        assert not await asyncio.to_thread(key.exists)
+        assert await model.get_audit_history() == before
+        assert await model.list_discovery_runs() == runs
+    _ = await asyncio.to_thread(backup.rename, key)
+    assert (
+        await model.continue_discovery(run_id=parent.id, idempotency_key="another-alias") == child
+    )
 
 
 def _outstanding_coverage(history: dk.DiscoveryHistory, source: dk.SourceRevision) -> None:

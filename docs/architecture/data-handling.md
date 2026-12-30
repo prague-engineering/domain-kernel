@@ -271,6 +271,9 @@ same protected inference state to match a new discovery submission to
 a saved intent or to resume a run. Reusing an existing protected run key
 requires its original key version. If that version is unavailable, the
 SDK refuses the submission without creating replacement key material.
+A continuation retry resolves its registered child first, even if a new
+caller key refers to that child through the parent. A new child can use a
+different key version from its parent.
 An inaccessible or stale experiment parent also fails before provisioning.
 The SDK exposes a version identifier and HMAC-SHA256 commitments. Never
 copy the key into a log, issue, verification report or model bundle.
@@ -287,8 +290,14 @@ bodies locally and releases no data to a provider.
 Host integrations must supply public model and request identifiers and
 keep credentials out of responses. Coordinated discovery refuses
 recognizable authentication metadata before journal capture or admission.
+Both managed routes check provider identifiers before normalizing full
+or truncated replies. A rejected reply can still report usage. Reading
+a coordinated journal also checks its identifiers before returning data.
 A host still controls its own diagnostics and private transport.
 
+For nested journals, inspection checks each body independently across
+authorized stores for that attempt. A journal that omitted a reply cannot
+mask a matching reply in another store.
 The request and response each report `available`, `omitted`, `removed`,
 `restricted` or `unknown`. An omitted body was never committed for capture.
 An inaccessible store or missing key can leave availability restricted.

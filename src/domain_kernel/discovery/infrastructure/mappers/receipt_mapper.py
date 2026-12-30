@@ -24,16 +24,17 @@ class ReceiptMapper:
 
     @staticmethod
     def echo(*, body: bytes, credential: str) -> bool:
-        """Refuse a credential echoed directly or as escaped JSON before vendor processing."""
+        """Reject credential echoes and private identifiers before vendor processing."""
         if credential.encode() in body:
             return True
-        if b"\\" not in body:
-            return False
         try:
             data = _OBJECT.validate_json(body)
         except ValidationError:
             return False
-        return credential.encode() in _OBJECT.dump_json(data)
+        return any(
+            AttemptPolicy.restricted_identifier(data.get(field))
+            for field in ("id", "model", "model_snapshot")
+        ) or (b"\\" in body and credential.encode() in _OBJECT.dump_json(data))
 
     @staticmethod
     def _object(value: JsonValue) -> dict[str, JsonValue]:

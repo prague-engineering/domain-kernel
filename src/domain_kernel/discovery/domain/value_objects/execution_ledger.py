@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
+
+from domain_kernel.discovery.domain.value_objects.invocation_index import InvocationIndex
 
 if TYPE_CHECKING:
     from domain_kernel.discovery.domain.value_objects.execution_profile import ExecutionProfile
@@ -21,7 +23,25 @@ class ExecutionLedger:
     key_version: str
     profile: ExecutionProfile
     processings: tuple[tuple[str, ...], ...]
+    index: tuple[InvocationIndex, ...]
     invocations: tuple[InvocationRecord, ...] = ()
+
+    @property
+    def complete(self) -> bool:
+        """Require affirmative evidence of each entry before advancing a checkpoint."""
+        return self.index == tuple(
+            InvocationIndex.capture(reader=item.header) for item in self.invocations
+        ) and all(req.complete_history for item in self.invocations for req in item.header.requests)
+
+    def checkpoint(self, *, invocations: tuple[InvocationRecord, ...]) -> ExecutionLedger:
+        """Only the fenced writer advances the index. Restoration never rebuilds it."""
+        if not self.complete:
+            raise ValueError("Restore all recorded requests before advancing discovery.")
+        return replace(
+            self,
+            invocations=invocations,
+            index=tuple(InvocationIndex.capture(reader=item.header) for item in invocations),
+        )
 
     def __post_init__(self) -> None:
         """Require protected, versioned identities and an explicit inventory."""
@@ -34,22 +54,31 @@ class ExecutionLedger:
             )
         ):
             raise ValueError("Restore the complete discovery execution header.")
+        owners = {item.id: item for item in self.index}
+        requests = [slot for item in self.index for slot in item.requests]
+        attempts = [key for slot in requests for key in slot.reservation_ids]
+        if (
+            len(owners) != len(self.index)
+            or len({slot.id for slot in requests}) != len(requests)
+            or len(set(attempts)) != len(attempts)
+        ):
+            raise ValueError("Keep separate invocation, request and reservation identities.")
         preceding = None
         keys: set[str] = set()
-        attempts: set[str] = set()
-        for item in self.invocations:
-            if item.key in keys or item.header.predecessor_id != preceding:
-                raise ValueError("Keep the original invocation lineage.")
-            keys.add(item.key)
-            preceding = item.header.id
-            owned = [key for req in item.header.requests for key in req.reservation_ids]
-            if (
-                len(owned) != len(set(owned))
-                or attempts.intersection(owned)
-                or any(capture.attempt_id not in owned for capture in item.captures)
-                or any(req.policy != item.header.policy for req in item.header.requests)
-            ):
-                raise ValueError("Restore the authorized attempt and capture correspondence.")
-            attempts.update(owned)
-        if len({item.header.id for item in self.invocations}) != len(self.invocations):
-            raise ValueError("Keep a separate namespace for each invocation.")
+        remaining = iter(self.invocations)
+        record = next(remaining, None)
+        for entry in self.index:
+            if record is not None and record.header.id == entry.id:
+                if record.key in keys or record.header.predecessor_id != preceding:
+                    raise ValueError("Keep the original invocation lineage.")
+                keys.add(record.key)
+                entry.check(reader=record.header)
+                owned = {key for slot in entry.requests for key in slot.reservation_ids}
+                if any(capture.attempt_id not in owned for capture in record.captures) or any(
+                    req.policy != record.header.policy for req in record.header.requests
+                ):
+                    raise ValueError("Restore the authorized attempt and capture correspondence.")
+                record = next(remaining, None)
+            preceding = entry.id
+        if record is not None:
+            raise ValueError("Keep each invocation in its original position.")

@@ -12,6 +12,7 @@ import domain_kernel as dk
 from domain_kernel.discovery.application.policies.attempt_policy import AttemptPolicy
 from domain_kernel.discovery.application.value_objects.execution_key import ExecutionKey
 from domain_kernel.discovery.infrastructure.mappers.receipt_mapper import ReceiptMapper
+from domain_kernel.discovery.infrastructure.replay.journal_reply import JournalReply
 
 _LIMIT = 4
 
@@ -119,3 +120,12 @@ def test_unknown_duration_cannot_turn_into_a_timestampless_measurement() -> None
         _ = replace(marker, started_at=marker.started_at.replace(tzinfo=None))
     with pytest.raises(ValueError, match="interval"):
         _ = replace(marker, ended_at=marker.started_at, elapsed_seconds=float("nan"))
+
+
+def test_escaped_private_identifiers_cannot_reenter_through_a_coordinated_capture() -> None:
+    assert ReceiptMapper.echo(body=b'{"id":"Be\\u0061rer fixture"}', credential="different")
+    reply = dk.ModelResponse(output_json="{}", model_id="sk-fixture")
+    payload = JournalReply.codec.dump_json(reply)
+    with pytest.raises(dk.ReplayUnavailableError):
+        _ = JournalReply.checked(payload=payload, coordinated=True)
+    assert JournalReply.checked(payload=payload, coordinated=False) == reply

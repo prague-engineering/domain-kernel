@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 import domain_kernel as dk
 from domain_kernel._history_access import WorkspaceHistoryAccess
 from domain_kernel.discovery.application.services import request_recorder
+from domain_kernel.shared.application.protocols.pending_dispatches import PendingDispatches
 from domain_kernel.shared.infrastructure.persistence.repositories import (
     sqlalchemy_idempotency_repository as idempotency,
 )
@@ -752,3 +753,74 @@ async def test_surviving_pending_marker_contradicts_incomplete_attempt_history(
     assert len(calls) == count
     async with resources() as tx, tx.begin(read_only=True):
         assert await tx.discovery_runs.get(scope=result.scope, run_id=result.id) == incomplete
+
+
+@pytest.mark.parametrize("mask", ["chain", "request", "invocation", "pending", "second"])
+async def test_dispatch_gap_survives_loss_of_the_request_header(
+    tmp_path: Path, database_backend: DatabaseBackend, mask: str
+) -> None:
+    calls: list[str] = []
+    interrupted = mask in {"invocation", "pending", "second"}
+
+    class Controlled:
+        supports_schema_discovery: bool = True
+
+        async def generate(self, *, request: dk.ModelRequest) -> dk.ModelResponse:
+            calls.append(request.request_id)
+            if interrupted and (mask != "second" or len(calls) > 1):
+                raise TimeoutError
+            return await V23Gateway().generate(request=request)
+
+    model, source = await create_discovery_workspace(
+        path=tmp_path, gateway=Controlled(), config=database_backend.config
+    )
+    result = await model.discover(sources=[source], idempotency_key="receipt")
+    before = await model.get_discovery_history(run_id=result.id)
+    (reader,) = before.invocations
+    missing = reader.requests[-1 if interrupted else 0]
+    count = len(calls)
+    assert count == len(reader.requests) > 0
+    assert missing.attempts[-1].uncertain == interrupted
+    resources = database_backend.factory()
+    async with resources() as tx, tx.begin():
+        stored = await tx.discovery_runs.get(scope=result.scope, run_id=result.id)
+        assert stored.ledger is not None
+        (record,) = stored.ledger.invocations
+        requests = tuple(r for r in reader.requests if r.id != missing.id)
+        if mask == "chain":
+            requests = (replace(missing, reservation_ids=(), attempts=()), *requests)
+        changed = replace(record, header=replace(record.header, requests=requests))
+        damaged = replace(
+            stored,
+            snapshot=replace(result, version=result.version + 1),
+            ledger=replace(stored.ledger, invocations=() if mask == "invocation" else (changed,)),
+        )
+        await tx.discovery_runs.save(run=damaged, expected_version=result.version)
+    async with resources() as tx, tx.begin(read_only=True):
+        assert isinstance(tx.operations, PendingDispatches)
+        pending = await tx.operations.pending_attempts(
+            scope=result.scope, keys=frozenset({missing.id})
+        )
+        assert pending == ({missing.id: missing.attempts[-1].id} if interrupted else {})
+
+    async def inspect() -> dk.DiscoveryHistory:
+        client = dk.Client(actor="editor", config=database_backend.config)
+        reopened = await (await client.get_project(name="recruitment")).get_model(name="locators")
+        return await reopened.get_discovery_history(run_id=result.id)
+
+    history = await inspect()
+    assert await inspect() == history
+    (step,) = (s for s in history.outstanding_steps if s.request_id == missing.id)
+    assert step.dispatch == step.measurement_source == "unknown"
+    assert step.invocation_id == reader.id
+    assert step.outcome is None
+    assert all(s.dispatch != "unreserved" for s in history.outstanding_steps)
+    for earlier in before.completed_steps:
+        if earlier.request_id != missing.id:
+            assert earlier in history.completed_steps
+    if interrupted:
+        with pytest.raises(dk.StaleStateError):
+            _ = await model.resume_discovery(run_id=result.id)
+    assert len(calls) == count
+    async with resources() as tx, tx.begin(read_only=True):
+        assert await tx.discovery_runs.get(scope=result.scope, run_id=result.id) == damaged

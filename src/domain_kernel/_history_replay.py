@@ -20,16 +20,29 @@ if TYPE_CHECKING:
     from domain_kernel.discovery.domain.value_objects.capture_reference import CaptureReference
 
 
+type _Status = Literal["available", "omitted", "restricted", "removed", "unknown"]
+
+
+def _best(first: _Status, second: _Status) -> _Status:
+    """Prefer a verified body, then preserve any unresolved access or integrity limit."""
+    priority = ("omitted", "removed", "unknown", "restricted", "available")
+    return first if priority.index(first) >= priority.index(second) else second
+
+
 def _check(
-    *, journal: Journal, key: ExecutionKey, capture: CaptureReference, category: DataCategory
-) -> Literal["available", "omitted", "restricted", "removed", "unknown"]:
+    *, journal: Journal | None, key: ExecutionKey, capture: CaptureReference, category: DataCategory
+) -> _Status:
     """Read only the selected column, and only under a current independent grant."""
     reply = category is DataCategory.MODEL_RESPONSE
     expected = capture.response if reply else capture.request
     if expected is None:
         return "omitted"
-    if (reply and not journal.readable) or not journal.access.allows(
-        action=DataAction.READ, category=category, reference=capture.entry
+    if (
+        journal is None
+        or (reply and not journal.readable)
+        or not journal.access.allows(
+            action=DataAction.READ, category=category, reference=capture.entry
+        )
     ):
         return "restricted"
     try:
@@ -49,23 +62,41 @@ def _check(
         return "unknown"
     if row is None or row[0] is None:
         return "removed"
+    payload = row[0]
     intact = (
-        not reply or JournalReply.digest(key=key, entry=capture.entry, payload=row[0]) == row[1]
+        _intact_reply(
+            key=key, entry=capture.entry, payload=payload, digest=row[1], expected=expected
+        )
+        if reply
+        else key.body("journal-request", payload) == expected
     )
-    observed = key.body("journal-response" if reply else "journal-request", row[0])
-    return "available" if intact and observed == expected else "unknown"
+    return "available" if intact else "unknown"
+
+
+def _intact_reply(
+    *, key: ExecutionKey, entry: str, payload: bytes, digest: str | None, expected: str
+) -> bool:
+    """Require the same integrity and metadata checks as an actual response read."""
+    if (
+        JournalReply.digest(key=key, entry=entry, payload=payload) != digest
+        or key.body("journal-response", payload) != expected
+    ):
+        return False
+    try:
+        _ = JournalReply.checked(payload=payload, coordinated=True)
+    except ReplayUnavailableError:
+        return False
+    return True
 
 
 def availability(
     *, stores: tuple[Journal, ...], key: ExecutionKey, captures: tuple[CaptureReference, ...]
 ) -> dict[str, ReplayAvailability]:
-    """Only configured paths can contribute exact, matching body pairs."""
+    """Combine independent body observations only within the same committed attempt."""
     bindings = {key.fingerprint("journal", str(j.path.absolute())): j for j in stores}
     result: dict[str, ReplayAvailability] = {}
     for capture in captures:
         journal = bindings.get(capture.journal)
-        if journal is None:
-            continue
         observed = ReplayAvailability(
             request=_check(
                 journal=journal, key=key, capture=capture, category=DataCategory.MODEL_REQUEST
@@ -75,6 +106,12 @@ def availability(
             ),
         )
         prior = result.get(capture.attempt_id)
-        if prior is None or observed.available:
-            result[capture.attempt_id] = observed
+        result[capture.attempt_id] = (
+            observed
+            if prior is None
+            else ReplayAvailability(
+                request=_best(prior.request, observed.request),
+                response=_best(prior.response, observed.response),
+            )
+        )
     return result
