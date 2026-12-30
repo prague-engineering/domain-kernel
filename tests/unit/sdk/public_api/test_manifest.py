@@ -161,6 +161,13 @@ def test_retired_greeting_and_only_approved_inventory_change() -> None:
         "RetentionRecord",
         "inspect_limits",
     }
+    documents = {
+        "DocumentIntake",
+        "FilesystemReader",
+        "InMemoryProcessing",
+        "PageRange",
+        "SourceSelectionLimits",
+    }
     execution = {
         "DuplicateRisk",
         "RecoveryAction",
@@ -181,6 +188,7 @@ def test_retired_greeting_and_only_approved_inventory_change() -> None:
     }
     added = (
         handling
+        | documents
         | storage
         | support
         | evidence
@@ -243,6 +251,19 @@ def test_contract_exists() -> None:
     manifest: Path = REPOSITORY_ROOT / "development/public_api/manifest.toml"
     assert manifest.is_file()
     verify(root=REPOSITORY_ROOT)
+
+
+def test_document_consumer_is_checked_in_its_installed_profile() -> None:
+    contract = Contract.load(root=REPOSITORY_ROOT)
+    assert "documents" not in contract.planned
+    (journey,) = contract.consumers_for(profile="documents")["documents"]
+    assert journey.consumer == "documents.ingest"
+    assert journey.primary == "Project.ingest_document"
+    assert {
+        "Project.ingest_document_revision",
+        "Project.ingest_documents",
+    } <= journey.advanced.keys()
+    assert "documents" not in contract.consumers_for(profile="core")
 
 
 def test_host_reasoning_is_experimental_and_builtin_reasoning_is_planned() -> None:

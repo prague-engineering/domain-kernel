@@ -23,3 +23,4 @@ class _Conversion:
     selected_pages: tuple[int, ...]
     page_status: Mapping[int, CoverageStatus]
     deferred_media: bool
+    page_count: int | None = None

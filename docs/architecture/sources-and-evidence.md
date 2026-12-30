@@ -34,7 +34,13 @@ Processing fingerprints remain separate from source identity. Parsing the same d
 
 Sources follow the shared [naming conventions](workspace-and-configuration.md#project-and-model-names).
 
-The SDK generates a permanent `SourceId` and a stable lookup name from the supplied display name, unless an explicit name is provided. Supplying `name` alone is also supported.
+The SDK generates a permanent `SourceId`. For `ingest_source` and an
+explicit `SourceInput` in `ingest_sources`, the SDK derives a stable lookup
+name from the supplied display name unless an explicit name is provided.
+Supplying `name` alone is also supported. For example, a file named
+`2026.md` with `display_name="Annual order"` gets the lookup name
+`annual-order`. The [document methods](#document-intake) derive a file's
+lookup name from its path. Supply `name="year-2026"` for this numeric stem.
 
 Source names are unique within the project's source catalog, independently of model names. Display names may repeat.
 
@@ -64,19 +70,258 @@ The `path` argument is shorthand for a location within the configured `inputs` r
 
 Use `ReaderLocation` when selecting a particular reader explicitly.
 
+### Document intake
+
+Use the [installed example](../../examples/config/document-intake.md) to
+choose a local parser, check its assets, run a capture and reopen a repeated
+amount after restart. The [qualification matrix](../evidence/dk1-023-document-matrix.md)
+identifies the exact digital structures, byte hashes and exclusions.
+
+| [Project operation](../../src/domain_kernel/project.py) | Contract |
+|---|---|
+| `ingest_document(document=...)` | Create one catalog source and return an exact `IngestedSource`. |
+| `ingest_document_revision(source=inspected, document=...)` | Pass the `Source` from `get_source`. Match the project, ID and current version before acquisition and at commit. A renamed file retains both existing catalog names. |
+| `ingest_documents(documents=...)` | Preserve explicit order. Use descriptors or `SourceInput` with per-item names, retention choices and retry keys. |
+| `ingest_documents(folder=...)` | Commit the complete guarded selection before opening children. Return individual results sorted by normalized relative path. |
+
+Bind the actor on `Client`. Supply exactly one batch selector. A file requires
+one relative `path` or a `ReaderLocation`. Paths use the configured `inputs`
+reader. The lookup name derives from the normalized relative path without
+its final extension. The display label defaults to the filename stem. For
+`Year 26/Net.Fees.md` these are `year-26-net-fees` and `Net.Fees`.
+Override either independently. Supply distinct names for colliding files.
+Use an explicit list when folder defaults would collide.
+
+For an explicit list, the SDK checks each copy permission before opening
+that input. A denial leaves other admitted items eligible for processing.
+For a folder-wide copy request, the SDK checks permission before listing.
+Reuse the returned `SourceInput` to retry a child. Document operations reserve
+`dk-document-entry-sha256:` followed by 64 lowercase hexadecimal digits for
+[generated child keys](../../src/domain_kernel/sources/application/manifests.py).
+An ordinary key that shares only the prefix remains available. Legacy source
+operations still accept caller keys without a matching manifest.
+
+A `Statement` or `ParsedSource` needs at least one name on creation.
+`name="order-27"` alone supplies both fields. `display_name="Order 27"`
+alone derives `order-27`. Supply a valid lookup name explicitly if the
+label cannot yield one. The revision operation takes neither naming argument.
+
+For a file, register the selected local parser. The document operations
+require normalized coverage. The older `ingest_source` route still permits
+original-only acquisition where supported. The document operations support
+the checked Markdown, CSV, PDF and conditional Office profiles. Keep ontology
+and other format families on their existing routes.
+
+#### Selection and receipt
+
+A PDF uses one-based physical page numbers. Omission and `None` select the
+whole document. `4`, `[4]` and `PageRange(start=4, end=4)` are equivalent.
+`[8, 4]` selects 4 and 8. `PageRange(start=4, end=8)` includes 5, 6 and 7
+as well. Sequences may combine individual numbers and disjoint inclusive
+ranges. The [descriptor](../../src/domain_kernel/sources/application/contracts.py)
+rejects non-integers, booleans, empty, nonpositive, reversed, duplicate and
+overlapping selections. The service checks the highest requested position
+before expanding ranges. Conversion checks physical existence. A folder
+always requests the full PDF. Exclude it from the folder when using an
+explicit subset.
+
+Document operations normalize page order before deriving the request
+and processing identities. The older source operations preserve the
+order of integer lists in parser options and keyed requests. This lets
+an existing citation reparse the original with its recorded options.
+Retry an earlier source request with the same page order.
+
+The [document receipt](../../src/domain_kernel/sources/domain/models.py)
+distinguishes four questions.
+
+1. `revision` identifies the source, original SHA-256, byte length and first
+   acquisition. For authored and host-normalized inputs the hash covers the
+   canonical supplied payload.
+2. `intake.processing` records the parser ID, version, normalized options
+   and processing fingerprint. Equivalent PDF sets share one selection for
+   the same input and profile. `intake.policy_fingerprint` separately binds
+   the processing and retention policy for replay.
+3. `intake.coverage` records processed, empty, unsupported, unreadable and
+   deferred locations. `intake.selected_pages` records the actual PDF set.
+   `intake.omitted` describes portions excluded from that set or table
+   selection. Only addressable material receives citations. A parser span
+   across a gap cannot admit unselected text through a derived chunk.
+4. A later [evidence reader](discovery-and-reconciliation.md#bounded-evidence-access)
+   can narrow a capture further. Intake creates no discovery run and makes
+   no inference request. An application must explicitly authorize a later use.
+
+Keep the processing selection with the revision. Two selections on identical
+bytes share a revision ID. The revision-only discovery entry point uses the
+latest ingestion for that revision. Replaying a previous receipt leaves the
+newer ingestion in place. Use the original citation for exact evidence and
+the inspected capture for a reader that accepts a capture pin.
+
+An extension must account for every physical page in a full PDF and every
+requested page in a subset. Its full inventory starts at one and has no
+holes. Report a precise unavailable status for a page with no usable content.
+An address marked processed requires corresponding evidence. The SDK
+[rejects conflicting statuses](../../src/domain_kernel/sources/domain/coverage_regions.py)
+where ranges intersect. Text offsets include the start and exclude the end
+within a page and section. Cell ranges include both corners on the same
+sheet. For example, an extension that cites `A3:B3` cannot mark `$B$3` as
+omitted. A trusted extension remains responsible for reporting the true
+last page. For a subset, the SDK
+[fills known page gaps](../../src/domain_kernel/sources/domain/page_omissions.py)
+while preserving more precise locators. It infers no pages beyond the
+last known position. A whole-page interval can use the reserved omission
+key `pdf/pages/5-8`. The selection, known extent and detailed omissions
+determine identity independently of how whole pages are grouped.
+For consecutive `ParsedChunk`
+values on one PDF page, start at zero and allow one separator character
+between chunks. Each physical page has its own offsets.
+
+Open the original `Evidence` with `get_evidence(evidence=citation)`.
+`EvidenceContent.occurrences(text=...)` returns all zero-based character
+offsets in that resolved passage, including overlaps. Resolve an exact row
+before calling `cell(locator=CellRange(sheet="csv", cells="B3"))`. The
+column and row must both belong to the cited sheet and record. Passage
+offsets refer to normalized characters. CSV row numbers count logical
+records including the header. Before a selected CSV header, the SDK
+records each omitted record's actual field count. Adjacent records with
+the same width can share an omission range. A one-field title above a
+two-field header occupies only `A1`. See [position checks](../../tests/integration/sources/test_document_formats.py)
+and [authored and cell checks](../../tests/integration/sources/test_document_intake.py).
+
+For document intake, absolute and relative A1 addresses identify the same
+cells. A table can contain its own row citations. Each such row must fit the
+table's sheet and columns and occupy one distinct physical row. Independent
+parts must have disjoint cell ranges. For example, `C8:D8` and `$D$8:E8`
+conflict, while `C8:D8` and `E8:F8` can coexist.
+
+A CSV or Excel extension must return [the selected rectangle](../../src/domain_kernel/sources/domain/table_selection.py)
+on each available sheet. Use `csv` for CSV and the original sheet names for
+Excel. Start the table at column A on the requested header. Cite data rows
+below it, with their full original width. Mark gaps such as blank worksheet
+rows explicitly. Report the rows above the header and every unselected
+worksheet as omitted. The SDK compares these positions with the original
+logical CSV records or the workbook's sheet bindings and cell extents
+before issuing a receipt. The extension remains responsible for extracting
+the actual values and describing unavailable content accurately.
+
+#### Inclusive resource controls
+
+Inspect `client.inspect_configuration().limits` for setting origins,
+`dk.inspect_limits(operation=project.ingest_documents, max_files=4)` for a
+batch, and `project.inspect_document_limits(document=descriptor)` for
+applicable parser and format ceilings. Successful document receipts carry
+`intake.limits`. A resource refusal carries `limit` and `observed` when
+known, including on an individual batch failure. Reading `explanation`
+uses the detached facts and requires no access to the original.
+
+The configuration and project reports identify the parsing clock with
+`ingest_document`. Each document operation reports its own name. The
+deadline also covers a reparse of a document citation by `get_evidence`.
+A retained excerpt, statement or supplied capture needs no file parser.
+For statements and supplied captures the receipt preserves the configured
+duration and origin and marks this deadline `INAPPLICABLE`.
+
+| Setting under `processing` | Default | Charged work |
+|---|---:|---|
+| `max_source_bytes` | 64 MiB | Original file or canonical supplied input |
+| `max_expanded_bytes` | 256 MiB | Cumulative archive expansion and normalized content checked at their respective boundaries. Statement text uses UTF-8 bytes. |
+| `max_pages` | 1,000 | Selected PDF count and highest physical page, including gaps. Docling also counts selected Excel worksheets. |
+| `max_table_cells` | 1,000,000 | Processed table extents, including headers. Excel charges the whole workbook, including omitted sheets. |
+| `max_tables` | 128 | Tables in one input, including every worksheet in an Excel workbook |
+| `max_concurrent_sources` | 2 | Files, statements and supplied captures share client slots. Excess work queues. |
+| `parse_timeout_seconds` | 300 | One monotonic deadline from parser submission through normalization |
+
+One MiB is 1,048,576 bytes. Check the [format bounds](../../src/domain_kernel/sources/domain/bounds.py)
+for Office archive sizes, table dimensions, section labels and result
+transport. A caller override must be a positive integer. Python `None`
+disables the SDK parsing timer only. Folder traversal has its own 60-second
+clock. Neither waiting for a slot nor listing spends a document's time.
+A new page or internal retry does not restart the document clock.
+The [supervisor](../../src/domain_kernel/sources/application/deadlines.py)
+samples completion inside the operation, accepts exact equality and discards
+late results. Scheduling delays after completion do not extend elapsed time.
+
+The [native mapper](../../src/domain_kernel/sources/infrastructure/mappers/docling_document_mapper.py)
+counts text, table contents and chunks produced across the converted interval
+before selecting evidence. The SDK also bounds the output of each parser
+independently. File excerpts use normalized UTF-8 bytes on reopening. Count
+shared table headers once per table within a read. Serialization of coordinates
+has a separate storage and transport cost. Statements use canonical source
+bytes and expanded text bytes. Both host-supplied byte checks use the
+canonical payload size. These checks use the active client's settings.
+
+The [SharePoint reader](../../src/domain_kernel/sources/infrastructure/sharepoint_reader.py)
+has a fixed 2 MiB metadata ceiling per response. Configuration inspection
+lists `reader.sharepoint.max_metadata_bytes` when this adapter is installed.
+Descriptor inspection and receipts include it only for that reader. Original
+downloads use `processing.max_source_bytes`.
+
+Use `inspect_limits(operation=project.get_evidence)` to check the active
+settings before resolving a citation. The SDK checks the physical page
+and cell extent of a retained part before returning it. Reopening an
+original also applies the recorded parser's format bounds. A smaller
+allowance can refuse a read without changing the saved receipt.
+If the page cap still admits the selection, changing only the representation
+of an omitted tail preserves the citation. Reusing an acquisition key still
+requires the original policy.
+
+Parser identity checks can read local assets. They share the processing
+limit and run outside the event loop, including on an exact retry. The SDK
+checks the parser ID and version before opening a file, after acquisition
+and in the worker. Both fields must be nonblank text. The parsing clock
+starts at submission to the worker. Cancellation waits for an active
+asset check to release its slot.
+
+An unreadable profile, unavailable local runtime or local I/O failure
+during parser inspection, transfer or worker setup produces
+`MissingCapabilityError`. A parser that rejects its configuration in the
+worker can also report `ConfigurationError` to trigger this diagnosis.
+The host retains typed limit failures and cancellation separately.
+If the SDK cannot read the provider
+scope, list a page or open a selected file, it reports `SourceReadError`
+for the access failure.
+A batch records the affected item and continues with independent work.
+A failed listing admits no children from that folder. See the
+[reader recovery checks](../../tests/integration/sources/test_document_selection.py).
+
+The [worker](../../src/domain_kernel/sources/infrastructure/parser_process.py)
+owns one terminable parser process and temporary directory. It preserves
+the host's vocabulary cache selection separately from scratch space and
+[verifies the vocabulary again](../../tests/integration/sources/test_document_assets.py)
+before using it. The worker keeps its pipe open after sending a reply.
+This lets the parent terminate its process group on POSIX while the leader
+still exists. The parent joins the worker before returning its slot.
+Host cancellation propagates separately from `ResourceLimitError`. The
+process inherits host privileges. The [host isolation and retention rules](data-handling.md#provision-local-assets)
+still apply. Extensions must support process spawning. Their declared
+`parse_timeout_seconds` ceiling, if any, remains binding when the SDK
+clock is disabled. See the [clock and cancellation checks](../../tests/integration/sources/test_document_deadlines.py).
+
+The SDK stops a cancelled local traversal between entries. Each slot stays
+occupied until blocking reads, archive verification and original writes
+finish. A blocked operating system call or host credential callback can
+delay cleanup. Use bounded provider, credential and filesystem operations.
+An authorized copy can finish during cancellation. Retry with the same
+key to reconcile that copy with its durable intent.
+
+A keyed retry compares the active parser identity, options, source guard
+and processing policy before another acquisition. Restore the exact
+settings for a replay. Use an intentional new acquisition and fresh key for
+a changed policy. A failed parse issues no new revision. A prior receipt
+remains addressable subject to [retention and availability](#retention-and-availability).
+The [folder replay checks](../../tests/integration/sources/test_document_selection.py)
+exercise first-listing failure, changed directories and subset retries.
+
 ### Ingest a file
 
 ```python id="4n8mxk"
 from domain_kernel import PDF, Excel, ReaderLocation
 
 components = await project.ingest_source(
-    actor="user:model-editor",
     source=Excel(path="components.xlsx"),
     display_name="Components",
 )
 
 policy = await project.ingest_source(
-    actor="user:model-editor",
     source=PDF(
         location=ReaderLocation(
             reader="inputs",
@@ -103,7 +348,6 @@ For example, a component spreadsheet may contain columns for component numbers, 
 
 ```python id="ug8kn2"
 profile = await project.profile_source(
-    actor="user:model-editor",
     revision=components.revision,
 )
 
@@ -155,7 +399,7 @@ Normalized PDF evidence spans use offsets within the extracted text of a page.
 
 Word evidence spans use offsets in document order and may identify a heading or table.
 
-Enable `Retention(extracted_text=True)` to preserve normalized document content for subsequent evidence inspection.
+Enable `DataRetentionPolicy(extracted_text=True)` to preserve normalized document content for subsequent evidence inspection.
 
 SQLite schema version 10 introduces the retained-document table. Upgrading earlier supported schemas remains an explicit deployment operation.
 
@@ -170,7 +414,7 @@ Applications can ingest several independently named sources or select files from
 - `SourceInput` groups a source descriptor with its naming, retention and retry arguments.
 - `SourceFolder` expands a folder or storage prefix into individual sources.
 
-Bare file descriptors are not valid batch entries. The batch actor applies to every item.
+Use typed entries for `ingest_sources()`. The [document batch](#document-intake) also accepts bare descriptors in its explicit list. The client actor applies to every item.
 
 A folder is a selection mechanism rather than a combined document. Every selected file retains its own source identity and revision.
 
@@ -190,7 +434,6 @@ from domain_kernel import (
 )
 
 batch = await project.ingest_sources(
-    actor="user:model-editor",
     sources=[
         SourceInput(
             display_name="Suppliers",
@@ -262,7 +505,10 @@ print(f"Ingested: {len(batch.successes)}")
 print(f"Failed: {len(batch.failures)}")
 ```
 
-The operation inherits the configured source-processing and file-selection limits.
+The operation inherits the configured size, concurrency and file-selection
+limits. A legacy parser receives the configured processing settings, but
+`ingest_sources` does not enforce a per-file parsing deadline. Use
+`ingest_documents` for supervised parsing and timeout recovery.
 
 Successful revisions remain available even when other independently selected sources fail.
 
@@ -330,7 +576,7 @@ IDs remain independently generated by the SDK.
 
 Invalid names and collisions fail rather than receiving suffixes.
 
-Equivalent overlapping selections referring to the same reader and provider identity are coalesced, linking their retry keys to one outcome.
+For `ingest_sources()`, equivalent overlapping selections referring to the same reader and provider identity are coalesced, linking their retry keys to one outcome. The explicit document list preserves independently named captures of the same file.
 
 Conflicting naming choices, descriptor options or provider pins fail explicitly.
 
@@ -353,7 +599,14 @@ Positive per-call overrides may lower these ceilings but cannot exceed the confi
 
 A fixed worker pool shares the client's processing capacity across simultaneous batch and individual ingestion operations.
 
-Listing budgets apply across the entire call, including entries removed by filters. The selected-file limit counts files after deduplication, including files whose formats are unsupported.
+Listing budgets apply across the entire call, including entries removed by filters. The selected-file limit includes unsupported formats and counts each independently named document. The general source batch counts files after deduplication.
+
+The SDK checks the remaining allowance on every continuation. It can probe
+one further entry to distinguish an empty page from an exceeded limit.
+Custom readers must honor the requested page size, which can decrease
+between calls. S3 reduces `MaxKeys`. Graph requires the original opaque
+continuation URL. Its metadata byte limit still applies. The reader checks
+the returned count before mapping an excess page to drive items.
 
 The SDK expands and checks selections before reading their contents.
 
@@ -429,9 +682,20 @@ Matching retries reuse the recorded selection. Newly arrived files require a new
 
 A failed listing may be retried until its first complete capture.
 
-Manifest metadata, attribution and the replay outcome commit together before child ingestion begins. Individual source commits remain independent and attributed.
+The SDK renews the selection claim in short transactions while the operation
+waits for a slot and lists the folder. The listing clock starts on admission.
+Losing the claim stops the listing. Only the current owner can commit the
+manifest, attribution and replay outcome together before child ingestion
+begins. Each child has its own commit and attribution.
 
 Generated child keys preserve their manifest guards, including when retrying only a subset of the selected files.
+
+For a listed S3 object or SharePoint item, the reader verifies the entry's
+identity and ETag before returning bytes. `FileOrigin.provider_version`
+records the acquired version. When the verified listing token differs,
+`FileOrigin.listing_version` preserves it for guarded replay and copy
+recovery. Reopening original bytes still requires the acquired version
+and digest. See the [provider checks](../../tests/integration/sources/infrastructure/test_remote_adapters.py).
 
 Explicit `SourceInput` keys retain the ordinary single-source replay contract.
 
@@ -439,11 +703,11 @@ Omitting a key creates fresh invocation intent without a cross-call replay guara
 
 A folder listing is not an atomic snapshot of a live storage system. The SDK hashes file bytes during acquisition and must honor available provider pins or fail.
 
-A new scan does not silently update or remove existing sources. Changed content requires `ingest_source_revision()`.
+A new scan does not silently update or remove existing sources. For changed content use `ingest_document_revision()` with the inspected source or the corresponding `ingest_source_revision()` route.
 
 ### Single-source transaction guarantees
 
-Individual ingestion commands require an actor and support scoped idempotency.
+Individual ingestion commands use the client actor and support scoped idempotency.
 
 A matching retry returns the recorded result before duplicate-name checks or another read of the input. Changed request content under the same key produces a conflict.
 
@@ -461,7 +725,6 @@ The application decides whether to proceed with the successfully captured revisi
 
 ```python id="hdpx4f"
 run = await model.discover(
-    actor="user:model-editor",
     sources=batch.revisions,
 )
 ```
@@ -556,7 +819,11 @@ When retrieving evidence, the SDK may use:
 - A verified archive in a configured readable original store.
 - An exact host-parsed capture recovered through its configured resolver.
 
-Whatever recovery path is used, the content must match the recorded source revision and applicable processing contract.
+Every recovery path must match the recorded source revision and processing
+contract. Reopening original bytes from either a live file or a managed
+archive applies the [current byte limit](../../src/domain_kernel/sources/infrastructure/filesystem_content.py).
+A refusal reports the active `get_evidence` setting, the observed length
+and the matching explanation. See the [recovery checks](../../tests/integration/sources/test_document_recovery.py).
 
 If a supplier replaces a catalog after a model has been published, the updated document cannot substitute for the original evidence.
 
@@ -596,7 +863,6 @@ owner = Person(
 )
 
 statement = await project.ingest_source(
-    actor="user:model-editor",
     display_name="Component identifier meaning",
     source=Statement(
         text=("Component numbers identify catalog entries, not individual physical units."),
@@ -693,7 +959,6 @@ from domain_kernel import (
 )
 
 capture = await project.ingest_source(
-    actor="user:model-editor",
     display_name="Parsed catalog policy",
     source=ParsedSource(
         origin=ParsedSourceOrigin(
@@ -748,7 +1013,6 @@ Once captured, host-parsed revisions can participate in the ordinary discovery w
 
 ```python id="h2nx7j"
 run = await model.discover(
-    actor="user:model-editor",
     sources=[capture.revision],
 )
 ```

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import AsyncExitStack, asynccontextmanager, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from io import BytesIO
@@ -17,6 +17,7 @@ from zipfile import BadZipFile, ZipFile
 from pydantic import TypeAdapter
 
 from domain_kernel.data_handling import DataAccess, DataAction, DataCategory, granted
+from domain_kernel.limits import document_limits
 from domain_kernel.shared.application.commands.deliver_artifact_command import (
     DeliverArtifactCommand,
 )
@@ -77,6 +78,14 @@ from domain_kernel.sources.application.contracts import (
     Word,
     document_kind,
 )
+from domain_kernel.sources.application.deadlines import run_blocking, supervise
+from domain_kernel.sources.application.document_inputs import check_inventory, require_profile
+from domain_kernel.sources.application.document_parsing import (
+    DOCUMENT_FINGERPRINT,
+    DocumentJob,
+    parser_identity,
+    profile_limits,
+)
 from domain_kernel.sources.application.evidence_integrity import evidence_digest
 from domain_kernel.sources.application.file_parsing import (
     FileParsing,
@@ -84,7 +93,7 @@ from domain_kernel.sources.application.file_parsing import (
     resolve_document,
     run_parser,
 )
-from domain_kernel.sources.application.manifests import SourceManifest
+from domain_kernel.sources.application.manifests import SourceManifest, is_document_child_key
 from domain_kernel.sources.application.mappers.statement_mapper import StatementMapper
 from domain_kernel.sources.application.parsed_sources import (
     capture_excerpts,
@@ -110,7 +119,13 @@ from domain_kernel.sources.application.statements import (
     capture_statement,
     resolve_statement,
 )
-from domain_kernel.sources.domain.coverage import CoverageStatus
+from domain_kernel.sources.domain.bounds import (
+    TIMEOUT_PATH,
+    BoundExceededError,
+    read_size,
+    supplied_limits,
+)
+from domain_kernel.sources.domain.coverage import CoverageStatus, CoverageUnit
 from domain_kernel.sources.domain.document_formats import DocumentFormat
 from domain_kernel.sources.domain.errors.evidence_unavailable_error import EvidenceUnavailableError
 from domain_kernel.sources.domain.errors.source_already_exists_error import SourceAlreadyExistsError
@@ -122,6 +137,7 @@ from domain_kernel.sources.domain.errors.source_unavailable_error import SourceU
 from domain_kernel.sources.domain.identifiers.source_id import SourceId
 from domain_kernel.sources.domain.identifiers.source_revision_id import SourceRevisionId
 from domain_kernel.sources.domain.models import (
+    DocumentIntake,
     Evidence,
     EvidenceContent,
     FileOrigin,
@@ -138,12 +154,22 @@ from domain_kernel.sources.domain.models import (
 from domain_kernel.sources.domain.parsed import ParsedPayload, ParsedSourceOrigin
 from domain_kernel.sources.domain.parsed_codec import canonical_capture
 from domain_kernel.sources.domain.statements import StatementOrigin, StatementPayload
+from domain_kernel.sources.domain.table_coordinates import require_table_coordinates
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Mapping, Sequence
+    from collections.abc import (
+        AsyncGenerator,
+        Awaitable,
+        Callable,
+        Coroutine,
+        Generator,
+        Mapping,
+        Sequence,
+    )
 
     from domain_kernel.configuration import SourceSelectionLimits
     from domain_kernel.data_handling import DataAuthority
+    from domain_kernel.limits import LimitRecord, LimitReport
     from domain_kernel.projects.domain.identifiers.project_id import ProjectId
     from domain_kernel.shared.application.idempotency.lease import Lease
     from domain_kernel.shared.application.protocols.deliver_artifact import DeliverArtifact
@@ -155,6 +181,7 @@ if TYPE_CHECKING:
         SourceDescriptor,
         SourceEntry,
     )
+    from domain_kernel.sources.application.document_parsing import DocumentWorker, NormalizedFile
     from domain_kernel.sources.application.ports import (
         FormatParser,
         OriginalStore,
@@ -176,6 +203,16 @@ class CaptureRequest:
     retain_original: CopyTo | None = None
     idempotency_key: str | None = None
     expected_entry: SourceEntry | None = None
+    inspected: Source | None = None
+    document_limits: LimitReport | None = None
+    implementation: tuple[str, str] | None = None
+
+    def guard(self, *, current: Source) -> None:
+        """A renamed file must still be written against the inspected identity."""
+        if self.inspected is not None and current != self.inspected:
+            raise StaleStateError(
+                message="Reload and inspect the current source before revising it."
+            )
 
     def file(self) -> FileDescriptor:
         """Select the explicitly typed file descriptor for file-only operations."""
@@ -202,6 +239,9 @@ class SourceRuntime:
     def __init__(  # noqa: PLR0913 - Independent configurable source boundaries.
         self,
         *,
+        document_worker: DocumentWorker,
+        source_limits: LimitReport,
+        reader_limits: Mapping[str, LimitRecord],
         readers: Mapping[str, SourceReader],
         parsers: Mapping[str, FormatParser],
         stores: Mapping[str, OriginalStore],
@@ -216,6 +256,12 @@ class SourceRuntime:
         actor: str = "local",
     ) -> None:
         """Capture named capabilities for this client's project handles."""
+        self.document_worker = document_worker
+        self._reader_limits = MappingProxyType(dict(reader_limits))
+        self.source_limits = replace(
+            source_limits, records=(*source_limits, *dict.fromkeys(reader_limits.values()))
+        )
+        self.evidence_limits = document_limits(limits=self.source_limits, operation="get_evidence")
         self.readers = MappingProxyType(dict(readers))
         self.parsers = MappingProxyType(dict(parsers))
         self.stores = MappingProxyType(dict(stores))
@@ -243,6 +289,85 @@ class SourceRuntime:
             raise RetentionDeniedError(
                 message="Obtain current permission for the selected source data and operation."
             )
+
+    async def inspect_parser(
+        self,
+        *,
+        parser: FormatParser,
+        descriptor: FileDescriptor,
+        limits: LimitReport,
+        document: bool,
+    ) -> tuple[LimitReport, tuple[str, str]]:
+        """Check active assets before replay or acquisition, outside the parse clock."""
+
+        def inspect() -> tuple[LimitReport, tuple[str, str]]:
+            if document:
+                self.document_worker.require(parser=parser)
+            report = profile_limits(
+                parser=parser if document else None, descriptor=descriptor, limits=limits
+            )
+            return report, parser_identity(parser=parser)
+
+        # A version lookup can read and hash an entire local asset directory.
+        # Release this slot before the reader independently acquires its own.
+        async with self.gate:
+            return await run_blocking(call=inspect)
+
+    async def normalize(
+        self, *, job: DocumentJob, content: bytes, report: LimitReport
+    ) -> NormalizedFile:
+        """Charge all parser stages to one clock, with no background work after return."""
+        try:
+            return await supervise(
+                limit=report[TIMEOUT_PATH],
+                work=self.document_worker.normalize(job=job, content=content),
+            )
+        except BoundExceededError as error:
+            raise error.reported(limits=report) from None
+
+    def applicable_limits(self, *, source: SourceDescriptor, limits: LimitReport) -> LimitReport:
+        """Bind file-specific limits only to work that uses the corresponding route."""
+        if isinstance(source, (Statement, ParsedSource)):
+            return supplied_limits(limits=limits)
+        if not self._reader_limits:
+            return limits
+        bound = self._reader_limits.get(source.resolved_location().reader)
+        return replace(
+            limits,
+            records=tuple(
+                item
+                for item in limits
+                if not item.path.startswith("reader.")
+                or (bound is not None and item.path == bound.path)
+            ),
+        )
+
+    def policy(self, *, request: CaptureRequest) -> ContentHash | None:
+        """Pin processing and retention independently of the calling batch's dispatch size."""
+        limits = request.document_limits
+        if limits is None:
+            return None
+        return Hashing.hash_json(
+            value=(
+                "document-intake-v1",
+                request.implementation,
+                tuple(
+                    (
+                        record.path,
+                        record.configured,
+                        record.origin.value,
+                        RecordCodec.to_value(value=record.constraints),
+                    )
+                    for record in limits
+                    if record.path.startswith(("processing.", "format.", "parser.", "reader."))
+                    and record.path != "processing.max_concurrent_sources"
+                ),
+                self.retain_parsed,
+                self.retain_excerpts,
+                self.allow_original_copies,
+                self.default_original_store,
+            )
+        )
 
     def require_capture(
         self, *, request: CaptureRequest, aliases: Sequence[CaptureRequest]
@@ -300,6 +425,15 @@ class SourceRuntime:
         return reader
 
 
+@contextmanager
+def _report_bounds(*, limits: LimitReport) -> Generator[None]:
+    """Describe the active read allowance without consulting a historical capture's settings."""
+    try:
+        yield
+    except BoundExceededError as error:
+        raise error.reported(limits=limits) from None
+
+
 @asynccontextmanager
 async def source_transaction(
     *,
@@ -310,6 +444,49 @@ async def source_transaction(
         if not isinstance(transaction, SourceTransaction):
             raise MissingCapabilityError(message="Configure durable source metadata persistence")
         yield transaction
+
+
+def reader_scope(*, reader: SourceReader) -> str:
+    """Require the configured provider identity before listing, acquisition and replay."""
+    try:
+        scope = reader.provider_scope
+    except OSError:
+        raise SourceReadError(message="Restore access to the configured reader binding.") from None
+    try:
+        TextValidation.require_text(value=scope, field="Provider scope")
+    except (TypeError, ValueError):
+        raise SourceReadError(
+            message="Configure a stable, nonblank provider scope on the reader."
+        ) from None
+    return scope
+
+
+@asynccontextmanager
+async def _open_selected(
+    *,
+    reader: SourceReader,
+    location: ReaderLocation,
+    limits: ProcessingLimits,
+    expected: SourceRevision | None,
+    expected_entry: SourceEntry | None,
+) -> AsyncGenerator[AcquiredSource]:
+    """Keep local reader failures within this acquisition, before any durable write."""
+    try:
+        async with reader.open(
+            location=location, limits=limits, expected=expected, expected_entry=expected_entry
+        ) as acquired:
+            yield acquired
+    except OSError:
+        raise SourceReadError(
+            message="Check read access to the selected source through its configured reader."
+        ) from None
+
+
+def _matches_listing(*, entry: SourceEntry | None, origin: FileOrigin) -> bool:
+    """Compare like guards for readers that acquire a more precise version than they list."""
+    if entry is None or entry.provider_version is None:
+        return True
+    return entry.provider_version == (origin.listing_version or origin.provider_version)
 
 
 def _source_intent(*, request: CaptureRequest) -> tuple[str | None, str | None]:
@@ -339,9 +516,13 @@ def original_key(*, project_id: ProjectId, digest: ContentHash) -> str:
 
 def _raw_bytes(*, acquired: AcquiredSource, max_bytes: int) -> bytes:
     _ = acquired.stream.seek(offset=0)
-    content = acquired.stream.read(size=max_bytes + 1)
+    content = acquired.stream.read(size=read_size(extent=acquired.byte_length, maximum=max_bytes))
     if len(content) > max_bytes:
-        raise ResourceLimitError
+        raise BoundExceededError(
+            path="processing.max_source_bytes",
+            observed=len(content),
+            message="Select a smaller original file.",
+        )
     if (
         len(content) != acquired.byte_length
         or Hashing.hash_bytes(content=content) != acquired.content_hash
@@ -351,18 +532,36 @@ def _raw_bytes(*, acquired: AcquiredSource, max_bytes: int) -> bytes:
     return content
 
 
-def _verify_format(*, source: FileDescriptor, content: bytes, limits: ProcessingLimits) -> None:
+async def _checked_content(
+    *,
+    acquired: AcquiredSource,
+    descriptor: FileDescriptor,
+    limits: ProcessingLimits,
+    document: bool,
+) -> bytes:
+    """Keep the reader's buffer open and its slot occupied until verification finishes."""
+
+    def read() -> bytes:
+        content = _raw_bytes(acquired=acquired, max_bytes=limits.max_source_bytes)
+        _verify_format(source=descriptor, content=content, limits=limits, document=document)
+        return content
+
+    return await run_blocking(call=read)
+
+
+def _verify_format(
+    *, source: FileDescriptor, content: bytes, limits: ProcessingLimits, document: bool
+) -> None:
     kind = document_kind(descriptor=source)
     if kind is DocumentFormat.PDF:
         if not content.startswith(b"%PDF-"):
             raise SourceReadError(message="Supply the original bytes of a PDF file.")
-        if (
-            isinstance(source, PDF)
-            and source.pages is not None
-            and max(source.pages) > limits.max_pages
-        ):
-            raise ResourceLimitError(message="Select PDF pages within the configured limit")
+        if isinstance(source, PDF):
+            _ = source.selected_pages(max_pages=limits.max_pages)
 
+    if document and (kind is DocumentFormat.DOCX or kind is DocumentFormat.XLSX):
+        check_inventory(kind=kind, content=content, limits=limits)
+        return
     if kind is DocumentFormat.METS_GBS:
         _verify_tar(content=content, limits=limits)
     if kind in {
@@ -432,10 +631,20 @@ def _check_processing(
         expected = _format_fingerprint(descriptor=descriptor, implementation=("original-only", "1"))
     else:
         processing = profile.processing
+        if result.intake is not None and isinstance(descriptor, PDF) and descriptor.pages is None:
+            descriptor = descriptor.model_copy(update={"pages": result.intake.selected_pages})
         if processing.parser_options is not None and processing.parser_options != (
             descriptor.model_dump_json(exclude={"path", "location", "expected_hash"})
         ):
             raise IdempotencyConflictError
+        if result.intake is not None:
+            if result.intake.processing != processing or not processing.fingerprint.startswith(
+                DOCUMENT_FINGERPRINT
+            ):
+                raise IdempotencyConflictError
+            # The outcome version authenticates the complete normalized result as well as
+            # the saved options. Rechecking its contents would acquire a new document.
+            return
         expected = _format_fingerprint(
             descriptor=descriptor, implementation=(processing.parser_id, processing.parser_version)
         )
@@ -454,6 +663,47 @@ def _check_processing(
             expected = empty.capture_fingerprint(configuration_fingerprint=expected)
     if result.processing_fingerprint != expected:
         raise IdempotencyConflictError
+
+
+def _authored_receipt(
+    *, captured: IngestedSource, request: CaptureRequest, policy: ContentHash | None
+) -> IngestedSource:
+    """Every supplied normalized or attributed part is already addressable."""
+    if request.document_limits is not None and policy is not None:
+        captured = replace(
+            captured,
+            intake=DocumentIntake(
+                processing=captured.evidence[0].processing,
+                limits=request.document_limits,
+                policy_fingerprint=policy,
+                coverage=tuple(
+                    CoverageUnit(locator=entry.locator, status=CoverageStatus.PROCESSED)
+                    for entry in captured.evidence
+                ),
+            ),
+        )
+    return captured
+
+
+def _issued_receipt(
+    *, captured: IngestedSource, revision: SourceRevision, copy: OriginalCopy | None
+) -> IngestedSource:
+    """Bind all processing references to the original immutable acquisition."""
+    return IngestedSource(
+        revision=revision,
+        processing_fingerprint=captured.processing_fingerprint,
+        normalized_evidence_digest=captured.normalized_evidence_digest,
+        retained_original=copy,
+        intake=None
+        if captured.intake is None
+        else replace(
+            captured.intake, processing=replace(captured.intake.processing, source=revision)
+        ),
+        evidence=tuple(
+            replace(item, source=revision, processing=replace(item.processing, source=revision))
+            for item in captured.evidence
+        ),
+    )
 
 
 def _audit_capture(
@@ -495,12 +745,45 @@ def _source_resource(*, source: Source) -> AuditResource:
 _SOURCE_HEARTBEAT_SECONDS = 20
 
 
+async def with_source_lease[T](
+    *, work: Coroutine[object, object, T], renew: Callable[[], Awaitable[None]]
+) -> T:
+    """Renew source claims while waiting for admission and performing external work."""
+    return await LeaseRenewal.run(work=work, renew=renew, interval=_SOURCE_HEARTBEAT_SECONDS)
+
+
+async def _release_claims(
+    *,
+    transaction: SourceTransaction,
+    claims: Sequence[tuple[Invocation, Lease]],
+    releasing: asyncio.Event | None,
+) -> None:
+    """Mark failure before the first cleanup await, including the session close that follows."""
+    if releasing is not None:
+        releasing.set()
+    async with transaction.begin():
+        for invocation, lease in claims:
+            with suppress(StaleStateError):
+                await transaction.operations.release(invocation=invocation, lease=lease)
+
+
 @dataclass(kw_only=True)
 class _FileClaims:
     """Current fenced leases and the local lock used during journal setup."""
 
     items: tuple[tuple[Invocation, Lease], ...]
+    releasing: asyncio.Event | None
     mutation: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+    @asynccontextmanager
+    async def track_acquisition(self) -> AsyncGenerator[None]:
+        """Signal a failed acquisition before its lease owner resumes to collect the error."""
+        try:
+            yield
+        except BaseException:
+            if self.releasing is not None:
+                self.releasing.set()
+            raise
 
 
 @final
@@ -531,6 +814,7 @@ class Sources:
         name, display_name = _source_intent(request=request)
         location = request.file().resolved_location()
         entry = request.expected_entry
+        policy = self._runtime.policy(request=request)
         return Invocation.resolve(
             project_id=self._project_id,
             model_id=None,
@@ -544,10 +828,15 @@ class Sources:
                 location.reader,
                 location.path,
                 request.source.model_dump_json(exclude={"path", "location"}),
-                reader.provider_scope,
+                reader_scope(reader=reader),
                 store_name,
                 store_binding,
                 None if entry is None else (entry.provider_item_id, entry.provider_version),
+                *(
+                    (policy.value, None if request.inspected is None else request.inspected.version)
+                    if policy is not None
+                    else ()
+                ),
             ),
         )
 
@@ -579,6 +868,11 @@ class Sources:
                 lease=lease,
                 outcome=recorded,
             )
+        return await self._replay(request=request, transaction=transaction, recorded=recorded)
+
+    async def _replay(
+        self, *, request: CaptureRequest, transaction: SourceTransaction, recorded: OperationOutcome
+    ) -> AcquiredRevision:
         result, profile = await transaction.sources.result(
             project_id=self._project_id, key=recorded.resource_id
         )
@@ -594,6 +888,9 @@ class Sources:
                 raise IdempotencyConflictError
         elif result.source_id != request.source_id:
             raise IdempotencyConflictError
+        saved = None if result.intake is None else result.intake.policy_fingerprint
+        if saved != self._runtime.policy(request=request):
+            raise IdempotencyConflictError
         return AcquiredRevision(ingestion=result, profile=profile, content=None)
 
     async def _capture_source(
@@ -603,10 +900,12 @@ class Sources:
         transaction: SourceTransaction,
     ) -> Source:
         if request.source_id is not None:
-            return await transaction.sources.get(
+            current = await transaction.sources.get(
                 project_id=self._project_id,
                 source_id=request.source_id,
             )
+            request.guard(current=current)
+            return current
         name, label = LookupNamingPolicy.resolve_names(
             name=request.name, display_name=request.display_name
         )
@@ -632,14 +931,21 @@ class Sources:
             return request
         content = await transaction.sources.manifest_for_item(project_id=self._project_id, key=key)
         if content is None:
+            if request.document_limits is not None and is_document_child_key(key=key):
+                raise IdempotencyConflictError
             return request
         manifest = SourceManifest.model_validate_json(content)
+        if manifest.id.value.startswith("document-") != (request.document_limits is not None):
+            raise IdempotencyConflictError
         for item in manifest.items:
             expected = item.input
             if expected is None or expected.idempotency_key != key:
                 continue
             if (
                 manifest.actor != actor
+                or manifest.project_id != self._project_id
+                or manifest.provider_scope
+                != reader_scope(reader=self._runtime.reader(name=item.file.location.reader))
                 or request.source_id is not None
                 or expected.retain_original != request.retain_original
                 or LookupNamingPolicy.resolve_names(
@@ -670,11 +976,71 @@ class Sources:
         actor: str,
         request: CaptureRequest,
         aliases: Sequence[CaptureRequest] = (),
+        releasing: asyncio.Event | None = None,
     ) -> IngestedSource:
         """Replay before opening a file and commit the outcome under every equivalent key."""
         self._runtime.require_capture(request=request, aliases=aliases)
+        if request.document_limits is None:
+            if isinstance(request.source, PDF) and isinstance(request.source.pages, range):
+                _ = request.source.selected_pages(max_pages=self._runtime.limits.max_pages)
+            return await self._ingest(
+                actor=actor, request=request, aliases=aliases, releasing=releasing
+            )
+        try:
+            if request.inspected is not None and request.inspected.project_id != self._project_id:
+                raise ScopeMismatchError
+            limits = self._runtime.applicable_limits(
+                source=request.source, limits=request.document_limits
+            )
+            request = replace(request, document_limits=limits)
+            if not isinstance(request.source, (ParsedSource, Statement)):
+                descriptor = request.file()
+                require_profile(descriptor=descriptor)
+                if isinstance(descriptor, PDF):
+                    pages = descriptor.selected_pages(max_pages=self._runtime.limits.max_pages)
+                    descriptor = descriptor.model_copy(update={"pages": pages})
+                parser = self._runtime.parsers.get(descriptor.format)
+                if parser is None:
+                    raise MissingCapabilityError(
+                        message="Configure a local parser for this document format."
+                    )
+                report, implementation = await self._runtime.inspect_parser(
+                    parser=parser, descriptor=descriptor, limits=limits, document=True
+                )
+                request = replace(
+                    request,
+                    source=descriptor,
+                    document_limits=report,
+                    implementation=implementation,
+                )
+            return await self._ingest(
+                actor=actor, request=request, aliases=aliases, releasing=releasing
+            )
+        except BoundExceededError as error:
+            raise error.reported(
+                limits=request.document_limits or self._runtime.source_limits
+            ) from None
+        except IdempotencyConflictError:
+            raise IdempotencyConflictError(
+                message=(
+                    "Restore the original actor, source, selection, parser and policy "
+                    "or explicitly reacquire with a new key."
+                )
+            ) from None
+
+    async def _ingest(
+        self,
+        *,
+        actor: str,
+        request: CaptureRequest,
+        aliases: Sequence[CaptureRequest],
+        releasing: asyncio.Event | None,
+    ) -> IngestedSource:
         if isinstance(request.source, (ParsedSource, Statement)):
-            return await self._ingest_payload(actor=actor, request=request, aliases=aliases)
+            async with self._runtime.gate:
+                return await self._ingest_payload(
+                    actor=actor, request=request, aliases=aliases, releasing=releasing
+                )
         reader = self._runtime.reader(name=request.file().resolved_location().reader)
         store_name = (
             self._runtime.default_original_store
@@ -734,7 +1100,7 @@ class Sources:
                     raise MissingCapabilityError(
                         message="Configure the selected immutable original store",
                     )
-            active = _FileClaims(items=claims)
+            active = _FileClaims(items=claims, releasing=releasing)
 
             async def renew() -> None:
                 async with active.mutation:
@@ -753,7 +1119,7 @@ class Sources:
                     active.items = renewed
 
             try:
-                acquired, artifact, intent = await LeaseRenewal.run(
+                acquired, artifact, intent = await with_source_lease(
                     work=self._acquire_original(
                         request=request,
                         source=source,
@@ -765,7 +1131,6 @@ class Sources:
                         store_name=store_name,
                     ),
                     renew=renew,
-                    interval=_SOURCE_HEARTBEAT_SECONDS,
                 )
                 return await self._commit(
                     captured=acquired.ingestion,
@@ -779,10 +1144,9 @@ class Sources:
                     excerpts=acquired.excerpts,
                 )
             except BaseException:
-                async with transaction.begin():
-                    for invocation, lease in active.items:
-                        with suppress(StaleStateError):
-                            await transaction.operations.release(invocation=invocation, lease=lease)
+                await _release_claims(
+                    transaction=transaction, claims=active.items, releasing=releasing
+                )
                 raise
 
     async def _acquire_original(  # noqa: PLR0913 - Preserve the exact capture and journal bindings.
@@ -797,7 +1161,7 @@ class Sources:
         transaction: SourceTransaction,
         store_name: str | None,
     ) -> tuple[AcquiredRevision, Artifact | None, OriginalWriteIntent | None]:
-        async with self._runtime.gate:
+        async with self._runtime.gate, active.track_acquisition():
             if intent is None or destination is None:
                 acquired = await self._acquire(request=request, source=source, reader=reader)
             else:
@@ -830,9 +1194,10 @@ class Sources:
     def _capture_payload(
         self,
         *,
-        source: SourceDescriptor,
+        request: CaptureRequest,
         actor: str,
     ) -> tuple[ParsedPayload | StatementPayload, bytes]:
+        source = request.source
         limits = self._runtime.limits
         if isinstance(source, Statement):
             statement = StatementMapper.from_statement(
@@ -842,7 +1207,10 @@ class Sources:
         if isinstance(source, ParsedSource):
             payload = source.capture()
             _ = self._runtime.parsed_resolver(provider=payload.origin.provider)
-            return payload, canonical_capture(payload=payload, limits=limits)
+            canonical = canonical_capture(payload=payload, limits=limits)
+            if request.document_limits is not None:
+                require_table_coordinates(parts=payload.parts)
+            return payload, canonical
         raise TypeError("Supply a typed statement or host capture")
 
     async def _ingest_payload(
@@ -851,11 +1219,13 @@ class Sources:
         actor: str,
         request: CaptureRequest,
         aliases: Sequence[CaptureRequest],
+        releasing: asyncio.Event | None,
     ) -> IngestedSource:
         if any(item.retain_original is not None for item in (request, *aliases)):
             raise SourceUnavailableError
-        payload, canonical = self._capture_payload(source=request.source, actor=actor)
+        payload, canonical = self._capture_payload(request=request, actor=actor)
         digest = Hashing.hash_bytes(content=canonical)
+        policy = self._runtime.policy(request=request)
         invocations = tuple(
             Invocation.resolve(
                 project_id=self._project_id,
@@ -868,6 +1238,9 @@ class Sources:
                     names=_source_intent(request=item),
                     digest=digest.value,
                     source_id=None if item.source_id is None else item.source_id.value,
+                    guard=None
+                    if policy is None
+                    else (policy.value, None if item.inspected is None else item.inspected.version),
                 ),
             )
             for item in (request, *aliases)
@@ -882,6 +1255,9 @@ class Sources:
                     raise MissingCapabilityError(message="Configure statement capture persistence")
                 for invocation in invocations:
                     if (
+                        request.document_limits is not None
+                        and is_document_child_key(key=invocation.idempotency_key)
+                    ) or (
                         await transaction.sources.manifest_for_item(
                             project_id=self._project_id,
                             key=invocation.idempotency_key,
@@ -904,6 +1280,7 @@ class Sources:
                     if isinstance(payload, StatementPayload)
                     else capture_host_payload(source=source, payload=payload, canonical=canonical)
                 )
+                captured = _authored_receipt(captured=captured, request=request, policy=policy)
                 excerpts = (
                     capture_excerpts(evidence=captured.evidence, parts=payload.parts)
                     if isinstance(payload, ParsedPayload) and self._runtime.retain_excerpts
@@ -923,10 +1300,7 @@ class Sources:
                     excerpts=excerpts,
                 )
             except BaseException:
-                async with transaction.begin():
-                    for invocation, lease in claims:
-                        with suppress(StaleStateError):
-                            await transaction.operations.release(invocation=invocation, lease=lease)
+                await _release_claims(transaction=transaction, claims=claims, releasing=releasing)
                 raise
 
     @asynccontextmanager
@@ -965,29 +1339,34 @@ class Sources:
             records = await repository.capture_records(pin=pin, limit=MAX_RETAINED_BYTES)
         if not records.result.evidence:
             return ()
-        if records.cached is not None:
-            self._runtime.require_read(cached=records.cached, revision=pin.revision)
-            return await run_parser(parse=lambda: retained_excerpts(records=records, limits=limits))
-        origin = pin.revision.origin
-        if isinstance(origin, FileOrigin):
-            parsed = await self._parse_file_evidence(evidence=records.result.evidence[0])
-            if parsed.coverage != pin.coverage:
-                raise SourceRevisionMismatchError
-            return await run_parser(
-                parse=lambda: verify_file(
-                    records=records,
-                    excerpts=capture_excerpts(
-                        evidence=records.result.evidence, parts=(*parsed.texts, *parsed.tables)
-                    ),
+        with _report_bounds(limits=self._runtime.evidence_limits):
+            if records.cached is not None:
+                self._runtime.require_read(cached=records.cached, revision=pin.revision)
+                return await run_parser(
+                    parse=lambda: retained_excerpts(records=records, limits=limits)
                 )
-            )
-        if not isinstance(origin, ParsedSourceOrigin):
-            raise EvidenceUnavailableError
-        resolver = self._runtime.parsed_resolver(provider=origin.provider)
-        async with self._runtime.gate, resolver.open(origin=origin, limits=limits) as payload:
-            return await run_parser(
-                parse=lambda: host_excerpts(result=records.result, payload=payload, limits=limits)
-            )
+            origin = pin.revision.origin
+            if isinstance(origin, FileOrigin):
+                parsed = await self._parse_file_evidence(evidence=records.result.evidence[0])
+                if parsed.coverage != pin.coverage:
+                    raise SourceRevisionMismatchError
+                return await run_parser(
+                    parse=lambda: verify_file(
+                        records=records,
+                        excerpts=capture_excerpts(
+                            evidence=records.result.evidence, parts=(*parsed.texts, *parsed.tables)
+                        ),
+                    )
+                )
+            if not isinstance(origin, ParsedSourceOrigin):
+                raise EvidenceUnavailableError
+            resolver = self._runtime.parsed_resolver(provider=origin.provider)
+            async with self._runtime.gate, resolver.open(origin=origin, limits=limits) as payload:
+                return await run_parser(
+                    parse=lambda: host_excerpts(
+                        result=records.result, payload=payload, limits=limits
+                    )
+                )
 
     async def _discovery_citations(self, *, revision: SourceRevision) -> tuple[Evidence, ...]:
         """Load a source capture that has no deferred units."""
@@ -1033,26 +1412,30 @@ class Sources:
             raise ScopeMismatchError
         recorded, cached = await self._read_citation(evidence=evidence)
         limits = self._runtime.limits
-        if isinstance(cached, RetainedExcerpt):
-            return resolve_excerpt(evidence=recorded, excerpt=cached, limits=limits)
-        if isinstance(cached, StatementPayload):
-            return resolve_statement(evidence=recorded, payload=cached, limits=limits)
-        if isinstance(cached, ParsedPayload):
-            return resolve_host_content(evidence=recorded, payload=cached, limits=limits)
-        if isinstance(cached, RetainedDocument):
-            return resolve_document(evidence=recorded, document=cached, limits=limits)
-        origin = recorded.source.origin
-        if isinstance(origin, FileOrigin):
-            parsed = await self._parse_file_evidence(evidence=recorded)
-            return parsed.resolve(evidence=recorded)
-        if not isinstance(origin, ParsedSourceOrigin):
-            raise EvidenceUnavailableError
-        resolver = self._runtime.parsed_resolver(provider=origin.provider)
-        try:
-            async with self._runtime.gate, resolver.open(origin=origin, limits=limits) as resolved:
-                return resolve_host_content(evidence=recorded, payload=resolved, limits=limits)
-        except (OSError, SourceUnavailableError):
-            raise EvidenceUnavailableError from None
+        with _report_bounds(limits=self._runtime.evidence_limits):
+            if isinstance(cached, RetainedExcerpt):
+                return resolve_excerpt(evidence=recorded, excerpt=cached, limits=limits)
+            if isinstance(cached, StatementPayload):
+                return resolve_statement(evidence=recorded, payload=cached, limits=limits)
+            if isinstance(cached, ParsedPayload):
+                return resolve_host_content(evidence=recorded, payload=cached, limits=limits)
+            if isinstance(cached, RetainedDocument):
+                return resolve_document(evidence=recorded, document=cached, limits=limits)
+            origin = recorded.source.origin
+            if isinstance(origin, FileOrigin):
+                parsed = await self._parse_file_evidence(evidence=recorded)
+                return parsed.resolve(evidence=recorded)
+            if not isinstance(origin, ParsedSourceOrigin):
+                raise EvidenceUnavailableError
+            resolver = self._runtime.parsed_resolver(provider=origin.provider)
+            try:
+                async with (
+                    self._runtime.gate,
+                    resolver.open(origin=origin, limits=limits) as resolved,
+                ):
+                    return resolve_host_content(evidence=recorded, payload=resolved, limits=limits)
+            except (OSError, SourceUnavailableError):
+                raise EvidenceUnavailableError from None
 
     async def iter_evidence(
         self, *, revision: SourceRevision, pinned: Sequence[Evidence] | None = None
@@ -1079,11 +1462,13 @@ class Sources:
                 parts = ()
             if parts:
                 for excerpt in iter_excerpts(evidence=citations, parts=parts):
-                    yield resolve_excerpt(
-                        evidence=excerpt.evidence,
-                        excerpt=excerpt,
-                        limits=self._runtime.limits,
-                    )
+                    with _report_bounds(limits=self._runtime.evidence_limits):
+                        content = resolve_excerpt(
+                            evidence=excerpt.evidence,
+                            excerpt=excerpt,
+                            limits=self._runtime.limits,
+                        )
+                    yield content
                 return
         for citation in citations:
             yield await self.get_evidence(evidence=citation)
@@ -1154,16 +1539,22 @@ class Sources:
         payload["location"] = {"reader": origin.reader, "path": origin.location}
         descriptor = _FILE_DESCRIPTOR.validate_json(CanonicalJson.encode(value=payload))
         parser = self._runtime.parsers.get(descriptor.format)
-        if parser is None or (parser.parser_id, parser.parser_version) != (
-            processing.parser_id,
-            processing.parser_version,
-        ):
-            raise MissingCapabilityError(
-                message="Configure the parser version recorded by this citation."
-            )
+        missing = "Configure the parser version recorded by this citation."
+        if parser is None:
+            raise MissingCapabilityError(message=missing)
+        document = processing.fingerprint.startswith(DOCUMENT_FINGERPRINT)
+        report, implementation = await self._runtime.inspect_parser(
+            parser=parser,
+            descriptor=descriptor,
+            limits=self._runtime.evidence_limits,
+            document=document,
+        )
+        if implementation != (processing.parser_id, processing.parser_version):
+            raise MissingCapabilityError(message=missing)
         revision = evidence.source
         digest = ContentHash(value=revision.revision_id.value)
         async with AsyncExitStack() as stack:
+            _ = stack.enter_context(_report_bounds(limits=report))
             try:
                 acquired = await stack.enter_async_context(
                     self._open_original(revision=revision, digest=digest),
@@ -1175,21 +1566,37 @@ class Sources:
                 if acquired is None:
                     raise
             limits = self._runtime.limits
-            content = _raw_bytes(acquired=acquired, max_bytes=limits.max_source_bytes)
-            _verify_format(source=descriptor, content=content, limits=limits)
+            content = await _checked_content(
+                acquired=acquired, descriptor=descriptor, limits=limits, document=document
+            )
+            if document:
+                normalized = await self._runtime.normalize(
+                    job=DocumentJob(
+                        parser=parser,
+                        descriptor=descriptor,
+                        limits=limits,
+                        revision=revision,
+                        origin=acquired.origin,
+                        digest=digest,
+                        implementation=implementation,
+                        reparse=True,
+                    ),
+                    content=content,
+                    report=report,
+                )
+                if normalized.profile.processing != processing:
+                    raise SourceRevisionMismatchError
+                return normalized.parsed()
             parsed = await run_parser(
                 parse=lambda: parse_file(
                     parser=parser,
                     acquired=acquired,
                     descriptor=descriptor,
                     limits=limits,
-                    reparse=True,
+                    mode="reparse",
                 ),
             )
-            fingerprint = _format_fingerprint(
-                descriptor=descriptor,
-                implementation=(processing.parser_id, processing.parser_version),
-            )
+            fingerprint = _format_fingerprint(descriptor=descriptor, implementation=implementation)
             if parsed.capture_fingerprint(configuration_fingerprint=fingerprint) != (
                 processing.fingerprint
             ):
@@ -1262,13 +1669,9 @@ class Sources:
         entry = request.expected_entry
         if (
             not isinstance(origin, FileOrigin)
-            or (location.reader, location.path, reader.provider_scope)
+            or (location.reader, location.path, reader_scope(reader=reader))
             != (origin.reader, origin.location, origin.provider_scope)
-            or (
-                entry is not None
-                and entry.provider_version is not None
-                and origin.provider_version != entry.provider_version
-            )
+            or not _matches_listing(entry=entry, origin=origin)
         ):
             raise IdempotencyConflictError
 
@@ -1416,22 +1819,18 @@ class Sources:
         descriptor = request.file()
         location = descriptor.resolved_location()
         parser = self._runtime.parsers.get(descriptor.format)
-        async with reader.open(
+        async with _open_selected(
+            reader=reader,
             location=location,
             limits=limits,
             expected=expected,
             expected_entry=request.expected_entry,
         ) as acquired:
-            content = _raw_bytes(acquired=acquired, max_bytes=limits.max_source_bytes)
             if (
                 acquired.origin.reader != location.reader
                 or acquired.origin.location != location.path
-                or acquired.origin.provider_scope != reader.provider_scope
-                or (
-                    request.expected_entry is not None
-                    and request.expected_entry.provider_version is not None
-                    and acquired.origin.provider_version != request.expected_entry.provider_version
-                )
+                or acquired.origin.provider_scope != reader_scope(reader=reader)
+                or not _matches_listing(entry=request.expected_entry, origin=acquired.origin)
                 or (
                     descriptor.expected_hash is not None
                     and descriptor.expected_hash != acquired.content_hash
@@ -1442,7 +1841,12 @@ class Sources:
                 )
             ):
                 raise SourceRevisionMismatchError
-            _verify_format(source=descriptor, content=content, limits=limits)
+            content = await _checked_content(
+                acquired=acquired,
+                descriptor=descriptor,
+                limits=limits,
+                document=request.document_limits is not None,
+            )
             if parser is None and (
                 (isinstance(descriptor, PDF) and descriptor.pages is not None)
                 or (isinstance(descriptor, Excel) and descriptor.sheets is not None)
@@ -1460,11 +1864,24 @@ class Sources:
             implementation = (
                 ("original-only", "1")
                 if parser is None
-                else (parser.parser_id, parser.parser_version)
+                else await run_blocking(call=lambda: parser_identity(parser=parser))
             )
+            if request.implementation is not None and request.implementation != implementation:
+                raise IdempotencyConflictError
             fingerprint = _format_fingerprint(descriptor=descriptor, implementation=implementation)
             profile, evidence, document, excerpts = None, (), None, ()
             normalized_digest = None
+            if parser is not None and request.document_limits is not None:
+                job = DocumentJob(
+                    parser=parser,
+                    descriptor=descriptor,
+                    limits=limits,
+                    revision=revision,
+                    origin=acquired.origin,
+                    digest=acquired.content_hash,
+                    implementation=implementation,
+                )
+                return await self._normalize_document(request=request, job=job, content=content)
             if parser is not None:
                 parsed = await run_parser(
                     parse=lambda: parse_file(
@@ -1511,6 +1928,49 @@ class Sources:
             excerpts=excerpts,
         )
 
+    async def _normalize_document(
+        self, *, request: CaptureRequest, job: DocumentJob, content: bytes
+    ) -> AcquiredRevision:
+        report = request.document_limits
+        policy = self._runtime.policy(request=request)
+        if report is None or policy is None:
+            raise MissingCapabilityError(message="Configure document processing limits.")
+        normalized = await self._runtime.normalize(job=job, content=content, report=report)
+        profile = normalized.profile
+        processing = profile.processing
+        if (
+            profile.source != job.revision
+            or (processing.parser_id, processing.parser_version) != job.implementation
+        ):
+            raise SourceRevisionMismatchError
+        captured = IngestedSource(
+            revision=job.revision,
+            processing_fingerprint=processing.fingerprint,
+            normalized_evidence_digest=normalized.normalized_digest,
+            evidence=normalized.evidence,
+            intake=DocumentIntake(
+                processing=processing,
+                limits=report,
+                policy_fingerprint=policy,
+                coverage=tuple(profile.coverage),
+                selected_pages=normalized.selected_pages,
+                omitted=normalized.omitted,
+            ),
+        )
+        return AcquiredRevision(
+            ingestion=captured,
+            profile=profile,
+            content=content,
+            document=normalized.parsed().retained_document(processing=processing)
+            if self._runtime.retain_parsed
+            else None,
+            excerpts=capture_excerpts(
+                evidence=normalized.evidence, parts=(*normalized.texts, *normalized.tables)
+            )
+            if self._runtime.retain_excerpts
+            else (),
+        )
+
     async def _renew_capture(
         self,
         *,
@@ -1528,6 +1988,39 @@ class Sources:
         ):
             raise IdempotencyConflictError
         return renewed
+
+    async def _commit_identity(
+        self,
+        *,
+        transaction: SourceTransaction,
+        source: Source,
+        captured: IngestedSource,
+        invocation: Invocation,
+    ) -> tuple[Source | None, Source, SourceRevision]:
+        """Recheck the inspected source under the same writer as the versioned save."""
+        prior = None
+        revision = captured.revision
+        if invocation.operation == "ingest_source_revision":
+            prior = await transaction.sources.get(project_id=self._project_id, source_id=source.id)
+            if captured.intake is not None and source != prior:
+                raise StaleStateError(
+                    message="Reload and inspect the current source before revising it."
+                )
+            existing = await transaction.sources.revision(
+                project_id=self._project_id,
+                source_id=source.id,
+                revision_id=captured.revision_id,
+            )
+            if existing is None:
+                source = prior.register_revision(revision=revision)
+                await transaction.sources.save(source=source, expected_version=prior.version)
+                await transaction.sources.add_revision(revision=revision)
+            else:
+                source, revision = prior, existing
+        else:
+            await transaction.sources.save(source=source, expected_version=None)
+            await transaction.sources.add_revision(revision=revision)
+        return prior, source, revision
 
     async def _commit(  # noqa: PLR0913 - Bind the exact capture and its transactional effects.
         self,
@@ -1548,26 +2041,12 @@ class Sources:
                 claims=claims, transaction=transaction, intent=intent
             )
             invocation = renewed[0][0]
-            prior = None
-            revision = captured.revision
-            if invocation.operation == "ingest_source_revision":
-                prior = await transaction.sources.get(
-                    project_id=self._project_id, source_id=source.id
-                )
-                existing = await transaction.sources.revision(
-                    project_id=self._project_id,
-                    source_id=source.id,
-                    revision_id=captured.revision_id,
-                )
-                if existing is None:
-                    source = prior.register_revision(revision=revision)
-                    await transaction.sources.save(source=source, expected_version=prior.version)
-                    await transaction.sources.add_revision(revision=revision)
-                else:
-                    source, revision = prior, existing
-            else:
-                await transaction.sources.save(source=source, expected_version=None)
-                await transaction.sources.add_revision(revision=revision)
+            prior, source, revision = await self._commit_identity(
+                transaction=transaction,
+                source=source,
+                captured=captured,
+                invocation=invocation,
+            )
             copy = (
                 None
                 if artifact is None
@@ -1578,18 +2057,7 @@ class Sources:
                     copied_at=datetime.now(tz=UTC),
                 )
             )
-            result = IngestedSource(
-                revision=revision,
-                processing_fingerprint=captured.processing_fingerprint,
-                normalized_evidence_digest=captured.normalized_evidence_digest,
-                retained_original=copy,
-                evidence=tuple(
-                    replace(
-                        item, source=revision, processing=replace(item.processing, source=revision)
-                    )
-                    for item in captured.evidence
-                ),
-            )
+            result = _issued_receipt(captured=captured, revision=revision, copy=copy)
             if profile is not None and profile.source != revision:
                 profile = replace(
                     profile,
@@ -1737,7 +2205,7 @@ class Sources:
         if not isinstance(origin, FileOrigin):
             raise TypeError("Select a file-based source revision to copy original bytes")
         reader = self._runtime.reader(name=origin.reader)
-        if origin.provider_scope != reader.provider_scope:
+        if origin.provider_scope != reader_scope(reader=reader):
             raise SourceRevisionMismatchError
         location = ReaderLocation(reader=origin.reader, path=origin.location)
         limits = self._runtime.limits
@@ -1755,6 +2223,7 @@ class Sources:
                     or acquired.origin.provider_scope != origin.provider_scope
                     or acquired.origin.location != origin.location
                     or acquired.origin.provider_version != origin.provider_version
+                    or acquired.origin.listing_version != origin.listing_version
                     or acquired.byte_length != revision.byte_length
                     or acquired.content_hash != digest
                 ):
@@ -1767,7 +2236,11 @@ class Sources:
 
     async def _original_bytes(self, *, revision: SourceRevision, digest: ContentHash) -> bytes:
         async with self._open_original(revision=revision, digest=digest) as acquired:
-            return _raw_bytes(acquired=acquired, max_bytes=self._runtime.limits.max_source_bytes)
+            return await run_blocking(
+                call=lambda: _raw_bytes(
+                    acquired=acquired, max_bytes=self._runtime.limits.max_source_bytes
+                )
+            )
 
     async def copy_original(
         self,

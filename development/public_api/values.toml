@@ -107,7 +107,7 @@
 "CopyTo" = { store = "NonEmpty" }
 "CorrectMapping" = { construction = "keywords", case_id = "ReviewCaseId", expected_version = "int", decision = "MappingCorrectionAction", proposal_ids = "Sequence[ProposalId] | None", reason = "str", kind = "derived Literal['correct_mapping'] = 'correct_mapping'" }
 "Count" = { construction = "keywords", value = "int" }
-"CoverageStatus" = { PROCESSED = "'processed'", EMPTY = "'empty'", UNREADABLE = "'unreadable'", UNSUPPORTED = "'unsupported'", DEFERRED = "'deferred'" }
+"CoverageStatus" = { PROCESSED = "'processed'", EMPTY = "'empty'", UNREADABLE = "'unreadable'", UNSUPPORTED = "'unsupported'", DEFERRED = "'deferred'", OMITTED = "'omitted'" }
 "CoverageUnit" = { construction = "keywords", locator = "EvidenceLocator", status = "CoverageStatus" }
 "CreateDefinition" = { construction = "keywords", definition_id = "DefinitionId", content = "AuthoredContent", reason = "str", proposed_support = "ProposedSupport | None = None", kind = "derived Literal['create_definition'] = 'create_definition'" }
 "DataAccess" = { construction = "keywords", action = "DataAction", category = "DataCategory", actor = "str", destination = "InferenceDestination | None = None", content = "bytes | None = None", reference = "str | None = None" }
@@ -178,6 +178,7 @@
 "Document" = { path = "str | Path | None = None", location = "ReaderLocation | None = None", expected_hash = "ContentHash | None = None", format = "derived Literal['document'] = 'document'", kind = "DocumentFormat", record_layout = "dict[str, JsonValue] | None = None" }
 "DocumentCopyPolicy" = { ON_REQUEST = "'on_request'", AUTOMATIC = "'automatic'", PROHIBITED = "'prohibited'" }
 "DocumentFormat" = { DOCX = "'docx'", DOC = "'doc'", RTF = "'rtf'", PPTX = "'pptx'", PPT = "'ppt'", HTML = "'html'", MHTML = "'mhtml'", IMAGE = "'image'", PDF = "'pdf'", ASCIIDOC = "'asciidoc'", MD = "'md'", CSV = "'csv'", XLSX = "'xlsx'", XLS = "'xls'", ODT = "'odt'", ODS = "'ods'", ODP = "'odp'", XML_USPTO = "'xml_uspto'", XML_JATS = "'xml_jats'", XML_XBRL = "'xml_xbrl'", XML_DOCLANG = "'xml_doclang'", DCLX = "'dclx'", METS_GBS = "'mets_gbs'", JSON_DOCLING = "'json_docling'", AUDIO = "'audio'", VIDEO = "'video'", VTT = "'vtt'", LATEX = "'latex'", EMAIL = "'email'", EPUB = "'epub'", BOXNOTE = "'boxnote'", IWORK_PAGES = "'iwork_pages'", IWORK_KEYNOTE = "'iwork_keynote'", IWORK_NUMBERS = "'iwork_numbers'", EBCDIC = "'ebcdic'", AFP = "'afp'", CALENDAR = "'calendar'" }
+"DocumentIntake" = { construction = "keywords", processing = "ProcessingRecord", limits = "LimitReport", policy_fingerprint = "ContentHash", coverage = "tuple[CoverageUnit, ...]", selected_pages = "tuple[int, ...] = ()", omitted = "tuple[EvidenceLocator, ...] = ()" }
 "DocumentSpan" = { construction = "keywords", start = "int", end = "int", page = "int | None = None", section = "str | None = None", kind = "derived Literal['document_span'] = 'document_span'" }
 "DomainKernelError" = { code = "str", retryable = "bool" }
 "DomainModelBuilder" = {}
@@ -216,7 +217,7 @@
 "ExtractionProvenance" = { construction = "keywords", processing_fingerprint = "str", extractor_id = "str", extractor_version = "str", provider_model_id = "str | None = None", provider_endpoint = "str | None = None", provider_request_id = "str | None = None", input_tokens = "int | None = None", output_tokens = "int | None = None" }
 "FileDescriptor" = { alias = "Annotated[PDF | CSV | Excel | Word | Document | Ontology, Field(discriminator='format')]" }
 "FileInput" = { path = "str | Path | None = None", location = "ReaderLocation | None = None", expected_hash = "ContentHash | None = None" }
-"FileOrigin" = { construction = "keywords", reader = "str", provider_scope = "str", location = "str", provider_version = "str | None", acquired_at = "datetime", kind = "derived Literal['file'] = 'file'" }
+"FileOrigin" = { construction = "keywords", reader = "str", provider_scope = "str", location = "str", provider_version = "str | None", acquired_at = "datetime", listing_version = "str | None = None", kind = "derived Literal['file'] = 'file'" }
 "FilesystemReader" = { type = "derived Literal['filesystem'] = 'filesystem'", name = "NonEmpty", root = "str | Path" }
 "FilesystemStore" = { type = "derived Literal['filesystem'] = 'filesystem'", name = "NonEmpty", root = "str | Path" }
 "Flow" = { construction = "keywords", id = "FlowId", name = "str", display_name = "str", source_id = "ProcessNodeId", target_id = "ProcessNodeId", kind = "FlowKind", condition_id = "ConditionId | None", evidence = "tuple[()]" }
@@ -235,7 +236,7 @@
 "IdempotencyConflictError" = { code = "str", retryable = "bool", diagnostic_code = "idempotency_conflict" }
 "IdentityBinding" = { construction = "keywords", definition = "PinnedDefinitionReference", term_iri = "Iri", local_path = "Sequence[str] = ()" }
 "ImpactAssessment" = { construction = "keywords", gap = "ReviewGap", disposition = "ScopeDisposition", reason = "str", excluded_proposal = "ProposalId | None = None", qualification = "ContentHash | None = None" }
-"InMemoryProcessing" = { mode = "derived Literal['memory'] = 'memory'", max_source_bytes = "PositiveInt = 64 * 1024 * 1024", max_concurrent_sources = "PositiveInt = 2", max_expanded_bytes = "PositiveInt = 256 * 1024 * 1024", max_pages = "PositiveInt = 1000", max_table_cells = "PositiveInt = 1000000", max_tables = "PositiveInt = 128" }
+"InMemoryProcessing" = { mode = "derived Literal['memory'] = 'memory'", max_source_bytes = "PositiveInt = 64 * 1024 * 1024", max_concurrent_sources = "PositiveInt = 2", max_expanded_bytes = "PositiveInt = 256 * 1024 * 1024", max_pages = "PositiveInt = 1000", max_table_cells = "PositiveInt = 1000000", max_tables = "PositiveInt = 128", parse_timeout_seconds = "PositiveInt | None = 300" }
 "IncludeCase" = { construction = "keywords", case_id = "ReviewCaseId", expected_version = "int", decision = "ContentChangeAction | RejectChanges | MapToPlannedDefinition", kind = "derived Literal['include_case'] = 'include_case'" }
 "InferenceAccess" = { construction = "keywords", policy = "InferencePolicy = factory(InferencePolicy)", authority = "DataAuthority | None = None", actor = "str = 'local'", responses = "bool = True", requests = "bool = False", state_directory = "Path | None = None" }
 "InferenceDestination" = { url = "NonEmpty", deployment = "NonEmpty" }
@@ -244,8 +245,8 @@
 "InferencePolicy" = { authorized_remote_destinations = "Sequence[InferenceDestination] = ()", authorized_local_destinations = "Sequence[InferenceDestination] = ()", allow_loopback_http = "StrictBool = False", offline = "StrictBool = False", call_timeout_seconds = "Timeout | None = 300.0", stage_timeout_seconds = "Timeout | None = 600.0", run_timeout_seconds = "Timeout | None = 2400.0", max_calls_per_run = "PositiveInt | None = 100", max_concurrent_calls = "PositiveInt = 1", max_request_bytes = "PositiveInt = 2 * 1024 * 1024", max_output_tokens = "PositiveInt = 2048", max_attempts = "PositiveInt = 3", max_input_bytes = "PositiveInt = 2 * 1024 * 1024", max_output_bytes = "PositiveInt = 128 * 1024", max_proposals = "PositiveInt = 64" }
 "InferenceReport" = { construction = "keywords", gateway = "str", intended_routes = "tuple[InferenceDestination, ...]", permitted_destinations = "tuple[InferenceDestination, ...]", allow_loopback_http = "bool", offline = "bool", explanation = "str" }
 "InferredColumnType" = { STRING = "'string'", INTEGER = "'integer'", DECIMAL = "'decimal'", FLOAT = "'float'", BOOLEAN = "'boolean'", DATE = "'date'", DATETIME = "'datetime'", MIXED = "'mixed'", UNKNOWN = "'unknown'", NULL = "'null'" }
-"IngestedSource" = { construction = "keywords", revision = "SourceRevision", processing_fingerprint = "str", normalized_evidence_digest = "ContentHash | None", retained_original = "OriginalCopy | None = None", evidence = "Sequence[Evidence] = ()" }
-"IngestionFailure" = { construction = "keywords", input = "SourceInput | SourceFolder", stage = "IngestionStage", issue = "Issue", retryable = "bool", location = "ReaderLocation | None = None" }
+"IngestedSource" = { construction = "keywords", revision = "SourceRevision", processing_fingerprint = "str", normalized_evidence_digest = "ContentHash | None", retained_original = "OriginalCopy | None = None", evidence = "Sequence[Evidence] = ()", intake = "DocumentIntake | None = None" }
+"IngestionFailure" = { construction = "keywords", input = "SourceInput | SourceFolder", stage = "IngestionStage", issue = "Issue", retryable = "bool", location = "ReaderLocation | None = None", limit = "LimitRecord | None = None", observed = "int | float | None = None" }
 "IngestionStage" = { LISTING = "'listing'", NAMING = "'naming'", INGESTION = "'ingestion'" }
 "IngestionSuccess" = { construction = "keywords", input = "SourceInput", ingested_source = "IngestedSource" }
 "InspectedDefinition" = { protocol = "runtime_checkable" }
@@ -275,7 +276,7 @@
 "LanguageTag" = { construction = "keywords", value = "str" }
 "LifecycleOperation" = { alias = "ReviseDefinition | RetireDefinition | RestoreDefinition" }
 "LimitConstraint" = { construction = "keywords", path = "str", value = "int | float | None", state = "LimitState = LimitState.KNOWN" }
-"LimitOrigin" = { DEFAULT = "'default'", PYTHON = "'python'", TOML = "'toml'", OVERRIDE = "'override'", HOST = "'host'" }
+"LimitOrigin" = { DEFAULT = "'default'", PYTHON = "'python'", TOML = "'toml'", OVERRIDE = "'override'", HOST = "'host'", FORMAT = "'format'", PARSER = "'parser'", READER = "'reader'" }
 "LimitRecord" = { construction = "keywords", path = "str", operation = "str", unit = "str", configured = "int | float | None", origin = "LimitOrigin", constraints = "tuple[LimitConstraint, ...]", used = "int | float | None = None", remaining = "int | float | None = None" }
 "LimitReport" = { construction = "keywords", records = "tuple[LimitRecord, ...]" }
 "LimitState" = { KNOWN = "'known'", UPPER_BOUND = "'upper_bound'", UNKNOWN = "'unknown'", DISABLED = "'disabled'", INAPPLICABLE = "'inapplicable'", EXHAUSTED = "'exhausted'" }
@@ -349,10 +350,11 @@
 "Origin" = { alias = "FileOrigin | ParsedSourceOrigin | StatementOrigin" }
 "OriginalCopy" = { construction = "keywords", source = "SourceRevision", artifact = "Artifact", verified_hash = "ContentHash", copied_at = "datetime" }
 "OriginalStore" = { protocol = "runtime_checkable" }
-"PDF" = { path = "str | Path | None = None", location = "ReaderLocation | None = None", expected_hash = "ContentHash | None = None", format = "derived Literal['pdf'] = 'pdf'", pages = "Sequence[PositiveInt] | None = None" }
+"PDF" = { path = "str | Path | None = None", location = "ReaderLocation | None = None", expected_hash = "ContentHash | None = None", format = "derived Literal['pdf'] = 'pdf'", pages = "Sequence[PositiveInt | PageRange] | None = None" }
 "PackMaturity" = { EXPERIMENTAL = "'experimental'", REVIEWED = "'reviewed'" }
 "Page" = { type_parameters = "T", construction = "keywords", items = "tuple[T, ...]", next_cursor = "PageCursor | None" }
 "PageCursor" = { construction = "positional", value = "str" }
+"PageRange" = { start = "PositiveInt", end = "PositiveInt" }
 "ParsedChunk" = { construction = "keywords", text = "str", section = "str | None = None", page = "int | None = None" }
 "ParsedGraph" = { construction = "keywords", statements = "Sequence[OntologyStatement]", locator = "EvidenceLocator", kind = "derived Literal['graph'] = 'graph'" }
 "ParsedOntology" = { construction = "keywords", document = "OntologyDocument", parser_id = "str", parser_version = "str", statements = "Sequence[OntologyStatement]", terms = "Sequence[OntologyTermReference]", import_iris = "Sequence[Iri] = ()", context_iris = "Sequence[Iri] = ()" }
@@ -386,7 +388,7 @@
 "ProcessNodeId" = { alias = "ActivityId | EventId | GatewayId" }
 "ProcessPartAlreadyExistsError" = { code = "str", retryable = "bool", diagnostic_code = "process_part_already_exists" }
 "ProcessPartNotFoundError" = { code = "str", retryable = "bool", diagnostic_code = "process_part_not_found" }
-"ProcessingLimits" = { construction = "keywords", max_source_bytes = "int", max_concurrent_sources = "int", max_expanded_bytes = "int", max_pages = "int", max_table_cells = "int = 1000000", max_tables = "int = 128" }
+"ProcessingLimits" = { construction = "keywords", max_source_bytes = "int", max_concurrent_sources = "int", max_expanded_bytes = "int", max_pages = "int", max_table_cells = "int = 1000000", max_tables = "int = 128", parse_timeout_seconds = "int | None = 300" }
 "ProcessingRecord" = { construction = "keywords", source = "SourceRevision", fingerprint = "str", parser_id = "str", parser_version = "str", provider_model_id = "str | None = None", parser_options = "str | None = None" }
 "ProgressCallback" = { alias = "Callable[[DiscoveryProgress], None]" }
 "Project" = {}
@@ -496,7 +498,7 @@
 "ReportedUsage" = { construction = "keywords", requests = "int | None = None", input_tokens = "int | None = None", output_tokens = "int | None = None", elapsed_seconds = "float | None = None" }
 "RepresentationSupport" = { NATIVE = "'native'", ANNOTATED = "'annotated'", UNSUPPORTED = "'unsupported'" }
 "RequirementKind" = { CORE = "'core'", EVIDENCE = "'evidence'", REFERENCE_PACK = "'reference_pack'" }
-"ResourceLimitError" = { code = "str", retryable = "bool", diagnostic_code = "resource_limit" }
+"ResourceLimitError" = { code = "str", retryable = "bool", diagnostic_code = "resource_limit", limit = "LimitRecord | None", observed = "int | float | None" }
 "RestoreDefinition" = { construction = "keywords", before = "Definition", reason = "str", proposed_support = "ProposedSupport | None = None", evidence = "tuple[Evidence, ...] = ()", kind = "derived Literal['restore_definition'] = 'restore_definition'" }
 "RestoredHold" = { construction = "keywords", origin = "str", snapshot = "str", destination = "str", version = "int", binding = "WorkBinding | None", receipt = "ReconciliationReceipt | None", reason = "str", applies = "bool" }
 "RetainedContent" = { construction = "keywords", definitions = "tuple[RetainedRevision, ...]", retired_definitions = "tuple[RetainedRevision, ...]", source_alignments = "tuple[SourceAlignment, ...]", reference_dispositions = "tuple[ReferenceDisposition, ...]" }

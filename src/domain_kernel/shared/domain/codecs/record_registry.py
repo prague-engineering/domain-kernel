@@ -444,6 +444,7 @@ from domain_kernel.sources.domain.identifiers.person_id import PersonId
 from domain_kernel.sources.domain.identifiers.source_id import SourceId
 from domain_kernel.sources.domain.identifiers.source_revision_id import SourceRevisionId
 from domain_kernel.sources.domain.models import (
+    DocumentIntake,
     Evidence,
     FileOrigin,
     IngestedSource,
@@ -605,7 +606,11 @@ _RECORDS: tuple[type[object], ...] = (
     RelationshipEnforcementObligation,
     SemanticArtifactMetadata,
     SchemaArtifactMetadata,
+    LimitRecord,
+    LimitConstraint,
+    LimitReport,
     FileOrigin,
+    DocumentIntake,
     IngestedSource,
     OriginalCopy,
     OriginalWriteIntent,
@@ -894,6 +899,8 @@ ENUM_TYPES: dict[str, type[StrEnum]] = {
         InferredColumnType,
         ScopeDisposition,
         CoverageStatus,
+        LimitOrigin,
+        LimitState,
         ValueSetMembership,
     )
 }

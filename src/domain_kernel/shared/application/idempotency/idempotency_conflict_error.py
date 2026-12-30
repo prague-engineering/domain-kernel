@@ -10,8 +10,10 @@ class IdempotencyConflictError(CodedDomainError):
 
     _error_code: ClassVar[str] = "idempotency_conflict"
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        message: str = "Replay with the original request and actor, or use a new key for new work.",
+    ) -> None:
         """Describe recovery without exposing the actor, key, or request body."""
-        super().__init__(
-            message="Replay with the original request and actor, or use a new key for new work.",
-        )
+        super().__init__(message=message)

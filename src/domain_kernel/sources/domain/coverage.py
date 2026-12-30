@@ -21,6 +21,7 @@ class CoverageStatus(StrEnum):
     UNREADABLE = "unreadable"
     UNSUPPORTED = "unsupported"
     DEFERRED = "deferred"
+    OMITTED = "omitted"
 
 
 @dataclass(frozen=True, kw_only=True)

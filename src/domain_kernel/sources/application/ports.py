@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from abc import ABCMeta, abstractmethod
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, final, override, runtime_checkable
@@ -78,8 +79,8 @@ class SourceBuffer(SeekableBytes):
 
     @override
     def read(self, *, size: int = -1) -> bytes:
-        """Read from the captured buffer."""
-        return self._data.read(size)
+        """Allow a parser's byte ceiling to exceed the platform's buffer index."""
+        return self._data.read(min(size, sys.maxsize))
 
     @override
     def seek(self, *, offset: int, whence: int = 0) -> int:
@@ -132,6 +133,36 @@ class SourceReader(Protocol, metaclass=ABCMeta):
         cursor: PageCursor | None = None,
     ) -> Page[SourceEntry]:
         """List immediate children using a query-bound cursor."""
+
+
+class WindowedSourceReader(SourceReader, metaclass=ABCMeta):
+    """Keep the original remote query bound to a cursor as the traversal budget shrinks."""
+
+    @override
+    async def list_children(
+        self,
+        *,
+        location: ReaderLocation,
+        limits: SourceSelectionLimits,
+        limit: int = 100,
+        cursor: PageCursor | None = None,
+    ) -> Page[SourceEntry]:
+        """Use the entire requested window on an individual page request."""
+        return await self.list_window(
+            location=location, limits=limits, limit=limit, cursor=cursor, remaining=limit
+        )
+
+    @abstractmethod
+    async def list_window(
+        self,
+        *,
+        location: ReaderLocation,
+        limits: SourceSelectionLimits,
+        limit: int,
+        cursor: PageCursor | None,
+        remaining: int,
+    ) -> Page[SourceEntry]:
+        """Read at most the unspent entries or one probe under the original query."""
 
 
 @dataclass(frozen=True, kw_only=True)

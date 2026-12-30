@@ -2,30 +2,32 @@
 
 from __future__ import annotations
 
-import asyncio
 import os
 import stat
 from base64 import urlsafe_b64decode, urlsafe_b64encode
 from contextlib import ExitStack, asynccontextmanager, contextmanager
 from datetime import UTC, datetime
 from io import BytesIO
+from threading import Event
 from typing import TYPE_CHECKING, final, override
 
 from domain_kernel.reference_packs.application.catalog_reader import CatalogReader
 from domain_kernel.shared.application.results.page import Page
 from domain_kernel.shared.application.results.page_cursor import PageCursor
 from domain_kernel.shared.domain.validators.path_validation import PathValidation
-from domain_kernel.shared.errors.resource_limit_error import ResourceLimitError
 from domain_kernel.shared.errors.source_read_error import SourceReadError
 from domain_kernel.shared.errors.stale_state_error import StaleStateError
 from domain_kernel.shared.hashing import Hashing
 from domain_kernel.sources.application.contracts import ReaderLocation, SourceEntry, SourceEntryKind
+from domain_kernel.sources.application.deadlines import run_blocking
 from domain_kernel.sources.application.ports import AcquiredSource, SourceBuffer, SourceReader
+from domain_kernel.sources.domain.bounds import BoundExceededError
 from domain_kernel.sources.domain.errors.source_not_found_error import SourceNotFoundError
 from domain_kernel.sources.domain.errors.source_revision_mismatch_error import (
     SourceRevisionMismatchError,
 )
 from domain_kernel.sources.domain.models import FileOrigin
+from domain_kernel.sources.infrastructure.filesystem_content import read_original_file
 from domain_kernel.sources.infrastructure.mappers.filesystem_entry_mapper import (
     FilesystemEntryMapper,
 )
@@ -38,38 +40,15 @@ if TYPE_CHECKING:
     from domain_kernel.sources.domain.models import ProcessingLimits, SourceRevision
 
 
-def _read_descriptor(*, descriptor: int, max_bytes: int) -> tuple[bytes, os.stat_result]:
-    before = os.fstat(descriptor)
-    if not stat.S_ISREG(before.st_mode):
-        raise SourceReadError(message="Supply a regular file in this reader.")
-    if before.st_size > max_bytes:
-        raise ResourceLimitError
-    with os.fdopen(descriptor, "rb", closefd=False) as source:
-        # Size the allocation to this opened file. One extra byte detects growth.
-        content = source.read(before.st_size + 1)
-    after = os.fstat(descriptor)
-    if len(content) > max_bytes:
-        raise ResourceLimitError
-    if len(content) != before.st_size or (
-        before.st_size,
-        before.st_mtime_ns,
-        before.st_ctime_ns,
-    ) != (
-        after.st_size,
-        after.st_mtime_ns,
-        after.st_ctime_ns,
-    ):
-        raise StaleStateError(message="Inspect the selected file after the writer has finished.")
-    return content, before
-
-
 @contextmanager
 def _directory(*, root: Path, parts: tuple[str, ...]) -> Generator[int]:
     """Hold every opened directory beneath the approved root until the operation finishes."""
     with ExitStack() as close_fds:
-        directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+        # NOFOLLOW covers only the final component of each open, including the root.
+        directory = os.open(root.anchor or ".", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         _ = close_fds.callback(os.close, directory)
-        for name in parts:
+        components = root.parts[1:] if root.anchor else root.parts
+        for name in (*components, *parts):
             directory = os.open(
                 name,
                 os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
@@ -92,10 +71,13 @@ def _read_relative(
             dir_fd=directory,
         )
         _ = close_fds.callback(os.close, descriptor)
-        return _read_descriptor(descriptor=descriptor, max_bytes=max_bytes)
+        with os.fdopen(descriptor, "rb", closefd=False) as source:
+            return read_original_file(source=source, max_bytes=max_bytes)
 
 
 def _portable_path(*, root: Path, parts: tuple[str, ...]) -> Path:
+    if any(path.is_symlink() or path.is_junction() for path in (*reversed(root.parents), root)):
+        raise SourceReadError(message="Select an approved root without links.")
     origin = root.resolve(strict=True)
     file = origin
     for name in parts:
@@ -123,7 +105,7 @@ def _read_portable(
             raise StaleStateError(
                 message="Inspect the selected file after the writer has finished."
             )
-        return _read_descriptor(descriptor=source.fileno(), max_bytes=max_bytes)
+        return read_original_file(source=source, max_bytes=max_bytes)
 
 
 def _cursor_after(*, cursor: PageCursor | None, binding: str) -> str:
@@ -159,7 +141,9 @@ class FilesystemSourceReader(SourceReader, CatalogReader):
         if type(max_bytes) is not int or max_bytes < 1:
             raise ValueError("Set a positive source byte limit")
         parts = PathValidation.relative_parts(path=relative_path)
-        content, _ = await asyncio.to_thread(self._capture, parts=parts, max_bytes=max_bytes)
+        content, _ = await run_blocking(
+            call=lambda: self._capture(parts=parts, max_bytes=max_bytes)
+        )
         return content
 
     def _capture(
@@ -194,10 +178,9 @@ class FilesystemSourceReader(SourceReader, CatalogReader):
         expected_entry: SourceEntry | None = None,
     ) -> AsyncGenerator[AcquiredSource]:
         self._require_binding(location=location)
-        content, metadata = await asyncio.to_thread(
-            self._capture,
-            parts=PathValidation.relative_parts(path=location.path),
-            max_bytes=limits.max_source_bytes,
+        parts = PathValidation.relative_parts(path=location.path)
+        content, metadata = await run_blocking(
+            call=lambda: self._capture(parts=parts, max_bytes=limits.max_source_bytes)
         )
         digest = Hashing.hash_bytes(content=content)
         version = FilesystemEntryMapper.version(metadata=metadata)
@@ -246,6 +229,7 @@ class FilesystemSourceReader(SourceReader, CatalogReader):
         *,
         parts: tuple[str, ...],
         maximum: int,
+        cancelled: Event,
     ) -> tuple[str, tuple[tuple[str, os.stat_result], ...]]:
         def inspect(
             *,
@@ -255,8 +239,14 @@ class FilesystemSourceReader(SourceReader, CatalogReader):
             entries: list[tuple[str, os.stat_result]] = []
             with os.scandir(origin) as children:
                 for child in children:
+                    if cancelled.is_set():
+                        raise SourceReadError(message="The folder listing was interrupted.")
                     if len(entries) == maximum:
-                        raise ResourceLimitError(message="Select a smaller folder.")
+                        raise BoundExceededError(
+                            path="source_selection.max_listing_entries",
+                            observed=maximum + 1,
+                            message="Select a smaller folder.",
+                        )
                     entries.append((child.name, child.stat(follow_symlinks=False)))
             after = os.fstat(origin) if isinstance(origin, int) else origin.stat()
             if not os.path.samestat(before, after) or FilesystemEntryMapper.version(
@@ -293,16 +283,22 @@ class FilesystemSourceReader(SourceReader, CatalogReader):
         *,
         location: ReaderLocation,
         limits: SourceSelectionLimits,
-        limit: int = 100,
+        limit: int | None = None,
         cursor: PageCursor | None = None,
     ) -> Page[SourceEntry]:
         self._require_binding(location=location)
+        # A local sort visits the whole directory. Return it once for a bounded scan.
+        if limit is None:
+            limit = limits.max_listing_entries
         if type(limit) is not int or limit < 1:
             raise ValueError("Use a positive folder page size")
-        version, entries = await asyncio.to_thread(
-            self._list,
-            parts=PathValidation.relative_parts(path=location.path, allow_root=True),
-            maximum=limits.max_listing_entries,
+        parts = PathValidation.relative_parts(path=location.path, allow_root=True)
+        cancelled = Event()
+        version, entries = await run_blocking(
+            call=lambda: self._list(
+                parts=parts, maximum=limits.max_listing_entries, cancelled=cancelled
+            ),
+            stop=cancelled.set,
         )
         binding = Hashing.hash_json(value=(self._scope, location.path, version)).value
         after = _cursor_after(cursor=cursor, binding=binding)
