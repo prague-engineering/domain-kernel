@@ -94,6 +94,82 @@ async def test_unconfirmed_marker_stops_before_transport(
             ]
 
 
+async def _reopen_history(
+    *, database_backend: DatabaseBackend, run_id: dk.DiscoveryRunId
+) -> dk.DiscoveryHistory:
+    """Open an independent client without access to the original gateway."""
+    client = dk.Client(actor="editor", config=database_backend.config)
+    project = await client.get_project(name="recruitment")
+    model = await project.get_model(name="locators")
+    return await model.get_discovery_history(run_id=run_id)
+
+
+@pytest.mark.parametrize("fault", ["rollback", "lost-reply", "wrong-marker"])
+async def test_settlement_and_marker_always_commit_together(
+    database_backend: DatabaseBackend, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    """Interrupt the actual SQL deletion or its commit after one measured response."""
+    provider = V23Gateway()
+    model, source = await create_discovery_workspace(
+        path=tmp_path, gateway=provider, config=database_backend.config
+    )
+    repository = idempotency.SqlAlchemyIdempotencyRepository
+    resolve = repository.resolve_dispatch
+    commit = AsyncSession.commit
+    deleted = False
+    markers: list[str] = []
+
+    async def remove(
+        self: idempotency.SqlAlchemyIdempotencyRepository, *, attempt: Invocation
+    ) -> None:
+        nonlocal deleted
+        markers.append(attempt.idempotency_key)
+        if fault == "wrong-marker":
+            different = replace(attempt.request_hash, value="sha256:" + "0" * 64)
+            attempt = replace(attempt, request_hash=different)
+        await resolve(self, attempt=attempt)
+        deleted = True
+
+    async def interrupt(self: AsyncSession) -> None:
+        nonlocal deleted
+        if not deleted:
+            await commit(self)
+            return
+        deleted = False
+        if fault == "lost-reply":
+            await commit(self)
+        raise OSError("Unconfirmed synthetic settlement")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(repository, "resolve_dispatch", remove)
+        patch.setattr(AsyncSession, "commit", interrupt)
+        result = await model.discover(sources=[source], idempotency_key="depot")
+    assert result.status == dk.RunStatus.FAILED
+
+    history = await _reopen_history(database_backend=database_backend, run_id=result.id)
+    assert history == await _reopen_history(database_backend=database_backend, run_id=result.id)
+    (request,) = history.invocations[0].requests
+    (attempt,) = request.attempts
+    (step,) = (s for s in history.outstanding_steps if s.request_id == request.id)
+    assert markers == [request.id]
+    assert attempt.response_bytes
+    assert attempt.ended_at is not None
+    assert attempt.outcome == "received"
+    assert step.last_attempt_id == attempt.id
+    committed = fault == "lost-reply"
+    assert attempt.uncertain != committed
+    assert step.dispatch == ("observed" if committed else "possible")
+    resources = database_backend.factory()
+    async with resources() as tx, tx.begin(read_only=True):
+        assert isinstance(tx.operations, PendingDispatches)
+        pending = await tx.operations.pending_attempts(
+            scope=result.scope, keys=frozenset({request.id})
+        )
+    assert pending == ({} if committed else {request.id: attempt.id})
+    assert await model.discover(sources=[source], idempotency_key="depot") == result
+    assert len(provider.requests) == 1
+
+
 def _check_reservation(
     *, step: dk.DiscoveryStep, request: dk.LogicalRequest, committed: bool, marker: str
 ) -> None:
@@ -398,7 +474,7 @@ async def _inspect(*, config: dk.ClientConfiguration, root: Path, retain: bool) 
     return output
 
 
-@pytest.mark.parametrize("phase", ["before", "entry", "capture"])
+@pytest.mark.parametrize("phase", ["before", "entry", "measured", "settled", "capture"])
 @pytest.mark.parametrize("retain", [False, True])
 async def test_two_independent_reopens_after_process_death(
     database_backend: DatabaseBackend, tmp_path: Path, phase: str, *, retain: bool
@@ -406,6 +482,19 @@ async def test_two_independent_reopens_after_process_death(
     config = database_backend.config
     live = await _interrupt(config=config, tmp_path=tmp_path, phase=phase, retain=retain)
     await _compare(config=config, tmp_path=tmp_path, phase=phase, retain=retain, live=live)
+    resources = database_backend.factory()
+    project = await dk.Client(actor="clerk", config=config).get_project(name="depot")
+    model = await project.get_model(name="orders")
+    (run,) = (await model.list_discovery_runs()).items
+    (request,) = (await model.get_discovery_history(run_id=run.id)).invocations[0].requests
+    async with resources() as tx, tx.begin(read_only=True):
+        assert isinstance(tx.operations, PendingDispatches)
+        pending = await tx.operations.pending_attempts(
+            scope=run.scope, keys=frozenset({request.id})
+        )
+    assert pending == (
+        {request.id: request.attempts[0].id} if phase in {"entry", "measured"} else {}
+    )
 
 
 async def _interrupt(
@@ -482,8 +571,12 @@ async def _compare(
     else:
         assert attempt.outcome == "received"
         assert attempt.ended_at is not None
+        assert attempt.elapsed_seconds is not None
+        assert attempt.response_bytes == len(b'{"receipt":"BENIGN-CAPTURE"}')
         assert attempt.report.input_tokens == 0
-        assert attempt.replay.available == retain
+        assert attempt.uncertain == (phase == "measured")
+        assert operation.dispatch == ("possible" if phase == "measured" else "observed")
+        assert attempt.replay.available == (retain and phase == "capture")
 
 
 @pytest.mark.parametrize("malformed", [False, True])
@@ -736,14 +829,17 @@ async def test_surviving_pending_marker_contradicts_incomplete_attempt_history(
             ledger=replace(run.ledger, invocations=(replace(record, header=header),)),
         )
         await tx.discovery_runs.save(run=incomplete, expected_version=result.version)
-    client = dk.Client(actor="editor", config=database_backend.config)
-    reopened = await (await client.get_project(name="recruitment")).get_model(name="locators")
-    history = await reopened.get_discovery_history(run_id=result.id)
+
+    history = await _reopen_history(database_backend=database_backend, run_id=result.id)
+    assert history == await _reopen_history(database_backend=database_backend, run_id=result.id)
     (step,) = (item for item in history.outstanding_steps if item.request_id == request.id)
     assert step.dispatch == step.measurement_source == "unknown"
-    assert step.attempt_ids == request.reservation_ids[:-1]
+    assert step.attempt_ids == request.reservation_ids
+    assert step.last_attempt_id == request.attempts[-1].id
     assert step.outcome is None
+    assert step.replay is None
     observed = history.invocations[0].requests[0]
+    assert observed.reservation_ids == request.reservation_ids[:-1]
     assert observed.attempts == request.attempts[:-1]
     assert observed.unmatched_dispatch
     assert not observed.complete_history
@@ -803,17 +899,20 @@ async def test_dispatch_gap_survives_loss_of_the_request_header(
         )
         assert pending == ({missing.id: missing.attempts[-1].id} if interrupted else {})
 
-    async def inspect() -> dk.DiscoveryHistory:
-        client = dk.Client(actor="editor", config=database_backend.config)
-        reopened = await (await client.get_project(name="recruitment")).get_model(name="locators")
-        return await reopened.get_discovery_history(run_id=result.id)
-
-    history = await inspect()
-    assert await inspect() == history
+    history = await _reopen_history(database_backend=database_backend, run_id=result.id)
+    assert await _reopen_history(database_backend=database_backend, run_id=result.id) == history
     (step,) = (s for s in history.outstanding_steps if s.request_id == missing.id)
     assert step.dispatch == step.measurement_source == "unknown"
     assert step.invocation_id == reader.id
+    assert step.attempt_ids == missing.reservation_ids
+    assert step.last_attempt_id == missing.attempts[-1].id
     assert step.outcome is None
+    assert step.replay is None
+    if mask == "chain":
+        short = history.invocations[0].requests[0]
+        assert not short.attempts
+        assert not short.reservation_ids
+        assert not short.complete_history
     assert all(s.dispatch != "unreserved" for s in history.outstanding_steps)
     for earlier in before.completed_steps:
         if earlier.request_id != missing.id:

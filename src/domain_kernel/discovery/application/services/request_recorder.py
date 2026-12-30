@@ -8,6 +8,9 @@ from datetime import UTC, datetime
 from time import monotonic
 from typing import TYPE_CHECKING, Literal
 
+from domain_kernel.discovery.application.errors.dispatch_uncertain_error import (
+    DispatchUncertainError,
+)
 from domain_kernel.discovery.application.errors.truncated_response_error import (
     TruncatedResponseError,
 )
@@ -204,10 +207,41 @@ class RequestRecorder:
                     await write()
         self._attempt_id = attempt.id
 
+    async def resolve(self, *, pending: Invocation) -> None:
+        """Settle only the measured attempt belonging to this exact workspace claim."""
+        attempt = self.attempt
+        logical = self.logical
+        scope = self.writer.owner.run.snapshot.scope
+        if (
+            attempt is None
+            or not attempt.uncertain
+            or attempt.ended_at is None
+            or pending.operation != "pending_model_dispatch"
+            or pending.project_id != scope.project_id
+            or pending.model_id != scope.model_id
+            or pending.idempotency_key != logical.id
+            or attempt.id
+            != dispatch_identity(request_key=logical.id, marker=pending.request_hash.value)
+        ):
+            raise IdempotencyConflictError
+        settled = replace(attempt, uncertain=False)
+        record = self._record(replace(logical, attempts=(*logical.attempts[:-1], settled)))
+        try:
+            await self.writer.save(record=record, resolving=pending)
+        except DispatchUncertainError:
+            # A failed settlement is not a stage rejection. Leave the reconciled receipt intact.
+            self._attempt_id = None
+            raise
+
     async def observe(self, attempt: DispatchAttempt, *, finish: bool = False) -> None:
         """Save facts only on the current reservation and stop its local clock once."""
         previous = self.attempt
-        if previous is None or self._started is None or attempt.id != previous.id:
+        if (
+            previous is None
+            or self._started is None
+            or attempt.id != previous.id
+            or attempt.uncertain != previous.uncertain
+        ):
             raise IdempotencyConflictError
         if finish and previous.ended_at is None:
             attempt = replace(

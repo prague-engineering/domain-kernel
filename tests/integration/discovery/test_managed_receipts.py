@@ -18,6 +18,7 @@ from domain_kernel.discovery.infrastructure.mappers.lite_llm_request_mapper impo
     LiteLLMRequestMapper,
 )
 from domain_kernel.discovery.infrastructure.prepared_handoff import PreparedHandoff
+from domain_kernel.shared.application.protocols.pending_dispatches import PendingDispatches
 from tests.support.discovery.create_discovery_workspace import create_discovery_workspace
 from tests.support.discovery.receipt_oracle import Oracle, Value
 from tests.support.discovery.transaction_observation import calibrate, observe_transactions
@@ -253,6 +254,7 @@ async def test_real_transport_measurements(
     observed = request.attempts[0]
     assert observed.transport == _transport(tmp_path, receiver.bodies[0])
     (before_normalization,) = captured
+    assert before_normalization.uncertain
     assert before_normalization.ended_at is not None
     assert before_normalization.ended_at == observed.ended_at
     assert before_normalization.elapsed_seconds == observed.elapsed_seconds
@@ -281,6 +283,7 @@ def _outcomes(*, mode: str, request: dk.LogicalRequest) -> None:
         assert len(request.attempts) == 1
     elif mode == "invalid":
         assert observed.outcome == "invalid"
+        assert not observed.uncertain
         assert observed.response_bytes == len('{"bad":"é"}'.encode())
         first, retry = request.attempts
         assert retry.report.input_tokens is None
@@ -288,8 +291,10 @@ def _outcomes(*, mode: str, request: dk.LogicalRequest) -> None:
         assert retry.predecessor_id == first.id
     elif mode == "length":
         assert observed.outcome == "truncated"
+        assert not observed.uncertain
     else:
         assert observed.outcome == "failed"
+        assert observed.uncertain
 
 
 def _vary(*, request: dk.ModelRequest, variation: str, retry: bool) -> dk.ModelRequest:
@@ -622,6 +627,109 @@ def metadata_receiver(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
     return receiver
 
 
+async def _pending_measurement(
+    *, database_backend: DatabaseBackend, reply: bytes
+) -> dk.DiscoveryHistory:
+    observer = dk.Client(actor="editor", config=database_backend.config)
+    project = await observer.get_project(name="recruitment")
+    reader = await project.get_model(name="locators")
+    (run,) = (await reader.list_discovery_runs()).items
+    history = await reader.get_discovery_history(run_id=run.id)
+    (request,) = history.invocations[0].requests
+    (attempt,) = request.attempts
+    (step,) = (item for item in history.outstanding_steps if item.request_id == request.id)
+    resources = database_backend.factory()
+    async with resources() as tx, tx.begin(read_only=True):
+        assert isinstance(tx.operations, PendingDispatches)
+        pending = await tx.operations.pending_attempts(
+            scope=run.scope, keys=frozenset({request.id})
+        )
+    assert pending == {request.id: attempt.id}
+    assert step.last_attempt_id == attempt.id
+    assert step.dispatch == "possible"
+    assert attempt.uncertain
+    assert attempt.report == _REPORT
+    assert attempt.envelope_bytes == len(reply)
+    assert attempt.response_bytes
+    assert attempt.size == "exact"
+    assert attempt.ended_at is not None
+    assert attempt.elapsed_seconds is not None
+    return history
+
+
+@pytest.mark.parametrize("mode", ["unknown-stop"])
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_vendor_measurement_survives_interrupted_validation(
+    tmp_path: Path,
+    database_backend: DatabaseBackend,
+    metadata_receiver: _Receiver,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    cancel: bool,
+) -> None:
+    """Observe the committed HTTP measurement before the vendor can reject the finish."""
+    from domain_kernel.discovery.infrastructure.http_handoff import (  # noqa: PLC0415 - Optional inference extra.
+        BoundTransport,
+    )
+
+    receiver = metadata_receiver
+    send = BoundTransport.handle_async_request
+
+    async def pause(self: BoundTransport, request: httpx.Request) -> httpx.Response:
+        response = await send(self, request)
+        assert b"unsupported-finish" in await response.aread()
+        receiver.entered.set()
+        _ = await receiver.release.wait()
+        return response
+
+    monkeypatch.setattr(BoundTransport, "handle_async_request", pause)
+    server = await asyncio.start_server(receiver.accept, host="127.0.0.1", port=0)
+    async with server:
+        _, port = TypeAdapter(tuple[str, int]).validate_python(
+            server.sockets[0].getsockname(), strict=True
+        )
+        target, gateway = _adapter(base=f"http://127.0.0.1:{port}/v1", vendor=True)
+        policy = dk.InferencePolicy(
+            authorized_local_destinations=(target,), offline=True, allow_loopback_http=True
+        )
+        config = database_backend.config.model_copy(
+            update={"model_gateway": gateway, "inference": policy}
+        )
+        _, source = await create_discovery_workspace(path=tmp_path, gateway=None, config=config)
+        client = dk.Client(
+            actor="editor",
+            config=config,
+            integrations=dk.ClientIntegrations(data_authority=SyntheticAuthority()),
+        )
+        model = await (await client.get_project(name="recruitment")).get_model(name="locators")
+        with observe_transactions() as active:
+            worker = asyncio.create_task(model.discover(sources=[source]))
+            try:
+                _ = await asyncio.wait_for(receiver.entered.wait(), timeout=60)
+                assert not active
+                initial = await _pending_measurement(
+                    database_backend=database_backend, reply=receiver.replies[0]
+                )
+            finally:
+                if cancel:
+                    _ = worker.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        _ = await worker
+                else:
+                    receiver.release.set()
+                    assert (await worker).status == dk.RunStatus.FAILED
+    after = await _pending_measurement(database_backend=database_backend, reply=receiver.replies[0])
+    assert after == await _pending_measurement(
+        database_backend=database_backend, reply=receiver.replies[0]
+    )
+    first = initial.invocations[0].requests[0].attempts[0]
+    assert first.outcome == "received"
+    assert after.invocations[0].requests[0].attempts == (
+        replace(first, outcome="cancelled" if cancel else "invalid"),
+    )
+    assert len(receiver.bodies) == 1
+
+
 @pytest.mark.parametrize("vendor", [False, True])
 @pytest.mark.parametrize("mode", ["no-usage", "no-id", "mixed", "one-count"])
 async def test_only_actual_provider_metadata_reaches_the_draft_and_replay(
@@ -761,9 +869,8 @@ async def test_refused_provider_metadata_cannot_be_admitted_or_replayed(
     assert attempt.report.input_tokens == 0
     assert attempt.envelope_bytes == len(receiver.replies[0])
     assert attempt.outcome == "invalid"
-    if vendor or receiver.mode != "unknown-stop":
-        assert attempt.uncertain
-        assert step.dispatch == "possible"
+    assert attempt.uncertain
+    assert step.dispatch == "possible"
     assert not attempt.replay.available
     inventory = await project.inspect_retained_data(source_revision=source)
     assert not any(i.category is dk.DataCategory.MODEL_RESPONSE for i in inventory.items)

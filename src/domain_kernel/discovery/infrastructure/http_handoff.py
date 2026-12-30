@@ -106,9 +106,7 @@ class BoundTransport(httpx.AsyncBaseTransport):
         if ReceiptMapper.echo(body=body, credential=self._api_key) or any(
             self._api_key in value for value in response.headers.values()
         ):
-            await recorder.observe(
-                replace(observed, outcome="invalid", uncertain=True), finish=True
-            )
+            await recorder.observe(replace(observed, outcome="invalid"), finish=True)
             raise DispatchUncertainError(
                 message="The receiver returned restricted metadata. Inspect delivery."
             )

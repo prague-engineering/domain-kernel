@@ -76,7 +76,10 @@ class WorkspaceInferenceAccess(InferenceAccess):
         return attempt
 
     async def resolve(self, *, attempt: Invocation) -> None:
-        """Release only this worker's marker in a separate short transaction."""
+        """Release the worker's marker with its discovery checkpoint when present."""
+        if self.recorder is not None:
+            await self.recorder.resolve(pending=attempt)
+            return
         async with self.resources() as tx, tx.begin():
             if not isinstance(tx.operations, PendingDispatches):
                 raise DispatchUncertainError(message="Restore the workspace dispatch store.")

@@ -245,6 +245,14 @@ reservation stays possible, including when a lost acknowledgment prevented
 the handoff. No transaction spans a reader callback or provider call.
 A stale lease cannot overwrite its successor's evidence.
 
+The SDK can save measured bytes, elapsed time and reported usage while
+delivery remains uncertain. Once the adapter returns a conclusive result
+or refusal, a second short transaction checks the run version and both
+grants again. It clears uncertainty and deletes the exact pending dispatch
+together. A missing or changed marker rolls back the checkpoint. If commit
+confirmation is lost, the writer reads the durable checkpoint and stops.
+The stage validator records its own result separately.
+
 The same fenced write saves an ordered [index](../../src/domain_kernel/discovery/domain/value_objects/invocation_index.py)
 of invocations, request positions and reservation IDs in the run. The index
 outlives removal of a resolved pending marker. Restoration checks surviving

@@ -597,18 +597,22 @@ For example, the workspace can still hold a pending dispatch for the same
 project, model and request while the run has lost its latest reservation.
 In that case `request.unmatched_dispatch` is true and
 `request.complete_history` is false. An empty attempt list cannot establish
-that nothing was sent. If the entire request is missing, its indexed
-position still appears as an outstanding step with unknown dispatch.
-Inspection preserves the order of the surviving steps. Restore the
-missing history before continuing the run.
+that nothing was sent. If the header is short or the entire request is
+missing, the outstanding step keeps its position and every reservation
+ID in the validated index. Use `step.last_attempt_id` for the latest known
+link. The request exposes only surviving attempt details. Dispatch and
+missing facts stay unknown. Restore the missing history before continuing.
 
 For a timed-out attempt, keep the same run, invocation, logical request,
 ordinal, predecessor and lease generation. A heartbeat can change the
 lease generation during the same invocation. An unchanged retry within
 that execution still has trigger `retry`. The first new attempt on a
 request recovered with a prior attempt has trigger `resumption`.
-An interruption can leave only `possible`, a start time and a reservation ID. An observed reply can remain
-`received` until the stage validates it. A sealed draft can await admission.
+An interruption can leave only `possible`, a start time and a reservation ID.
+Even a complete measured reply can show `received` and `possible` together
+if the worker stops before the adapter settles the dispatch. After settlement,
+`received` can remain until the stage validates the reply. A sealed draft can
+await admission.
 Inspection performs no dispatch and grants no right to repeat the operation.
 When a resume reads the journal, `request.journal_reads` records the
 original attempt ID, UTC read time and local outcome. A cached truncation

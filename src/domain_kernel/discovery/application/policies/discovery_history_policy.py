@@ -43,18 +43,6 @@ class DiscoveryHistoryPolicy:
     @staticmethod
     def _request(*, request: LogicalRequest, order: int, superseded: bool) -> DiscoveryStep:
         """Show the last attributable outcome alongside the full chain of attempts."""
-        if not request.complete_history:
-            return DiscoveryStep(
-                id=request.id,
-                order=order,
-                operation="request",
-                dispatch="unknown",
-                measurement_source="unknown",
-                completed=False,
-                invocation_id=request.invocation_id,
-                request_id=request.id,
-                attempt_ids=request.reservation_ids,
-            )
         last = request.attempts[-1] if request.attempts else None
         replay = request.journal_reads[-1] if request.journal_reads else None
         validated = (
@@ -97,7 +85,12 @@ class DiscoveryHistoryPolicy:
         for index in reversed(range(len(entry.requests))):
             slot = entry.requests[index]
             request = requests.get(slot.id)
-            if request is None:
+            review = slot.stage in (
+                SchemaDiscoveryPolicy.COMPACT_REPAIR_STAGE,
+                SchemaDiscoveryPolicy.MAPPING_STAGE,
+            )
+            # A surviving header can be a verified prefix. Only the index owns the full chain.
+            if request is None or not request.complete_history:
                 observed.append(
                     DiscoveryStep(
                         id=slot.id,
@@ -109,14 +102,11 @@ class DiscoveryHistoryPolicy:
                         invocation_id=entry.id,
                         request_id=slot.id,
                         attempt_ids=slot.reservation_ids,
+                        draft_id=admitted if review else None,
                     )
                 )
                 continue
             stage = (request.stage, request.stage_pass)
-            review = request.stage in (
-                SchemaDiscoveryPolicy.COMPACT_REPAIR_STAGE,
-                SchemaDiscoveryPolicy.MAPPING_STAGE,
-            )
             item = cls._request(
                 request=request,
                 order=len(steps) + index,

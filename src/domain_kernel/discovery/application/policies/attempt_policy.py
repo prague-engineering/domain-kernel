@@ -8,9 +8,6 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from domain_kernel.discovery.application.errors.dispatch_denied_error import DispatchDeniedError
-from domain_kernel.discovery.application.errors.dispatch_uncertain_error import (
-    DispatchUncertainError,
-)
 from domain_kernel.discovery.application.errors.inference_timeout_error import InferenceTimeoutError
 from domain_kernel.discovery.application.errors.truncated_response_error import (
     TruncatedResponseError,
@@ -91,7 +88,6 @@ class AttemptPolicy:
             size="exact" if complete else "at_least",
             response=key.body("output", body) if complete else None,
             outcome="oversize" if oversized else "received" if complete else attempt.outcome,
-            uncertain=not complete,
         )
 
     @classmethod
@@ -104,7 +100,7 @@ class AttemptPolicy:
     ) -> DispatchAttempt:
         """Record complete normalized output separately from a measured HTTP envelope."""
         content = response.output_json if isinstance(response, ModelResponse) else response.fragment
-        observed = replace(attempt, uncertain=False)
+        observed = attempt
         if content is not None:
             observed = cls.output(attempt=observed, key=key, body=content.encode(), complete=True)
         if attempt.report.source == "unknown":
@@ -124,9 +120,6 @@ class AttemptPolicy:
     @staticmethod
     def failure(*, attempt: DispatchAttempt, error: BaseException) -> DispatchAttempt:
         """Preserve prior facts without interpreting an exception as proof of delivery."""
-        if isinstance(error, DispatchUncertainError):
-            # A complete HTTP envelope does not settle a rejected vendor handoff.
-            attempt = replace(attempt, uncertain=True)
         if attempt.outcome in ("oversize", "truncated", "invalid", "timeout", "denied"):
             return attempt
         if isinstance(error, asyncio.CancelledError):
@@ -134,7 +127,7 @@ class AttemptPolicy:
         if isinstance(error, (TimeoutError, InferenceTimeoutError)):
             return replace(attempt, outcome="timeout")
         if isinstance(error, DispatchDeniedError):
-            return replace(attempt, outcome="denied", uncertain=False)
+            return replace(attempt, outcome="denied")
         if isinstance(error, TruncatedResponseError):
-            return replace(attempt, outcome="truncated", uncertain=False)
+            return replace(attempt, outcome="truncated")
         return replace(attempt, outcome="invalid" if attempt.outcome == "received" else "failed")

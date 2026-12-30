@@ -238,6 +238,7 @@ async def test_renewing_active_leases_preserves_the_retry_trigger(
     """Rotate real grants at controlled barriers without resuming the reader."""
     renewals: list[Callable[[], Awaitable[None]]] = []
     grants: list[str] = []
+    outstanding: list[Invocation] = []
     provider = V23Gateway(malformed=True)
     save = ExecutionWriter.save
 
@@ -253,15 +254,23 @@ async def test_renewing_active_leases_preserves_the_retry_trigger(
             renewals.remove(renew)
 
     async def before_write(
-        writer: ExecutionWriter, *, record: InvocationRecord, pending: Invocation | None = None
+        writer: ExecutionWriter,
+        *,
+        record: InvocationRecord,
+        pending: Invocation | None = None,
+        resolving: Invocation | None = None,
     ) -> None:
         if pending is not None:
+            assert not outstanding
+            outstanding.append(pending)
             if renew_before_lock and not grants:
                 advance, _ = renewals
                 await advance()
             pair = (writer.owner.lease.token, writer.extraction.lease.token)
             grants.append(Oracle(tmp_path).digest("lease", pair))
-        await save(writer, record=record, pending=pending)
+        if resolving is not None:
+            assert resolving == outstanding.pop()
+        await save(writer, record=record, pending=pending, resolving=resolving)
 
     class InvalidFirstDraft:
         supports_schema_discovery: bool = True
@@ -283,6 +292,7 @@ async def test_renewing_active_leases_preserves_the_retry_trigger(
         patch.setattr(ExecutionWriter, "save", before_write)
         result = await model.discover(sources=[source])
     assert result.status is RunStatus.NEEDS_REVIEW
+    assert not outstanding
     history = await model.get_discovery_history(run_id=result.id)
     (invocation,) = history.invocations
     draft, review = invocation.requests

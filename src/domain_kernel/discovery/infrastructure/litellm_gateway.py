@@ -157,7 +157,18 @@ class LiteLLMGateway(GatewayOptions, ModelGateway):
                 client_request_id=client_request_id,
             ):
                 raw = await transport(**kwargs)
-        except (DispatchDeniedError, DispatchUncertainError):
+                try:
+                    return LiteLLMGateway._released_response(
+                        raw=raw,
+                        endpoint=self.api_base,
+                        stage=request.provider_stage,
+                        client_request_id=client_request_id,
+                    )
+                except (TypeError, ValueError):
+                    raise InferenceError(
+                        message="Inspect the provider completion metadata."
+                    ) from None
+        except InferenceError:
             raise
         except Exception as error:  # noqa: BLE001 - Provider exceptions can include request secrets.
             status = error.status_code if isinstance(error, _HttpFailure) else None
@@ -168,16 +179,6 @@ class LiteLLMGateway(GatewayOptions, ModelGateway):
                 message="Check the configured LiteLLM endpoint, model and credentials.",
                 retryable=False,
             ) from None
-
-        try:
-            return LiteLLMGateway._released_response(
-                raw=raw,
-                endpoint=self.api_base,
-                stage=request.provider_stage,
-                client_request_id=client_request_id,
-            )
-        except (TypeError, ValueError):
-            raise InferenceError(message="Inspect the provider completion metadata.") from None
 
     @staticmethod
     def _completion(*, release: Release) -> CompletionTransport:

@@ -246,8 +246,11 @@ grant. A replay miss checks its delegate.
 The managed LiteLLM path accepts one choice with a `stop` or `length`
 finish reason. It checks the reply before LiteLLM can log or normalize an
 unknown reason. A truncated reply still reports truncation. An unsupported
-reply after dispatch leaves delivery unresolved. Reconcile it before any
-repeat. SDK usage logs omit the provider's finish text.
+reply after dispatch leaves delivery unresolved. Both managed routes
+preserve measured bytes, timing and reported zeroes across an interruption
+before the adapter accepts a reply. Inspect the pending attempt and
+reconcile delivery before any repeat. SDK usage logs omit the provider's
+finish text.
 
 An application-owned implementation keeps `generate(*, request)`. To release
 inputs to that code explicitly, use

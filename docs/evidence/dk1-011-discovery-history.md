@@ -1,14 +1,14 @@
 ---
 schema_version: 1
-id: dk1-011-discovery-history-fe90e805
+id: dk1-011-discovery-history-41466138
 type: verification
-created_at: "2026-12-30T03:21:35Z"
+created_at: "2026-12-30T08:28:27Z"
 producer:
   skill: application-verification
 subject:
   work_id: DK1-011
   base_revision: 8428a58f2ea85988798d412645ae9f08fd40432f
-  change_reference: "sha256:fe90e80520257cdd5b7780f5261487173c732f0cd6d011d7c12b3a6cc4348b6d"
+  change_reference: "sha256:41466138d3144e4a436843f24a427d79239b392f156f02bfd1defe6e0c152624"
   workspace_state: dirty
 tags: [discovery, sqlite, postgresql, recovery, retention, installed-consumer]
 references:
@@ -41,7 +41,8 @@ as updated on 26 December 2026 at 15:06:35 UTC. Its reviewed Markdown had
 SHA-256 `bcd9ebc05a7f978808e25e487982a508790b5a08f50a0bd4e7ffea9bfa3faa4b`.
 The change reference identifies the source, tests, manifests, architecture
 and notebook used for verification. Exclude this report to reproduce the
-digest on the corresponding candidate.
+digest at the reviewed product commit. If a separate CI exception follows,
+use the product commit linked in the pull request in place of `HEAD`.
 
 ```sh
 git diff --binary 8428a58f2ea85988798d412645ae9f08fd40432f HEAD -- ':!docs/evidence' | shasum -a 256
@@ -104,6 +105,30 @@ each storage backend with capture disabled and enabled. A failed reservation
 and a lost commit reply both produced zero entries. Only the lost reply
 left a committed reservation. A separate [takeover][takeover] changed
 the writer grant while the original invocation and its evidence survived.
+
+## Separate measurement from settlement
+
+At [the preceding checkpoint](https://github.com/prague-engineering/domain-kernel/commit/723d8d1386a5079b5e6c01c35c3706161ce3e907)
+a worker could save an HTTP reply and clear uncertainty before the vendor
+checked its finish reason. Cancelling or terminating the worker at that
+point left a pending dispatch marked as observed. A shortened request
+header also hid the latest reservation ID from an outstanding step.
+
+- The [vendor barrier][vendor-pause] exposed one pending send on both
+  databases. Cancellation and ordinary rejection kept its measured bytes,
+  elapsed time and reported zero input tokens. Both fresh clients saw the
+  same possible send with the corresponding cancelled or invalid outcome.
+- [Worker termination][interruptions] between measurement and settlement
+  preserved the pending ID and uncertainty. Termination just after
+  settlement left an observed response without a stage verdict. Two new
+  processes read the same facts with retention enabled and disabled.
+- A [failed commit or mismatched marker][settlement] left both the marker
+  and uncertainty in place. Losing the acknowledgment after commit left
+  both cleared. Each case had one call and preserved the measured response.
+- With a [short header][marker] or [missing request][gaps], both stores
+  preserved every indexed reservation ID, including the latest. Missing
+  details stayed absent and dispatch stayed unknown. The interrupted run
+  refused recovery without a new call.
 
 ## Reopen incomplete history and verify provider replies
 
@@ -196,11 +221,14 @@ logical request, stage, pass, provider and policy. Use the ordered
 ordinal, predecessor, lease generation, trigger, UTC start, observed end,
 monotonic duration, outcome, uncertainty, byte ceiling, measured lengths,
 provider report and current replay availability. A missing header or
-unmatched dispatch leaves a gap. Check `complete_history` before counting
-attempts. A journal read refers to a prior attempt. A custom reader can have
+unmatched dispatch leaves a gap. Use `step.attempt_ids`
+for surviving links. Check `complete_history` before counting detailed
+outcomes. A journal read refers to a prior attempt. A custom reader can have
 opaque internal effects and one separate parent report.
 
 The [fenced writer][writer] records a possible dispatch before handoff.
+Measurement alone leaves it possible. Only the matching guarded settlement
+clears uncertainty. Validation of the stage result follows separately.
 These facts support [#85](https://github.com/prague-engineering/domain-kernel/issues/85).
 They confer no retry authority and establish no charge. The test for
 [controlled custom execution][reader] exercises the existing coordinated
@@ -288,10 +316,12 @@ uv pip install --no-deps --python "$py" local/dk1-011/dist/*.whl
 The core checks passed for the wheel and source archive on Python 3.13.12
 and 3.14.3. The 74 changed SDK source files matched both distributions
 byte for byte. All 1,137 package files matched the wheel on each interpreter.
-The focused wheel checks passed 243 cases on 3.13 and
-72 on 3.14. Both included the six registered-result variants and both
-SQL engines. The earlier, broader installation below used the previous
-checkpoint.
+The focused wheel checks passed 261 cases on 3.13 and
+118 on 3.14. Both included the six registered-result variants, both
+SQL engines and the new interruption, settlement and missing-ID controls.
+The preceding checkpoint passed 243 and 72 cases respectively before the
+interruption and partial-loss probes exposed the gaps above. The earlier,
+broader installation below used the prior checkpoint.
 
 At that checkpoint, each installation matched all 1,135 package files
 in its wheel. The 309-case selection passed 301 cases per interpreter.
@@ -388,11 +418,11 @@ checks and integration result belong to the implementation pull request.
 | AC-03 | 03–04 | PASSED | A separate TCP receiver matched the three deliveries for a malformed draft, retry and whole-graph review to actual SDK frames. Both profiles used stage instructions different from the run prompt. | [handoff][handoff], [oracle][oracle] |
 | AC-04 | 03–04 | PASSED | A one-byte schema edit changed logical identity even when the JSON mapping removed that difference. Changing a schema field changed both identities. An equivalent serialization changed only the transport digest. | [handoff][handoff], [reuse][reuse] |
 | AC-05 | 03, 05 | PASSED | Owner, issuance, pass, attempt ordinal, predecessor and grant survived recovery. Writer takeover never created a second provider entry. The calibrated probe saw no active transaction during execution. | [takeover][takeover], [fence][fence], [transactions][transactions] |
-| AC-06 | 05–06 | PASSED | Zero calls followed both marker failures. Killing a worker after entry preserved one possible call without a fabricated finish, charge or usage. Error and size states survived inspection. | [reservation][reservation], [interruptions][interruptions], [outcomes][outcomes], [limits][limits] |
+| AC-06 | 05–06 | PASSED | Zero calls followed both marker failures. Killing a worker after entry preserved one possible call without a fabricated finish, charge or usage. The settlement transaction survived rollback and lost confirmation. | [settlement][settlement], [vendor pause][vendor-pause], [reservation][reservation], [interruptions][interruptions], [outcomes][outcomes], [limits][limits] |
 | AC-07 | 06–07 | PASSED | The first receiver report contained zero input tokens, nine output tokens, two reasoning tokens and a cache miss. Missing fields on the next reply remained unknown. | [outcomes][outcomes], [measure][measure] |
 | AC-08 | 08 | PASSED | Each capture category required separate authority. Removing either body revoked exact replay. History and the other body remained available under their own permissions. | [removal][removal], [authority][authority], [handling][handling] |
 | AC-09 | 09 | PASSED | The SDK recorded the descriptor and safety declaration before control passed to the reader. A matching report stayed on its parent. Foreign and altered reports failed. | [declaration][declaration], [reports][reports], [scenario][scenario] |
-| AC-10 | 05–10 | PASSED | Separate processes agreed before termination and on two later opens. Completed sources, uncertainty and availability stayed attributable without another call. | [process][process], [interruptions][interruptions], [missing][missing], [draft restart][restart-draft] |
+| AC-10 | 05–10 | PASSED | Separate processes agreed before termination and on two later opens. Indexed IDs survived both complete and partial header loss. | [marker][marker], [gaps][gaps], [process][process], [interruptions][interruptions], [missing][missing], [draft restart][restart-draft] |
 | AC-11 | 01–10 | PASSED | The owning storage, checkpoint, lease, journal and discovery checks exercised both databases and the installed SDK. The private key stayed outside the relational backup. Portable wire version 2.0 was unchanged. | [restore][restore], [sqlite][sqlite], [postgres][postgres], [writer][writer] |
 
 ## Requirement coverage
@@ -518,7 +548,7 @@ controls from the previous checkpoint. AC-11 covers every group.
 | REQ-05.12 | PASSED | After takeover the rejected writer could no longer commit a checkpoint. | [takeover][takeover], [writer][writer] |
 | REQ-05.13 | PASSED | With the HTTP receiver paused, a second client read the possible attempt and matched its body and client ID. | [fence][fence] |
 | REQ-05.14 | PASSED | Both a rollback and loss of the commit reply stopped transport. Only the committed reservation survived. | [reservation][reservation] |
-| REQ-05.15 | PASSED | Both new processes read the same uncertain attempt after the worker stopped at entry. | [interruptions][interruptions], [process][process] |
+| REQ-05.15 | PASSED | Both new processes saw the uncertain attempt at entry and after measurement before settlement. | [interruptions][interruptions], [process][process] |
 
 </details>
 
@@ -532,9 +562,9 @@ controls from the previous checkpoint. AC-11 covers every group.
 | REQ-06.1.2 | PASSED | The comparison retained all 22 invalid outcomes per interpreter, including the first 12-byte result. | [handoff][handoff] |
 | REQ-06.1.3 | PASSED | The provider length stop produced a truncated attempt. | [outcomes][outcomes] |
 | REQ-06.1.4 | PASSED | Timeout after entry left the attempt identifiable and uncertain. | [cancellation][cancellation], [outcomes][outcomes] |
-| REQ-06.1.5 | PASSED | Cancellation after entry left one cancelled attempt with unresolved delivery. | [cancellation][cancellation] |
+| REQ-06.1.5 | PASSED | Cancellation at entry and after HTTP measurement left delivery unresolved. | [cancellation][cancellation], [vendor barrier][vendor-pause] |
 | REQ-06.1.6 | PASSED | The receiver error left one failed attempt with the original ID and reported usage. | [fence][fence] |
-| REQ-06.1.7 | PASSED | Stopping at entry left a possible send with no asserted provider execution. | [interruptions][interruptions] |
+| REQ-06.1.7 | PASSED | An interruption after a complete HTTP reply left one possible send with matching pending evidence. | [vendor barrier][vendor-pause], [interruptions][interruptions] |
 | REQ-06.2 | PASSED | The same two attempts retained the independent wall-clock and monotonic readings. | [clock][clock] |
 | REQ-06.2.1 | PASSED | Each attempt had a UTC start even before a reply arrived. | [fence][fence], [clock][clock] |
 | REQ-06.2.2 | PASSED | The end timestamp observed before vendor normalization survived later processing. | [outcomes][outcomes] |
@@ -547,7 +577,7 @@ controls from the previous checkpoint. AC-11 covers every group.
 | REQ-06.4 | PASSED | At 524,289 bytes the failed run still retained its single attempt. | [limits][limits] |
 | REQ-06.5 | PASSED | The rejected marker was absent from both stores. Journal rows had null response payloads. | [oversize][oversize] |
 | REQ-06.6 | PASSED | The oversized return had its own outcome. Neither history nor the failure message contained its raw marker. | [oversize][oversize], [limits][limits] |
-| REQ-06.7 | PASSED | The worker died after one entry. Both later reads preserved uncertainty. | [process][process], [interruptions][interruptions] |
+| REQ-06.7 | PASSED | Both reads showed possible dispatch before settlement and observed dispatch after it. | [process][process], [interruptions][interruptions] |
 | REQ-06.8 | PASSED | The interrupted attempt had a start, no end and no elapsed value. | [interruptions][interruptions] |
 | REQ-06.9 | PASSED | The recorded wall-clock values used UTC with a zero offset. | [clock][clock] |
 | REQ-06.10 | PASSED | Only the injected monotonic difference controlled elapsed seconds. | [clock][clock] |
@@ -570,7 +600,7 @@ controls from the previous checkpoint. AC-11 covers every group.
 | REQ-07.1.8 | PASSED | The profile preserved nine total tokens and four cache-write tokens. | [handoff][handoff] |
 | REQ-07.2 | PASSED | Missing counts stayed unknown through logs, replay and draft provenance on both adapters. | [provider][provider] |
 | REQ-07.3 | PASSED | The failed HTTP exchange retained the usage supplied with the response. | [fence][fence] |
-| REQ-07.4 | PASSED | A stop after response capture preserved the observed zero on two later reads. | [interruptions][interruptions], [process][process] |
+| REQ-07.4 | PASSED | A stop after measurement preserved the observed zero both before and after settlement. | [interruptions][interruptions], [process][process] |
 | REQ-07.5 | PASSED | Absent model and snapshot fields stayed unknown despite the configured profile. | [measure][measure], [provider][provider] |
 
 </details>
@@ -632,7 +662,7 @@ controls from the previous checkpoint. AC-11 covers every group.
 | REQ-10.1 | PASSED | Two new processes reproduced the same saved links before reservation, at entry and after capture. | [process][process], [recovery][recovery] |
 | REQ-10.1.1 | PASSED | The reopened invocation referenced the original run. | [history][history] |
 | REQ-10.1.2 | PASSED | The reopened reader owned both requests by its original invocation ID. | [reports][reports] |
-| REQ-10.1.3 | PASSED | Each saved attempt matched its logical request ID and retained its ordinal and predecessor. | [history][history] |
+| REQ-10.1.3 | PASSED | The latest indexed attempt remained linked when its details disappeared. Surviving attempts kept their ordinals and predecessors. | [marker][marker], [history][history] |
 | REQ-10.1.4 | PASSED | The observer joined the final outcome to the same ID seen before transport completed. | [fence][fence], [interruptions][interruptions] |
 | REQ-10.2 | PASSED | Substitution, removal and loss of the private key all disabled exact replay. | [swapped][swapped], [removal][removal] |
 | REQ-10.3 | PASSED | WS-1 registered `discovery_run` revision 5. SQLite stayed at schema 16 and PostgreSQL advanced to 19. | [family][family], [contract][contract] |
@@ -642,7 +672,7 @@ controls from the previous checkpoint. AC-11 covers every group.
 | REQ-10.7 | PASSED | Attempt IDs, ordering and uncertainty stayed readable with retention disabled and after payload removal. | [interruptions][interruptions], [removal][removal] |
 | REQ-10.8 | PASSED | The independent encoder reproduced all nine published benign examples and byte counts. | [vectors][vectors], [frame][frame] |
 | REQ-10.9 | PASSED | Both databases refused the incompatible fixture without changing it. | [sqlite][sqlite], [postgres][postgres] |
-| REQ-10.10 | PASSED | Two outstanding sources remained distinct. Deferred review and unreserved mapping work each appeared once. | [outstanding][outstanding], [questions][questions], [mapping batch][mapping-batch] |
+| REQ-10.10 | PASSED | Outstanding steps preserved indexed IDs across partial or complete header loss. Deferred review and unreserved mapping each appeared once. | [gaps][gaps], [marker][marker], [outstanding][outstanding], [questions][questions], [mapping batch][mapping-batch] |
 | REQ-10.11 | PASSED | A surviving dispatch contradicted a missing reservation. Missing positions after successful cleanup also stayed unknown. | [gaps][gaps], [missing][missing], [marker][marker], [reservation][reservation] |
 | REQ-10.12 | PASSED | The two source completions, validated stage and successful mapping batch kept their identities through recovery. | [stage stop][stage-stop], [outstanding][outstanding], [mapping batch][mapping-batch] |
 | REQ-10.13 | PASSED | Restricted access limited payload availability. A restored workspace exposed structural facts without the original key. | [authority][authority], [swapped][swapped], [restore][restore] |
@@ -680,13 +710,13 @@ controls from the previous checkpoint. AC-11 covers every group.
 [experiments]: ../../tests/integration/discovery/test_discovery_intent.py#L165-L263
 [scope]: ../../tests/integration/discovery/test_discovery_intent.py#L566-L639
 [reuse]: ../../tests/integration/discovery/test_discovery_intent.py#L504-L563
-[competing]: ../../tests/integration/discovery/test_attempt_recovery.py#L262-L285
-[clock]: ../../tests/integration/discovery/test_attempt_recovery.py#L565-L616
-[interruptions]: ../../tests/integration/discovery/test_attempt_recovery.py#L403-L408
+[competing]: ../../tests/integration/discovery/test_attempt_recovery.py#L338-L361
+[clock]: ../../tests/integration/discovery/test_attempt_recovery.py#L658-L709
+[interruptions]: ../../tests/integration/discovery/test_attempt_recovery.py#L479-L497
 [reservation]: ../../tests/integration/discovery/test_attempt_recovery.py#L44-L94
-[outcomes]: ../../tests/integration/discovery/test_managed_receipts.py#L213-L269
-[handoff]: ../../tests/integration/discovery/test_managed_receipts.py#L473-L553
-[fence]: ../../tests/integration/discovery/test_managed_receipts.py#L556-L612
+[outcomes]: ../../tests/integration/discovery/test_managed_receipts.py#L214-L271
+[handoff]: ../../tests/integration/discovery/test_managed_receipts.py#L478-L558
+[fence]: ../../tests/integration/discovery/test_managed_receipts.py#L561-L617
 [limits]: ../../tests/integration/discovery/test_schema_discovery.py#L289-L319
 [repair]: ../../tests/integration/discovery/test_schema_discovery.py#L463-L511
 [outstanding]: ../../tests/integration/discovery/test_schema_discovery.py#L1783-L1829
@@ -699,27 +729,29 @@ controls from the previous checkpoint. AC-11 covers every group.
 [missing]: ../../tests/integration/discovery/test_checkpoint_integrity.py#L331-L365
 [restore]: ../../tests/integration/sdk/test_maintenance.py#L1051-L1083
 [pages]: ../../tests/integration/sources/test_docling_sources.py#L389-L443
-[replay]: ../../tests/integration/discovery/test_attempt_recovery.py#L490-L562
+[replay]: ../../tests/integration/discovery/test_attempt_recovery.py#L583-L655
 [restart-draft]: ../../tests/integration/discovery/test_discovery_recovery.py#L297-L363
-[renewal]: ../../tests/integration/discovery/test_discovery_lease_takeover.py#L231-L300
-[declined]: ../../tests/integration/discovery/test_attempt_recovery.py#L161-L243
+[renewal]: ../../tests/integration/discovery/test_discovery_lease_takeover.py#L231-L310
+[declined]: ../../tests/integration/discovery/test_attempt_recovery.py#L237-L319
 [ordinal]: ../../tests/integration/discovery/test_discovery_intent.py#L63-L71
 [swapped]: ../../tests/integration/discovery/test_discovery_history.py#L360-L409
 [credentials]: ../../tests/integration/discovery/test_discovery_history.py#L503-L546
-[stage-stop]: ../../tests/integration/discovery/test_attempt_recovery.py#L662-L693
-[registration]: ../../tests/integration/discovery/test_attempt_recovery.py#L619-L659
-[cancellation]: ../../tests/integration/discovery/test_attempt_recovery.py#L327-L366
+[stage-stop]: ../../tests/integration/discovery/test_attempt_recovery.py#L755-L786
+[registration]: ../../tests/integration/discovery/test_attempt_recovery.py#L712-L752
+[cancellation]: ../../tests/integration/discovery/test_attempt_recovery.py#L403-L442
 [cached]: ../../tests/integration/discovery/test_discovery_history.py#L413-L465
-[marker]: ../../tests/integration/discovery/test_attempt_recovery.py#L697-L755
+[marker]: ../../tests/integration/discovery/test_attempt_recovery.py#L790-L851
 [key]: ../../tests/integration/discovery/test_discovery_intent.py#L74-L129
-[provider]: ../../tests/integration/discovery/test_managed_receipts.py#L627-L704
+[provider]: ../../tests/integration/discovery/test_managed_receipts.py#L735-L812
 [questions]: ../../tests/integration/discovery/test_schema_discovery.py#L1833-L1881
 [mapping-batch]: ../../tests/integration/discovery/test_schema_discovery.py#L1564-L1601
 [mapping]: ../../tests/integration/discovery/test_schema_discovery.py#L1529-L1561
 [reopened-review]: ../../tests/integration/discovery/test_schema_discovery.py#L640-L722
-[gaps]: ../../tests/integration/discovery/test_attempt_recovery.py#L759-L826
+[gaps]: ../../tests/integration/discovery/test_attempt_recovery.py#L855-L925
 [continuation-key]: ../../tests/integration/discovery/test_discovery_intent.py#L266-L283
-[rejected]: ../../tests/integration/discovery/test_managed_receipts.py#L710-L773
+[rejected]: ../../tests/integration/discovery/test_managed_receipts.py#L818-L880
 [nested-capture]: ../../tests/integration/discovery/test_discovery_history.py#L550-L597
 [discovery-retry]: ../../tests/integration/sdk/test_workspace_record_identity.py#L963-L1044
 [focused]: ../../tests/integration/discovery/test_focused_omissions.py#L153-L206
+[settlement]: ../../tests/integration/discovery/test_attempt_recovery.py#L108-L170
+[vendor-pause]: ../../tests/integration/discovery/test_managed_receipts.py#L662-L730

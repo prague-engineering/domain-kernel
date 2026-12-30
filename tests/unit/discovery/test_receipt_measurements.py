@@ -55,7 +55,7 @@ def test_length_never_extrapolates_unread_bytes(size: int, *, complete: bool) ->
     assert observed.response_bytes == size
     assert (observed.response is not None) == complete
     assert observed.size == ("exact" if complete else "at_least")
-    assert observed.uncertain != complete
+    assert observed.uncertain
     assert observed.outcome == (
         "oversize" if size > _LIMIT else "received" if complete else "possible"
     )

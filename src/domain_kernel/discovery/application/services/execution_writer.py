@@ -64,12 +64,20 @@ class ExecutionWriter:
         """Identify this grant without exporting either live lease."""
         return self.key.fingerprint("lease", (self.owner.lease.token, self.extraction.lease.token))
 
-    async def save(self, *, record: InvocationRecord, pending: Invocation | None = None) -> None:
-        """Append or refine the active invocation under both operation fences."""
+    async def save(
+        self,
+        *,
+        record: InvocationRecord,
+        pending: Invocation | None = None,
+        resolving: Invocation | None = None,
+    ) -> None:
+        """Commit a checkpoint and its dispatch transition under both operation fences."""
         run = self.owner.run
         ledger = self.ledger
         rows = ledger.invocations
-        if record.key != self.extraction.invocation.idempotency_key:
+        if record.key != self.extraction.invocation.idempotency_key or (
+            pending is not None and resolving is not None
+        ):
             raise AdmissionService.refusal()
         if rows and rows[-1].key == record.key:
             if rows[-1].header.id != record.header.id:
@@ -77,7 +85,7 @@ class ExecutionWriter:
             rows = rows[:-1]
         updated = run
         try:
-            async with self._fenced(pending=pending) as tx:
+            async with self._fenced(pending=pending, resolving=resolving) as tx:
                 if pending is not None:
                     record = self._bind_grant(record=record, pending=pending)
                 updated = replace(
@@ -87,16 +95,17 @@ class ExecutionWriter:
                 )
                 await tx.discovery_runs.save(run=updated, expected_version=run.snapshot.version)
         except BaseException as error:
-            if pending is None:
+            if pending is None and resolving is None:
                 raise
-            # A lost COMMIT reply is not a failed send. Re-read under a new transaction
-            # before any failure checkpoint, and never yield the handoff on this path.
+            # A lost COMMIT reply can leave either transition durable. Read under a new
+            # transaction before any failure checkpoint and stop this call in either case.
             await self._reconcile(proposed=updated)
             # A rejected duplicate has an existing unresolved marker, not a lost COMMIT.
             if not isinstance(error, Exception) or isinstance(error, DispatchUncertainError):
                 raise
+            transition = "resolution" if resolving is not None else "reservation"
             raise DispatchUncertainError(
-                message="The attempt reservation was not confirmed. Inspect discovery history."
+                message=f"The attempt {transition} was not confirmed. Inspect discovery history."
             ) from None
         self.owner.run = updated
 
@@ -121,8 +130,10 @@ class ExecutionWriter:
         raise AdmissionService.refusal()
 
     @asynccontextmanager
-    async def _fenced(self, *, pending: Invocation | None) -> AsyncGenerator[DiscoveryTransaction]:
-        """Reserve inside both fences. No adapter capability enters this transaction."""
+    async def _fenced(
+        self, *, pending: Invocation | None, resolving: Invocation | None
+    ) -> AsyncGenerator[DiscoveryTransaction]:
+        """Reserve or resolve inside both fences. Keep adapter calls outside the transaction."""
         async with self.resources() as transaction, transaction.begin():
             tx = await AdmissionService.current(transaction=transaction, owner=self.owner)
             if not isinstance(tx.operations, LeaseInspection) or not await tx.operations.is_current(
@@ -137,6 +148,11 @@ class ExecutionWriter:
                     message="A provider attempt is unresolved. Reconcile it before retrying."
                 )
             yield tx
+            if resolving is not None:
+                if not isinstance(tx.operations, PendingDispatches):
+                    raise AdmissionService.refusal()
+                # The exact scoped token must be deleted or the checkpoint rolls back.
+                await tx.operations.resolve_dispatch(attempt=resolving)
             if not await tx.operations.is_current(
                 invocation=self.extraction.invocation, lease=self.extraction.lease, lock=True
             ):
@@ -144,7 +160,7 @@ class ExecutionWriter:
             await AdmissionService.fence(transaction=tx, owner=self.owner)
 
     async def _reconcile(self, *, proposed: DiscoveryRun) -> None:
-        """Recover exactly our durable marker without adopting a successor's state."""
+        """Recover exactly our durable checkpoint without adopting a successor's state."""
         state = proposed.snapshot
         async with self.resources() as transaction, transaction.begin(read_only=True):
             if not isinstance(transaction, DiscoveryTransaction):

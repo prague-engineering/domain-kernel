@@ -73,6 +73,7 @@ async def _start(*, client: dk.Client, phase: str) -> None:
         sources.append(saved.revision)
 
     reserve = WorkspaceInferenceAccess.reserve
+    resolve = WorkspaceInferenceAccess.resolve
     generate = dk.LocalReplayGateway.generate
 
     async def before(
@@ -89,6 +90,13 @@ async def _start(*, client: dk.Client, phase: str) -> None:
             self, request=request, key=key, content=content, client_request_id=client_request_id
         )
 
+    async def settle(self: WorkspaceInferenceAccess, *, attempt: Invocation) -> None:
+        if phase == "measured":
+            await _pause()
+        await resolve(self, attempt=attempt)
+        if phase == "settled":
+            await _pause()
+
     async def after(self: dk.LocalReplayGateway, *, request: dk.ModelRequest) -> dk.ModelResponse:
         reply = await generate(self, request=request)
         if phase == "capture":
@@ -97,6 +105,7 @@ async def _start(*, client: dk.Client, phase: str) -> None:
 
     with (
         patch.object(WorkspaceInferenceAccess, "reserve", before),
+        patch.object(WorkspaceInferenceAccess, "resolve", settle),
         patch.object(dk.LocalReplayGateway, "generate", after),
     ):
         result = await model.discover(sources=sources, idempotency_key="delivery")

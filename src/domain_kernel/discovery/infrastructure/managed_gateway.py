@@ -80,9 +80,10 @@ class ManagedInferenceGateway(ModelGateway):
                 timeout_seconds=request.timeout_seconds,
                 request_id=client_request_id,
             )
-        try:
-            return LiteLLMResponseMapper.to_response(
-                completion=LiteLLMResponseMapper.parse(raw=raw), endpoint=handoff.destination.url
-            )
-        except (TypeError, ValueError):
-            raise InferenceError(message="Verify the configured response format.") from None
+            try:
+                return LiteLLMResponseMapper.to_response(
+                    completion=LiteLLMResponseMapper.parse(raw=raw),
+                    endpoint=handoff.destination.url,
+                )
+            except (TypeError, ValueError):
+                raise InferenceError(message="Verify the configured response format.") from None

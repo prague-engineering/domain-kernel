@@ -79,7 +79,6 @@ class ReceiptMapper:
             current,
             envelope_bytes=len(body),
             envelope_size="exact",
-            uncertain=not success,
             envelope=key.body("envelope", body),
             outcome="invalid" if success else "failed",
         )

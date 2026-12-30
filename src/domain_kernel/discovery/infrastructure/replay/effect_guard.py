@@ -124,7 +124,11 @@ class EffectGuard:
                 raise DispatchUncertainError(
                     message="A provider attempt is unresolved. Reconcile it before retrying."
                 ) from None
-            resolved = not isinstance(error, (DispatchUncertainError, InferenceTimeoutError))
+            # Coordinated discovery needs an accepted reply, explicit refusal or truncation.
+            # A generic failure carries no conclusive disposition, even without retries.
+            resolved = recorder is None and not isinstance(
+                error, (DispatchUncertainError, InferenceTimeoutError)
+            )
             raise
         finally:
             if resolved and local:
