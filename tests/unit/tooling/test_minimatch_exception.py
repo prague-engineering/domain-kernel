@@ -45,7 +45,7 @@ def _audit(case: str) -> str:
     if case == "other-path":
         paths[0] = "other>minimatch"
     finding = {
-        "version": "11.0.11" if case == "wrong-version" else "11.0.10",
+        "version": "11.0.10" if case == "wrong-version" else "11.0.22",
         "dev": case != "runtime",
         "optional": False,
         "bundled": False,

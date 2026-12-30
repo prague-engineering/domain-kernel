@@ -15,10 +15,10 @@ fi
 # Bind the SDK version, workspace manifests, policy and the entire locked graph.
 reviewed_inputs() {
   shasum -a 256 -c <<'HASHES'
-1e23c34bacfec398ca7c1731ae5e3e8fe0189df6d678ddea76a471f745830d75  pnpm-lock.yaml
+f04fbcb8d5295c686bf18475838b0aeb091927fd21c589b49efd719c3c03df00  pnpm-lock.yaml
 e6ad3d36fcef5ef473e55a25b5ef58ba4f6aa517072ab878538a3b43a19716b3  package.json
 f6ba4236508cf0ed21602a3b1f4a6674ccc2b6fd6eeef0cad9b3e5ef198ea3d6  apps/docs/package.json
-af3d5a3125d5a64084488aa130df256521828c44baa9ad34103689494857f390  pnpm-workspace.yaml
+674d70bf53fab15b59c97e94c63ec373f93156ecfaff0ed0ae5edea095700174  pnpm-workspace.yaml
 HASHES
 }
 
@@ -35,7 +35,7 @@ if now=$(date -u +%s) && [[ "$now" =~ ^[0-9]{10}$ && "$now" < 1798838953 ]] &&
          .severity == "moderate" and .vulnerable_versions == ">=11.0.0 <11.0.25" and
          .patched_versions == ">=11.0.25" and (.findings | length == 1) and
          (.findings[0] |
-           .version == "11.0.10" and .dev == true and .optional == false and .bundled == false and
+           .version == "11.0.22" and .dev == true and .optional == false and .bundled == false and
            (.paths | length == 65 and (unique | length == 65) and
              all(.[]; startswith("apps__docs>eslint>") or startswith("apps__docs>eslint-config-next>")) and
              all(.[]; endswith(">minimatch"))))))
@@ -49,7 +49,7 @@ if now=$(date -u +%s) && [[ "$now" =~ ^[0-9]{10}$ && "$now" < 1798838953 ]] &&
        [.affected[].package | [.ecosystem, .name]] == [["npm","minimatch"]] and
        [.affected[].ranges[]] == [{"type":"SEMVER","events":[{"introduced":"11.0.0"},{"fixed":"11.0.25"}]}])
      ' > /dev/null; then
-  echo "::notice::Issue #85 accepts $advisory only for docs minimatch 11.0.10 until 2027-01-01 21:29:13 UTC."
+  echo "::notice::Issue #85 accepts $advisory only for docs minimatch 11.0.22 until 2027-01-01 21:29:13 UTC."
 else
   exit "$status"
 fi
