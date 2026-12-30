@@ -50,7 +50,7 @@ if now=$(date -u +%s) && [[ "$now" =~ ^[0-9]{10}$ && "$now" < 1798838953 ]] &&
        [.affected[].package | [.ecosystem, .name]] == [["npm","minimatch"]] and
        [.affected[].ranges[]] == [{"type":"SEMVER","events":[{"introduced":"11.0.0"},{"fixed":"11.0.25"}]}])
      ' > /dev/null; then
-  echo "::notice::PR #166 accepts $advisory only for docs minimatch 11.0.10 until 2027-01-01 21:29:13 UTC."
+  echo "::notice::PR #170 accepts $advisory only for docs minimatch 11.0.10 until 2027-01-01 21:29:13 UTC."
 else
   exit "$status"
 fi
