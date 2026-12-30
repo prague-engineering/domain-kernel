@@ -25,6 +25,7 @@ _FILES = {
     "schema": "integration/discovery/test_schema_discovery",
     "extraction": "integration/discovery/test_proposal_extraction",
     "pipeline": "integration/discovery/test_connected_pipeline",
+    "execution": "integration/discovery/test_execution_limits",
     "discovery": "integration/discovery/test_new",
     "review": "integration/review/test_reviews",
     "workspace": "integration/sdk/test_workspace",
@@ -98,12 +99,22 @@ def test_group_failure_is_visible_before_aggregation(tmp_path: Path) -> None:
 
 def test_single_group_retry_keeps_every_case_and_subprocess(tmp_path: Path) -> None:
     _project(tmp_path)
+    recovery = tmp_path / "tests/integration/discovery/test_attempt_recovery.py"
+    _ = recovery.write_text(
+        """import pytest, sample
+@pytest.mark.integration
+def test_recovery(): assert sample.execution() == 'execution'
+"""
+    )
     reports = tmp_path / "reports"
     for group in _FILES:
         directory = reports / f"sdk-{_PYTHON}-{group}"
         _ = _run(tmp_path, "--group", group, "--output", str(directory))
         cases = ET.parse(directory / "pytest.xml").findall(".//testcase")  # noqa: S314 - local pytest fixture
-        assert [x.get("name") for x in cases] == [f"test_{group}[one]", f"test_{group}[two]"]
+        expected = [f"test_{group}[one]", f"test_{group}[two]"]
+        if group == "execution":
+            expected.insert(0, "test_recovery")
+        assert [x.get("name") for x in cases] == expected
 
     original = reports / f"sdk-{_PYTHON}-discovery"
     _ = shutil.move(original, tmp_path / "old")

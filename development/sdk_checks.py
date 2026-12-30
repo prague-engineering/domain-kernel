@@ -21,6 +21,7 @@ GROUPS: Final = (
     "schema",
     "extraction",
     "pipeline",
+    "execution",
     "discovery",
     "review",
     "workspace",
@@ -41,6 +42,8 @@ _MODULES: Final = {
     "test_managed_delivery.py": "pipeline",
     "test_proposal_pipeline.py": "pipeline",
     "test_discovery_decisions.py": "pipeline",
+    "test_attempt_recovery.py": "execution",
+    "test_execution_limits.py": "execution",
 }
 
 
