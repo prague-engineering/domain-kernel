@@ -20,6 +20,29 @@ def test_opening_starts_with_business_context(asset: str) -> None:
     assert "logistics company" in opening.lower()
 
 
+def test_dependency_maintenance_uses_an_overview() -> None:
+    asset = "assets/dependency-maintenance-issue-template.md"
+    body = (_SKILL / asset).read_text(encoding="utf-8")
+    opening = body.split("\n## ", maxsplit=1)[0]
+    assert opening.startswith("## Overview\n")
+    assert "dependency" in opening.lower()
+    assert "logistics company" not in body.lower()
+    assert "## Business context and expected behavior" not in body
+
+    tracker = _SKILL.parents[2] / "docs/agents/issue-tracker.md"
+    for guide in (_SKILL / "SKILL.md", tracker):
+        guidance = guide.read_text(encoding="utf-8")
+        for template in (asset, "assets/issue-template.md"):
+            assert f"{template})" in guidance
+
+
+def test_opening_rubric_covers_both_templates() -> None:
+    rubric = (_SKILL / "references/issue-readiness-rubric.md").read_text(encoding="utf-8")
+    rule = next(line for line in rubric.splitlines() if line.startswith("| ISS-001 |"))
+    assert "`## Overview`" in rule
+    assert "`## Business context and expected behavior`" in rule
+
+
 @pytest.fixture
 def scorecard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     template = (_SKILL / "assets/issue-scorecard.md").read_text(encoding="utf-8")
@@ -135,9 +158,9 @@ def test_reports_every_hold_and_rounds_exact_halves_up(
 @pytest.mark.parametrize(
     ("before", "after"),
     [
-        ("v1.2", "v1.0"),
-        ("v1.2", "v1.1"),
-        ("v1.2", "v2.0"),
+        ("v1.3", "v1.0"),
+        ("v1.3", "v1.1"),
+        ("v1.3", "v2.0"),
         ("| Authority | Clear | Observation |", ""),
         ("Authority | Clear", "Authority | ?"),
         ("Authority | Clear | Observation", "Authority | Clear | "),

@@ -10,11 +10,18 @@ source for the requirements it states. Keep historical handover IDs for
 traceability. Follow a referenced source when the issue delegates a decision
 to it. Flag unresolved conflicts and missing decisions.
 
-For implementation issues, apply the [GitHub Issue Engineering Standard](../../.agents/skills/github-issue-engineering-standards/SKILL.md).
-Start with the [issue body](../../.agents/skills/github-issue-engineering-standards/assets/issue-template.md).
-Open with `## Business context and expected behavior` before any visible metadata.
-Include a concrete, real-world example a new engineer can follow. Use a
-logistics company by default.
+Apply the [GitHub Issue Engineering Standard](../../.agents/skills/github-issue-engineering-standards/SKILL.md#choose-a-template)
+when writing or reviewing issues. Choose by the requested outcome.
+
+- Use [dependency maintenance](../../.agents/skills/github-issue-engineering-standards/assets/dependency-maintenance-issue-template.md)
+  for package updates, lockfile refreshes and dependency exception removal
+  that preserve supported behavior. Open with `## Overview` and explain the
+  package, affected consumer, reason, expected result and timing.
+- Use [standard implementation](../../.agents/skills/github-issue-engineering-standards/assets/issue-template.md)
+  for other work, including a feature or behavior change that requires a
+  dependency update. Open with `## Business context and expected behavior`
+  and a concrete real-world example, using a logistics company by default.
+
 Use the [readiness rubric](../../.agents/skills/github-issue-engineering-standards/references/issue-readiness-rubric.md)
 to rate an issue out of 10 and identify holds. A review does not change its labels.
 
