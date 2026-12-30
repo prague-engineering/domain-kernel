@@ -13,6 +13,7 @@ from domain_kernel.discovery.application.policies.attempt_policy import AttemptP
 from domain_kernel.discovery.application.value_objects.execution_key import ExecutionKey
 from domain_kernel.discovery.infrastructure.mappers.receipt_mapper import ReceiptMapper
 from domain_kernel.discovery.infrastructure.replay.journal_reply import JournalReply
+from domain_kernel.shared.domain.codecs.record_codec import RecordCodec
 
 _LIMIT = 4
 
@@ -38,6 +39,16 @@ def _attempt() -> dk.DispatchAttempt:
         replay=dk.ReplayAvailability(request="omitted", response="omitted"),
         report=dk.ProviderReport(),
     )
+
+
+def test_previous_journal_read_keeps_its_canonical_bytes() -> None:
+    stored = (
+        b'{"record":{"fields":{"attempt_id":"send","outcome":"invalid",'
+        b'"read_at":{"time":"2026-12-01T00:00:00+00:00"}},"record":"JournalRead"},"version":1}'
+    )
+    read = RecordCodec.decode(content=stored, expected=dk.JournalRead)
+    assert read.diagnostic is None
+    assert RecordCodec.encode(value=read) == stored
 
 
 @pytest.mark.parametrize("size", [0, _LIMIT - 1, _LIMIT, _LIMIT + 1])

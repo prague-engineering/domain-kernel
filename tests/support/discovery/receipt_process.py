@@ -47,7 +47,11 @@ class Provider:
         if self.phase == "entry":
             await _pause()
         return dk.ModelResponse(
-            output_json='{"receipt":"BENIGN-CAPTURE"}', model_id="depot", input_tokens=0
+            output_json="BENIGN-MALFORMED"
+            if self.phase == "malformed"
+            else '{"receipt":"BENIGN-CAPTURE"}',
+            model_id="depot",
+            input_tokens=0,
         )
 
 
@@ -103,7 +107,7 @@ async def _start(*, client: dk.Client, phase: str) -> None:
 
     async def after(self: dk.LocalReplayGateway, *, request: dk.ModelRequest) -> dk.ModelResponse:
         reply = await generate(self, request=request)
-        if phase == "capture":
+        if phase in {"capture", "malformed"}:
             await _pause()
         return reply
 
@@ -117,11 +121,8 @@ async def _start(*, client: dk.Client, phase: str) -> None:
     raise AssertionError(message)
 
 
-async def _main() -> None:
-    directory, serialized, phase, retain = _PACKET.validate_json(
-        sys.stdin.buffer.readline(), strict=True
-    )
-    root = Path(directory)
+def client_for(*, root: Path, serialized: str, phase: str, retain: bool) -> dk.Client:
+    """Open the same pinned delivery profile inside or outside the worker."""
     settings = dk.ClientConfiguration.model_validate_json(serialized)
     gateway = dk.LocalReplayGateway(
         path=root / "private" / "journal.sqlite3",
@@ -131,7 +132,7 @@ async def _main() -> None:
             integration_id="depot", gateway=Provider(phase=phase, root=root)
         ),
     )
-    client = dk.Client(
+    return dk.Client(
         actor="clerk",
         config=settings.model_copy(
             update={
@@ -141,6 +142,14 @@ async def _main() -> None:
             }
         ),
     )
+
+
+async def _main() -> None:
+    directory, serialized, phase, retain = _PACKET.validate_json(
+        sys.stdin.buffer.readline(), strict=True
+    )
+    root = Path(directory)
+    client = client_for(root=root, serialized=serialized, phase=phase, retain=retain)
     if phase == "inspect":
         project = await client.get_project(name="depot")
         model = await project.get_model(name="orders")

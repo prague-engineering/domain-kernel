@@ -493,11 +493,16 @@ class RequestRecorder:
     async def validated(self, *, valid: bool) -> None:
         """A reply becomes successful only after the actual stage validator accepts it."""
         attempt = self.attempt
-        if self._read is not None:
+        if (read := self._read) is not None:
             request = self.logical
-            if request.journal_reads[-1] != self._read:
+            original = next((item for item in request.attempts if item.id == read.attempt_id), None)
+            if original is None or request.journal_reads[-1:] != (read,):
                 raise IdempotencyConflictError
-            latest = replace(self._read, outcome="success" if valid else "invalid")
+            latest = replace(
+                read,
+                outcome="success" if valid else "invalid",
+                diagnostic=None if valid else AttemptPolicy.invalid_diagnostic(original),
+            )
             updated = replace(request, journal_reads=(*request.journal_reads[:-1], latest))
             await self.writer.save(record=self._record(updated))
             self._read = latest

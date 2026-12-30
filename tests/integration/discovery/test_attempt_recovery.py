@@ -16,6 +16,7 @@ import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
 import domain_kernel as dk
+from domain_kernel._database import PostgreSQLUnitOfWorkFactory, SQLiteUnitOfWorkFactory
 from domain_kernel._history_access import WorkspaceHistoryAccess
 from domain_kernel.discovery.application.services import request_recorder
 from domain_kernel.shared.application.protocols.pending_dispatches import PendingDispatches
@@ -442,6 +443,12 @@ async def test_interruption_after_entry(
     assert len(current.invocations) == 1
 
 
+def _settings(config: dk.ClientConfiguration) -> str:
+    return config.model_dump_json(
+        exclude={"database"} if isinstance(config.database, dk.SQLite) else set()
+    )
+
+
 async def _fork(
     *, config: dk.ClientConfiguration, root: Path, phase: str, retain: bool
 ) -> asyncio.subprocess.Process:
@@ -453,9 +460,7 @@ async def _fork(
         stdout=asyncio.subprocess.PIPE,
     )
     assert process.stdin
-    settings = config.model_dump_json(
-        exclude={"database"} if isinstance(config.database, dk.SQLite) else set()
-    )
+    settings = _settings(config)
     process.stdin.write(json.dumps((str(root), settings, phase, retain)).encode() + b"\n")
     process.stdin.close()
     return process
@@ -588,6 +593,71 @@ async def _compare(
         assert attempt.replay.available == (retain and phase == "capture")
 
 
+def _check_validation(
+    request: dk.LogicalRequest, *, send: dk.DispatchAttempt, malformed: bool
+) -> None:
+    (read,) = request.journal_reads
+    assert read.attempt_id == send.id
+    if malformed:
+        assert read.outcome == "invalid"
+        assert read.diagnostic is not None
+        assert str(send.ceiling_bytes) in read.diagnostic
+    else:
+        assert read.outcome == "success"
+        assert read.diagnostic is None
+
+
+async def test_rejected_capture_keeps_diagnostic_after_process_death(
+    database_backend: DatabaseBackend, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ceiling = 512
+    config = database_backend.config.model_copy(
+        update={
+            "inference": dk.InferencePolicy(
+                max_calls_per_run=2,
+                max_attempts=1,
+                max_output_bytes=ceiling,
+                run_timeout_seconds=None,
+                stage_timeout_seconds=None,
+            )
+        }
+    )
+    _ = await _interrupt(config=config, tmp_path=tmp_path, phase="malformed", retain=True)
+    journal = tmp_path / "private" / "journal.sqlite3"
+
+    async def reopen() -> dk.Model:
+        client = receipt_process.client_for(
+            root=tmp_path, serialized=_settings(config), phase="resume", retain=True
+        )
+        project = await client.get_project(name="depot")
+        return await project.get_model(name="orders")
+
+    expired = datetime.now(UTC) + timedelta(seconds=61)
+    for factory in (SQLiteUnitOfWorkFactory, PostgreSQLUnitOfWorkFactory):
+        monkeypatch.setattr(factory, "_utc_now", staticmethod(lambda: expired))
+    model = await reopen()
+    (run,) = (await model.list_discovery_runs()).items
+    before = await model.get_discovery_history(run_id=run.id)
+    (send,) = before.invocations[0].requests[0].attempts
+    assert send.replay.available
+    assert send.outcome == "received"
+    assert send.ceiling_bytes == ceiling
+    assert (await model.resume_discovery(run_id=run.id)).status is dk.RunStatus.FAILED
+
+    after = await (await reopen()).get_discovery_history(run_id=run.id)
+    (request,) = after.invocations[0].requests
+    (saved,) = request.attempts
+    assert (tmp_path / "calls").read_text().splitlines() == ["schema-compact-draft"]
+    assert after.limits is not None
+    assert after.limits["inference.max_calls_per_run"].remaining == 1
+    assert replace(saved, replay=send.replay) == send
+    assert saved.replay.response == "removed"
+    with closing(sqlite3.connect(database=journal)) as db:
+        assert db.execute("SELECT payload FROM responses").fetchall() == [(None,)]
+    assert "BENIGN-MALFORMED" not in repr(after)
+    _check_validation(request, send=send, malformed=True)
+
+
 @pytest.mark.parametrize("malformed", [False, True])
 async def test_resume_reuses_authenticated_capture_without_rewriting_the_send(
     database_backend: DatabaseBackend,
@@ -668,9 +738,7 @@ async def test_resume_reuses_authenticated_capture_without_rewriting_the_send(
         assert first.attempts == (send,)
     assert review.attempts[0].lease_generation != send.lease_generation
     assert not after.outstanding_steps
-    (local,) = first.journal_reads
-    assert local.attempt_id == send.id
-    assert local.outcome == ("invalid" if malformed else "success")
+    _check_validation(first, send=send, malformed=malformed)
     assert await reopened.get_discovery_history(run_id=run.id) == after
 
 

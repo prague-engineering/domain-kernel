@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
@@ -16,3 +16,4 @@ class JournalRead:
     attempt_id: str
     read_at: datetime
     outcome: Literal["received", "success", "invalid", "truncated", "timeout"] = "received"
+    diagnostic: str | None = field(default=None, metadata={"omit_none": True})

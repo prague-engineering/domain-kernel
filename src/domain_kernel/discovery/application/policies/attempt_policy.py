@@ -152,13 +152,14 @@ class AttemptPolicy:
         return observed
 
     @staticmethod
-    def invalid(attempt: DispatchAttempt) -> DispatchAttempt:
+    def invalid_diagnostic(attempt: DispatchAttempt) -> str:
+        """Use only the original byte ceiling, even when validation follows a restart."""
+        return f"Check the response schema and the {attempt.ceiling_bytes} byte limit."
+
+    @classmethod
+    def invalid(cls, attempt: DispatchAttempt) -> DispatchAttempt:
         """Retain measured facts and bounded guidance without any model text."""
-        return replace(
-            attempt,
-            outcome="invalid",
-            diagnostic=f"Check the response schema and the {attempt.ceiling_bytes} byte limit.",
-        )
+        return replace(attempt, outcome="invalid", diagnostic=cls.invalid_diagnostic(attempt))
 
     @staticmethod
     def failure(*, attempt: DispatchAttempt, error: BaseException) -> DispatchAttempt:

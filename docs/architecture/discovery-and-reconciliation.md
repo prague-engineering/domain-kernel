@@ -615,8 +615,11 @@ if the worker stops before the adapter settles the dispatch. After settlement,
 await admission.
 Inspection performs no dispatch and grants no right to repeat the operation.
 When a resume reads the journal, `request.journal_reads` records the
-original attempt ID, UTC read time and local outcome. A cached truncation
-or timeout remains distinguishable from a new dispatch. A timeout marker
+original attempt ID, UTC read time and local outcome. If validation first
+rejects a reply after restart, `JournalRead.diagnostic` names the original
+attempt’s byte limit. The dispatch keeps its measured outcome and the SDK
+removes the rejected body. A cached truncation or timeout remains
+distinguishable from a new dispatch. A timeout marker
 alone contains no response body.
 Only the provider can confirm what it processed or billed.
 
@@ -840,8 +843,8 @@ verification records and diagnostic output.
 Coordinated discovery uses `model-response-v3` inside the configured private
 journal. Entries bind the invocation, issuance, stage pass, policy, selected
 profile and request fields. A validated journal read links to the original
-attempt in `journal_reads`. It adds no dispatch. An invalid reply remains
-at its own entry when a later attempt gets a separate one. The new reader
+attempt in `journal_reads`. It adds no dispatch. The journal keeps the
+rejected entry’s digest and gives a later attempt a separate entry. The new reader
 cannot silently substitute an old ordinal-bearing frame. Only a matching
 request and reply under current permissions establish exact body availability.
 

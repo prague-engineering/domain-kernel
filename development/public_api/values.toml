@@ -290,7 +290,7 @@
 "LocalizedDescription" = { construction = "keywords", text = "MeaningText", language = "LanguageTag" }
 "LocalizedLabel" = { construction = "keywords", text = "LabelText", language = "LanguageTag", role = "LabelRole = LabelRole.PREFERRED" }
 "Location" = { construction = "keywords", path = "str", device = "int", inode = "int", absent = "bool = False" }
-"JournalRead" = { construction = "keywords", attempt_id = "str", read_at = "datetime", outcome = "Literal['received', 'success', 'invalid', 'truncated', 'timeout'] = 'received'" }
+"JournalRead" = { construction = "keywords", attempt_id = "str", read_at = "datetime", outcome = "Literal['received', 'success', 'invalid', 'truncated', 'timeout'] = 'received'", diagnostic = "str | None = None" }
 "LogicalRequest" = { construction = "keywords", id = "str", run_id = "DiscoveryRunId", invocation_id = "StrategyInvocationId", issuance = "str", stage = "str", stage_pass = "str", instructions = "str", schema = "str", context = "str", evidence = "str", output_settings = "str", provider_profile = "str", policy = "str", assembled = "str | None", reservation_ids = "tuple[str, ...] = ()", attempts = "tuple[DispatchAttempt, ...] = ()", journal_reads = "tuple[JournalRead, ...] = ()", unmatched_dispatch = "bool = False" }
 "MaintenanceError" = { code = "str", retryable = "bool", recovery_guidance = "str" }
 "MaintenanceWindow" = { construction = "keywords", actor = "str", inspection = "str", exclusive = "bool", quiescent = "bool" }
