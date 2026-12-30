@@ -45,7 +45,10 @@ async def test_stop_at_first_observable_overflow(encoding: str, extra: int) -> N
 
 
 @pytest.mark.parametrize(
-    "encoded", [gzip.compress(b"x")[:-1], gzip.compress(b"ok") + b"trailing", b"malformed"]
+    "encoded",
+    [gzip.compress(b"x")[:-1], gzip.compress(b"ok") + b"trailing", b"malformed"],
+    # Python 3.13 embeds the current time in gzip bytes. CI recollects these IDs.
+    ids=["truncated", "trailing-data", "malformed"],
 )
 async def test_refuse_damaged_compression(encoded: bytes) -> None:
     async def pushed() -> AsyncIterator[bytes]:
