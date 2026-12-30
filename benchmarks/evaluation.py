@@ -28,7 +28,7 @@ from pydantic_evals.evaluators import (
 from pydantic_evals.reporting import EvaluationReport, TableResult
 
 FRAMEWORK = version("pydantic-evals")
-SCORING = f"domain-kernel {version('domain-kernel')} / evaluation.report.v1 / diagnostic.v5"
+SCORING = f"domain-kernel {version('domain-kernel')} / evaluation.report.v1 / diagnostic.v6"
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -86,16 +86,14 @@ class EvaluationError(ValueError):
         self.affected: tuple[str, ...] = assigned
 
 
-def evaluate(
-    *, assigned: tuple[str, ...], read: Callable[[str], Evidence]
-) -> EvaluationReport[str, Evidence, None]:
-    """Run the mandatory checks once per opaque assignment, with no retries or exports."""
+def evaluate(*, assigned: tuple[str, ...], read: Callable[[str], Evidence]) -> TableResult:
+    """Expose only the approved native table. Keep case details inside the offline run."""
     if (
         not assigned
         or len(set(assigned)) != len(assigned)
         or not all(re.fullmatch("[0-9a-f]{24}", k) for k in assigned)
     ):
-        raise EvaluationError("Empty or duplicate assignment", assigned)
+        raise EvaluationError("Invalid assignment roster", ())
     if find_spec("logfire") is not None:
         raise EvaluationError("Use the isolated environment without telemetry exporters", assigned)
     observed: dict[str, Evidence] = {}
@@ -133,15 +131,14 @@ def evaluate(
         )
     except Exception:  # noqa: BLE001 -- Never send private error text to tracing or callers.
         raise EvaluationError("Framework failed during evaluation", assigned) from None
-    _verify(report, assigned, observed)
-    return report
+    return _verify(report, assigned, observed)
 
 
 def _verify(
     report: EvaluationReport[str, Evidence, None],
     assigned: tuple[str, ...],
     observed: dict[str, Evidence],
-) -> None:
+) -> TableResult:
     identifiers = [c.name for c in report.cases] + [f.name for f in report.failures]
     if len(identifiers) != len(assigned) or set(identifiers) != set(assigned):
         raise EvaluationError("Missing, duplicate or foreign evaluation result", assigned)
@@ -159,18 +156,22 @@ def _verify(
         or table.model_dump_json() != _table(tuple(observed[k] for k in assigned)).model_dump_json()
     ):
         raise EvaluationError("Changed report schema or evidence", assigned)
-    positions = {k: i for i, k in enumerate(assigned)}
-    report.cases.sort(key=lambda c: positions[c.name])
     for case in report.cases:
         expected = observed[case.name]
         if (
             case.inputs != case.name
             or case.output != expected
+            or case.output.assessed is not expected.assessed
+            or any(isinstance(v, bool) for _, v in case.output.measures)
             or case.evaluator_failures
-            or {k: v.value for k, v in case.assertions.items()} != {"assessed": expected.assessed}
+            or case.assertions.keys() != {"assessed"}
+            or case.assertions["assessed"].value is not expected.assessed
             or {k: v.value for k, v in case.labels.items()} != {"delivery": expected.delivery}
+            or any(isinstance(v.value, bool) for v in case.scores.values())
             or {k: v.value for k, v in case.scores.items()} != dict(expected.measures)
         ):
             error = EvaluationError("Changed identity or failed evidence check", assigned)
             error.affected = (case.name,)
             raise error
+    # Detach the approved fields from the mutable report and its internal annotations.
+    return TableResult.model_validate_json(table.model_dump_json())

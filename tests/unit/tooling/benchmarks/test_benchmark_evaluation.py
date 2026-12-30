@@ -23,12 +23,8 @@ def _saved(identity: str) -> Evidence:
 
 
 def test_native_dataset_keeps_execution_failures_in_the_frozen_roster() -> None:
-    report = evaluate(assigned=ASSIGNED, read=_saved)
-    assert not report.failures
-    assert tuple(c.inputs for c in report.cases) == ASSIGNED
-    assert tuple(c.output for c in report.cases) == tuple(map(_saved, ASSIGNED))
-    (table,) = report.analyses
-    assert isinstance(table, TableResult)
+    table = evaluate(assigned=ASSIGNED, read=_saved)
+    assert table.columns == ["Assignment", "Delivery", "Assessed", "calls"]
     assert table.rows == [
         [ASSIGNED[0], "failed", False, 1],
         [ASSIGNED[1], "absent", False, None],
@@ -112,10 +108,7 @@ def test_join_uses_opaque_identity_even_if_cases_finish_out_of_order(
         return inventory(self, ctx)
 
     monkeypatch.setattr(Inventory, "evaluate", reversed_results)
-    report = evaluate(assigned=ASSIGNED, read=_saved)
-    assert tuple(c.name for c in report.cases) == ASSIGNED
-    (table,) = report.analyses
-    assert isinstance(table, TableResult)
+    table = evaluate(assigned=ASSIGNED, read=_saved)
     assert tuple(r[0] for r in table.rows) == ASSIGNED
 
 
@@ -156,3 +149,55 @@ def test_table_is_verified_in_full_before_export(
         _ = evaluate(assigned=ASSIGNED, read=known)
     assert PRIVATE not in str(caught.value)
     assert caught.value.assigned == ASSIGNED
+
+
+@pytest.mark.parametrize("damage", ["metadata", "expected", "reason", "label"])
+def test_only_the_validated_native_table_can_escape(
+    monkeypatch: pytest.MonkeyPatch, damage: str
+) -> None:
+    render = Inventory.evaluate
+    untouched = evaluate(assigned=ASSIGNED, read=_saved)
+
+    def inject(self: Inventory, ctx: ReportEvaluatorContext[str, Evidence, None]) -> TableResult:
+        table = render(self, ctx)
+        first = ctx.report.cases[0]
+        if damage == "metadata":
+            object.__setattr__(first, "metadata", PRIVATE)
+        elif damage == "expected":
+            object.__setattr__(first, "expected_output", PRIVATE)
+        elif damage == "reason":
+            first.scores["calls"].reason = PRIVATE
+        else:
+            first.labels["delivery"].reason = PRIVATE
+        return table
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Inventory, "evaluate", inject)
+        result = evaluate(assigned=ASSIGNED, read=_saved)
+        assert PRIVATE not in repr(result)
+        assert type(result) is TableResult
+        assert result == untouched
+    assert evaluate(assigned=ASSIGNED, read=_saved) == untouched
+
+
+@pytest.mark.parametrize("field", ["score", "assertion", "output"])
+def test_equal_values_with_wrong_case_types_do_not_confirm_evidence(
+    monkeypatch: pytest.MonkeyPatch, field: str
+) -> None:
+    render = Inventory.evaluate
+
+    def inject(self: Inventory, ctx: ReportEvaluatorContext[str, Evidence, None]) -> TableResult:
+        table = render(self, ctx)
+        first = ctx.report.cases[0]
+        if field == "score":
+            object.__setattr__(first.scores["calls"], "value", True)
+        elif field == "assertion":
+            object.__setattr__(first.assertions["assessed"], "value", 0)
+        else:
+            first.output = replace(first.output, assessed=0)
+        return table
+
+    monkeypatch.setattr(Inventory, "evaluate", inject)
+    with pytest.raises(EvaluationError) as error:
+        _ = evaluate(assigned=ASSIGNED, read=_saved)
+    assert error.value.affected == (ASSIGNED[0],)

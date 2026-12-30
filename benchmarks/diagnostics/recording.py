@@ -468,8 +468,20 @@ class Work(Artifact):
 
     def consumption_issues(self, expected: Conditions) -> tuple[str, ...]:
         """Retain incomplete results and resource limits separately from identity."""
+        return self.measurement_issues() + self.opportunity_issues(expected)
+
+    @property
+    def latency_ns(self) -> int | None:
+        """The SDK interval must contain all serial sends."""
+        return (
+            self.elapsed_ns
+            if sum(send.elapsed_ns for send in self.attempts) <= self.elapsed_ns
+            else None
+        )
+
+    def measurement_issues(self) -> tuple[str, ...]:
+        """Retain missing or contradictory observations independently of the allowance."""
         issues: list[str] = []
-        limits = expected.profile.limits
         if self.transport_identities is None:
             issues.append("unreconciled transport")
         if self.transport_endpoints is None:
@@ -479,16 +491,28 @@ class Work(Artifact):
             for send in self.attempts
         ):
             issues.append("unreported provider endpoint")
+        if self.terminal != "complete" or not self.finished_stages():
+            issues.append("incomplete assignment")
+        if self.latency_ns is None:
+            issues.append("inconsistent elapsed time")
+        if self.total_tokens(output=False) is None:
+            issues.append("unknown input tokens")
+        if self.total_tokens(output=True) is None:
+            issues.append("unknown output tokens")
+        if self.cost_micro_usd is None:
+            issues.append("unknown cost")
+        return tuple(issues)
+
+    def opportunity_issues(self, expected: Conditions) -> tuple[str, ...]:
+        """Only matched opportunities can support semantic comparisons."""
+        limits = expected.profile.limits
+        issues: list[str] = []
         if self.context_tokens is None:
             issues.append("unknown context")
         if self.terminal == "ineligible" or (
             self.context_tokens is not None and self.context_tokens > limits.context_tokens
         ):
             issues.append("ineligible window")
-        if self.terminal != "complete" or not self.attempts or not self.finished_stages():
-            issues.append("incomplete assignment")
-        if sum(send.elapsed_ns for send in self.attempts) > self.elapsed_ns:
-            issues.append("inconsistent elapsed time")
         if not self._opportunity(limits):
             issues.append("unverified or conflicting per-send allowance")
         issues.extend(self._resources(expected))
@@ -609,8 +633,6 @@ class Work(Artifact):
             ("deadline", self.elapsed_ns, limits.deadline_s * 1_000_000_000),
             ("cost", self.cost_micro_usd, limits.spend_micro_usd),
         ):
-            if measured is None:
-                issues.append("unknown " + name)
-            elif measured > maximum:
+            if measured is not None and measured > maximum:
                 issues.append("exceeded " + name)
         return tuple(issues)

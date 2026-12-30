@@ -208,9 +208,9 @@ class Submission(Artifact):
             outputs=self.outputs.for_grading(),
         )
 
-    def measurement_issues(self, conditions: Conditions) -> tuple[str, ...]:
+    def measurement_issues(self) -> tuple[str, ...]:
         """Retain incomplete consumption and missing semantic or clock evidence."""
-        reasons = list(self.work.consumption_issues(conditions))
+        reasons = list(self.work.measurement_issues())
         if any(
             row.state not in ("observed", "not applicable")
             for trace in self.traces
@@ -250,6 +250,7 @@ class _Projection:
     method: Method
     kinds: dict[tuple[str, str], Kind]
     extras: frozenset[tuple[str, str]]
+    valid_marks: bool
 
     @classmethod
     def bind(cls, row: Submission, method: Method, links: tuple[Link, ...]) -> Self:
@@ -258,18 +259,44 @@ class _Projection:
         expected: dict[tuple[str, str], Kind] = {
             (q, n): k for (q, n, _), k in zip(method.probes, method.kinds, strict=True)
         }
-        actual = targets.get(method.handoff, {})
+        # A proposal gets its identity from the neutral output, even without any link.
+        view = row.outputs.handoff
+        emitted: dict[str, Kind] = {p.id: p.kind for p in view.proposals} if view else {}
+        questions = {q for q, _ in expected}
+        addressed = {(m.question, m.observable) for m in links}
+        addressed.update((t.key.question, t.key.observable) for t in row.traces)
         extras: dict[tuple[str, str], Kind] = {
-            (m.question, m.observable): m.kind
-            for m in links
-            if m.stage == method.handoff
-            and m.kind != "clarification"
-            and m.observable == f"p{m.position}"
-            and (m.question, m.observable) not in expected
-            and any(q == m.question for q, _ in expected)
-            and actual.get((m.kind, m.position)) == m.value == m.quote
+            (q, name): emitted[name]
+            for q, name in addressed - expected.keys()
+            if q in questions and name in emitted
         }
-        return cls(targets, links, method, expected | extras, frozenset(extras))
+        kinds = expected | extras
+        marks = tuple(
+            m
+            for m in links
+            if kinds.get((m.question, m.observable)) == m.kind
+            and targets.get(m.stage, {}).get((m.kind, m.position)) == m.quote
+            and (
+                (m.question, m.observable) not in extras
+                or (m.observable == f"p{m.position}" and m.value == m.quote)
+            )
+        )
+        return cls(targets, marks, method, kinds, frozenset(extras), len(marks) == len(links))
+
+    def support_gaps(self, row: Submission, review: Review) -> tuple[str, ...]:
+        """Resolve support by occurrence, independently of required fact coverage."""
+        if not row.outputs.handoff:
+            return ()
+        marked = {
+            m.position
+            for m in self.links
+            if m.stage == self.method.handoff and m.kind != "clarification"
+        }
+        return tuple(
+            p.id
+            for i, p in enumerate(row.outputs.handoff.proposals, 1)
+            if i not in marked or ("unsupported", p.id) in review.pending
+        )
 
     def covers(self, row: Submission, review: Review | None) -> bool:
         """Account for every output position. Individual trace readings are checked in resolve."""
@@ -279,10 +306,7 @@ class _Projection:
             self.kinds.keys() <= subjects | self.extras
             and raw == self.targets[Stage.RAW].keys()
             and len(set(self.links)) == len(self.links)
-            and all(
-                self.targets.get(m.stage, {}).get((m.kind, m.position)) == m.quote
-                for m in self.links
-            )
+            and self.valid_marks
             and row.outputs.coverage(
                 handoff=self.method.handoff,
                 links=self.links,
@@ -299,7 +323,6 @@ class _Projection:
         if actual is None:
             return None
         key = (trace.key.question, trace.key.observable)
-        kinds = self.kinds
         candidates = tuple(m for m in self.links if m.stage == stage)
         marks = tuple(m for m in candidates if (m.question, m.observable) == key)
         if tuple(m.value for m in marks) != values:
@@ -312,23 +335,14 @@ class _Projection:
         }
         if not values:
             # Missing marks alone cannot witness absence in a nonempty answer.
-            accounted = {
-                (m.kind, m.position)
-                for m in candidates
-                if kinds.get((m.question, m.observable)) == m.kind
-                and actual.get((m.kind, m.position)) == m.quote
-            }
+            accounted = {(m.kind, m.position) for m in candidates}
             if set(actual.values()).intersection((*trace.expected, *alternatives)):
                 return False
             return True if accounted == actual.keys() else None
         return all(
-            m.kind == kinds.get(key)
-            and actual.get((m.kind, m.position)) == m.quote
-            and (
-                m.quote == m.value
-                or m.equivalence_basis is not None
-                or (m.value in trace.expected and m.quote in alternatives)
-            )
+            m.quote == m.value
+            or m.equivalence_basis is not None
+            or (m.value in trace.expected and m.quote in alternatives)
             for m in marks
         )
 
@@ -407,7 +421,7 @@ class Decision:
     grade: Assessment | None = None
     critical: int | None = None
     judgment: bool | None = None
-    disputed_emissions: bool = False
+    support_gaps: tuple[str, ...] = ()
 
 
 class Witness(Artifact):
@@ -478,23 +492,38 @@ class Witness(Artifact):
                 and not self.reconstruction.complete
                 and submission.work.terminal == "incomplete"
                 else None,
-                duration_ns=(self.stopped_at - self.started_at) * 1_000_000_000,
+                duration_ns=self.duration * 1_000_000_000,
             )
             result.append(projection.resolve(trace, answer, diagnostic, review=review, rule=rule))
         return tuple(result)
 
-    def measurement_issues(self, submission: Submission) -> tuple[str, ...]:
-        """Do not erase a verified critical finding when work telemetry is incomplete."""
+    @property
+    def duration(self) -> int:
+        """Independent host observation in seconds."""
+        return self.stopped_at - self.started_at
+
+    def opportunity_issues(self, expected: Limits) -> tuple[str, ...]:
+        """Identify differences in the allowed execution conditions."""
         reasons: list[str] = []
-        duration = self.stopped_at - self.started_at
-        if (
-            submission.clock is None
-            or submission.clock.stop_s != duration
-            or submission.work.elapsed_ns > duration * 1_000_000_000
-        ):
-            reasons.append("unverified task duration")
-        if duration > self.effective_limits.deadline_s:
+        if self.effective_limits != expected:
+            reasons.append("unverified effective limits")
+        if self.duration > expected.deadline_s:
             reasons.append("exceeded task deadline")
+        return tuple(reasons)
+
+    def measurements(
+        self, submission: Submission, reasons: list[str]
+    ) -> tuple[Clock | None, int | None]:
+        """Check each time against its own witnesses before publishing or comparing it."""
+        duration = self.duration
+        clock = submission.clock
+        latency = submission.work.latency_ns
+        if clock is None or clock.stop_s != duration:
+            reasons.append("unverified task duration")
+            clock = None
+        if latency is not None and latency > duration * 1_000_000_000:
+            reasons.append("SDK latency exceeds task duration")
+            latency = None
         if (
             self.handoff_ns is None
             or not submission.work.elapsed_ns <= self.handoff_ns <= duration * 1_000_000_000
@@ -510,11 +539,9 @@ class Witness(Artifact):
             reasons.append("stage exceeds task duration")
         if self.quotations_match is not True:
             reasons.append("unverified literal quotations")
-        if self.effective_limits != submission.work.conditions.profile.limits:
-            reasons.append("unverified effective limits")
         if self.reconstruction and not self.reconstruction.complete:
             reasons.append("incomplete SDK reconstruction")
-        return tuple(reasons)
+        return clock, latency
 
 
 class Ledger(Artifact):
@@ -537,6 +564,7 @@ class Finding(Artifact):
     handoff_success: bool | None = None
     completed: bool = False
     verified_sends: bool = False
+    matched_opportunity: bool = False
     metrics: dict[str, float | None]
     checkpoints: dict[str, scoring.Snapshot]
     terminal: Terminal | None
@@ -552,6 +580,8 @@ class Finding(Artifact):
     def paired(self, name: str) -> float | None:
         """Actual sends survive partial delivery. Never compare a partial run as a full run."""
         if not self.verified_sends:
+            return None
+        if not self.matched_opportunity and name not in _OPERATIONAL:
             return None
         if not self.completed and name not in (
             "calls",
@@ -759,9 +789,9 @@ class Study:
                 measures=tuple((k, v) for k, v in finding.metrics.items() if v is not None),
             )
 
-        report = evaluation.evaluate(assigned=tuple(roster), read=inspect_saved)
+        table = evaluation.evaluate(assigned=tuple(roster), read=inspect_saved)
         if export:
-            export(report.analyses[0].model_dump_json())
+            export(table.model_dump_json())
         return tuple(
             ProfileReport.from_rows(
                 profile=profile.name,
@@ -818,7 +848,7 @@ class Study:
             m for m in self.methods.items if (m.variant, m.arm) == (task.variant, task.arm)
         )
         if submission is None:
-            metrics = _resources(None)
+            metrics: dict[str, float | None] = dict.fromkeys(_OPERATIONAL)
             metrics.update({"missing": 1, "success": None})
             if method.reference:
                 rubric = scoring.Rubric.bind(method.reference, source=item.source)
@@ -869,29 +899,33 @@ class Study:
                 submission, receipt if attributable else None, item, reasons, projection
             )
         grade, critical, diagnostics = decision.grade, decision.critical, decision.diagnostics
-        reasons.extend(
-            self._limitations(
-                submission, receipt, conditions, ordered=ordered, diagnostics=diagnostics
-            )
-        )
+        reasons.extend(self._limitations(submission, ordered=ordered, diagnostics=diagnostics))
         scope = frozenset(
             stage
             for stage in Stage
             if {(d.question, d.observable) for d in diagnostics if stage in d.verified} >= expected
         )
-        scores = _scores(submission, method, receipt, item, scope)
+        scores = (
+            _scores(submission, projection, item, scope, decision)
+            if receipt and receipt.quotations_match
+            else {}
+        )
         for name, score in scores.items():
             reasons.extend(
                 f"{name}/{subject} lacks a unique SDK mapping" for subject in score.unresolved
             )
-        measured = _measures(submission, scope, scores, expected, decision)
+        opportunity = work.opportunity_issues(conditions)
+        if receipt:
+            opportunity += receipt.opportunity_issues(profile.limits)
+        reasons.extend(opportunity)
+        clock, latency = receipt.measurements(submission, reasons) if receipt else (None, None)
+        measured = _resources(work, clock, latency)
+        measured.update(_measures(submission, scope, scores, expected))
         measured["veto"] = int(bool(critical)) if critical is not None else None
         measured["critical_changes"] = critical
         verified = (
             attributable
             and ordered
-            and receipt is not None
-            and receipt.effective_limits == profile.limits
             and work.transport_identities is not None
             and work.transport_endpoints is not None
         )
@@ -912,13 +946,9 @@ class Study:
             semantic_success=all_required(
                 not grade.labels() if grade else None,
                 handoff if method.reference else decision.judgment,
-                *(
-                    score.successful() if not score.unresolved else None
-                    for name, score in scores.items()
-                    if name != "handoff"
-                ),
+                *(score.successful() for name, score in scores.items() if name != "handoff"),
             ),
-            clock=submission.clock,
+            clock=clock,
             complete=not reasons,
             failed=work.terminal in {"failed", "incomplete", "ineligible"}
             or (bool(work.attempts) and not work.finished_stages())
@@ -936,6 +966,7 @@ class Study:
             handoff_success=handoff,
             completed=completed,
             verified_sends=verified,
+            matched_opportunity=attributable and ordered and not opportunity,
             delivery=delivery,
             terminal=work.terminal,
             reason=work.reason,
@@ -1012,7 +1043,14 @@ class Study:
             + int(checked.unsupported_consequential)
         )
         valid = not review.pending and not review.invalid_resolution
-        extras = {name for _, name in projection.extras}
+        gaps = projection.support_gaps(row, review)
+        reasons.extend(f"unverified handoff support/{name}" for name in gaps)
+        extras = {
+            m.observable
+            for m in projection.links
+            if m.stage == projection.method.handoff
+            and (m.question, m.observable) in projection.extras
+        }
         complete = covered and valid and _consistent(row, checked, rule, diagnostics, extras)
         if not complete:
             reasons.append("unresolved judgment")
@@ -1029,9 +1067,7 @@ class Study:
             diagnostics=diagnostics,
             grade=checked if complete else None,
             judgment=False if adverse else None if pending else True,
-            disputed_emissions=any(
-                field == "unsupported" and name in extras for field, name in review.pending
-            ),
+            support_gaps=gaps,
             critical=critical if complete else critical or None,
         )
 
@@ -1075,20 +1111,16 @@ class Study:
     def _limitations(
         self,
         submission: Submission,
-        receipt: Witness | None,
-        conditions: Conditions,
         *,
         ordered: bool,
         diagnostics: tuple[Diagnostic, ...],
     ) -> tuple[str, ...]:
         """Retain incomplete runs without losing independently witnessed harm."""
-        issues = list(submission.measurement_issues(conditions))
+        issues = list(submission.measurement_issues())
         if any(d.gaps for d in diagnostics) and "incomplete observations" not in issues:
             issues.append("unverified observations")
         if not recorded_path(work=submission.work, traces=submission.traces):
             issues.append("missing installed path or unmatched repair")
-        if receipt:
-            issues.extend(receipt.measurement_issues(submission))
         if not ordered:
             issues.append("out of order or overlapping assignments")
         return tuple(issues)
@@ -1167,28 +1199,18 @@ def _handoff(
         reasons.append("incomplete checkpoint evidence")
     if not reference or not receipt:
         return None
+    # Each positional probe has its own coverage. A failed sibling cannot supply it.
     answers = receipt.answers
-    probes = (
-        all_required(
-            *(
-                None if value is None else value == expected
-                for value, expected in zip(answers, reference.answers, strict=True)
-            )
-        )
-        if len(answers) == len(reference.answers)
-        else None
-    )
-    result = all_required(
-        probes,
-        decision.judgment,
-        None
-        if not score or score.unresolved or decision.disputed_emissions
-        else score.successful(),
-    )
-
-    if result is None:
-        reasons.append("missing handoff or consumer probe")
-    return result
+    checks: list[bool | None] = [decision.judgment, score.successful() if score else None]
+    for i, expected in enumerate(reference.answers):
+        value = answers[i] if i < len(answers) else None
+        if value is None:
+            reasons.append(f"missing consumer probe {i + 1}")
+        checks.append(None if value is None else value == expected)
+    if len(answers) > len(reference.answers):
+        reasons.append("unexpected consumer probe")
+        checks.append(None)
+    return all_required(*checks)
 
 
 def _measures(
@@ -1196,56 +1218,37 @@ def _measures(
     scope: frozenset[Stage],
     scores: dict[str, scoring.Snapshot],
     expected: set[tuple[str, str]],
-    decision: Decision,
 ) -> dict[str, float | None]:
-    measured = _resources(submission)
-    measured.update(
-        _changes(
-            tuple(t for t in submission.traces if (t.key.question, t.key.observable) in expected),
-            scope,
-        )
+    measured = _changes(
+        tuple(t for t in submission.traces if (t.key.question, t.key.observable) in expected),
+        scope,
     )
-    for checkpoint, score in scores.items():
-        for field, count in (
-            ("recall", score.recall),
-            ("precision", score.precision),
-            ("evidence", score.evidence),
-            ("resolution", score.resolution),
-            ("sufficient", score.sufficient),
-            ("abstention", score.abstention),
-        ):
-            measured[checkpoint + "." + field] = (
-                None
-                if score.unresolved and field not in ("abstention", "resolution")
-                else count.rate()
-            )
-        measured[checkpoint + ".unwarranted"] = score.unwarranted
-    if decision.disputed_emissions:
-        for field in ("precision", "evidence", "sufficient"):
-            measured[f"handoff.{field}"] = None
+    for name, score in scores.items():
+        measured.update({f"{name}.{field}": value for field, value in score.rates().items()})
     measured["assigned.recall"] = measured.get("handoff.recall")
     return measured
 
 
 def _scores(
     row: Submission,
-    method: Method,
-    receipt: Witness | None,
+    projection: _Projection,
     item: Fixture,
     scope: frozenset[Stage],
+    decision: Decision,
 ) -> dict[str, scoring.Snapshot]:
-    """Score only witnessed checkpoints, counting every emission in each available view."""
-    if not receipt or not method.reference:
+    """Score only witnessed checkpoints with marks already bound to this output."""
+    method = projection.method
+    if not method.reference:
         return {}
     handoff = method.handoff
     rubric = scoring.Rubric.bind(method.reference, source=item.source)
-    return {
+    scores = {
         name: scoring.checkpoint(
             view,
             identity=row.blind_id,
             stage=sdk_stage,
             rubric=rubric,
-            links=tuple(link for link in receipt.links if link.stage == stage),
+            links=tuple(link for link in projection.links if link.stage == stage),
         )
         for name, stage, sdk_stage, view in (
             ("handoff", handoff, ev.Stage.PENDING, row.outputs.handoff),
@@ -1254,11 +1257,16 @@ def _scores(
         )
         if view is not None and stage in scope
     }
+    if decision.support_gaps and "handoff" in scores:
+        scores["handoff"] = scores["handoff"].model_copy(
+            update={"support_gaps": decision.support_gaps}
+        )
+    return scores
 
 
-def _resources(row: Submission | None) -> dict[str, float | None]:
-    work = row.work if row else None
-    clock = row.clock if row else None
+def _resources(
+    work: Work | None, clock: Clock | None, latency: int | None
+) -> dict[str, float | None]:
     return {
         "calls": len(work.attempts) if work else None,
         "input_bytes": sum(len(a.request_bytes.encode()) for a in work.attempts) if work else None,
@@ -1268,7 +1276,7 @@ def _resources(row: Submission | None) -> dict[str, float | None]:
         "input_tokens": work.total_tokens(output=False) if work else None,
         "output_tokens": work.total_tokens(output=True) if work else None,
         "cost_micro_usd": work.cost_micro_usd if work else None,
-        "latency_ns": work.elapsed_ns if work else None,
+        "latency_ns": latency,
         "setup_s": clock.setup_s if clock else None,
         "elapsed_s": clock.stop_s if clock else None,
         "completion_s": clock.completion_s
@@ -1280,6 +1288,9 @@ def _resources(row: Submission | None) -> dict[str, float | None]:
         else None,
         "retries": len(work.attempts) - len(work.final_attempts()) if work else None,
     }
+
+
+_OPERATIONAL = _resources(None, None, None).keys()
 
 
 def _recovered(trace: Trace, values: tuple[str, ...]) -> bool:

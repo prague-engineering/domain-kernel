@@ -11,7 +11,7 @@ import domain_kernel as dk
 from benchmarks.diagnostics.trace import Arm, Artifact, Stage, Text, fingerprint
 from benchmarks.diagnostics.views import Link, View
 from benchmarks.procurement_data import EvidenceKey, Packet, PacketKey, Target
-from benchmarks.procurement_score import Anchor, Blind, Review
+from benchmarks.procurement_score import Anchor, Blind, Grade, Review
 from domain_kernel import evaluation as ev
 
 ALT = ev.AlternativeId("witnessed-definitions")
@@ -69,17 +69,38 @@ class Snapshot(Artifact):
     abstention: Count
     unwarranted: NonNegativeInt
     unresolved: tuple[str, ...]
+    support_gaps: tuple[str, ...] = ()
 
-    def successful(self) -> bool:
-        """Every applicable obligation must hold at this checkpoint."""
+    def successful(self) -> bool | None:
+        """Keep unresolved emissions in the inventory without counting them as failures."""
+        if self.unwarranted or self.abstention.hits < self.abstention.total:
+            return False
+        if self.unresolved:
+            return None
+        if self.recall.hits < self.recall.total:
+            return False
+        if self.support_gaps:
+            return None
         return (
-            not self.unresolved
-            and not self.unwarranted
-            and all(
-                rate.hits == rate.total
-                for rate in (self.recall, self.precision, self.evidence, self.abstention)
-            )
+            self.precision.hits == self.precision.total
+            and self.evidence.hits == self.evidence.total
         )
+
+    def rates(self) -> dict[str, float | None]:
+        """Only publish rates whose own subjects have all been resolved."""
+        rates: dict[str, float | None] = {
+            "recall": None if self.unresolved else self.recall.rate(),
+            "resolution": self.resolution.rate(),
+            "abstention": self.abstention.rate(),
+            "unwarranted": self.unwarranted,
+        }
+        for name, count in (
+            ("precision", self.precision),
+            ("evidence", self.evidence),
+            ("sufficient", self.sufficient),
+        ):
+            rates[name] = None if self.unresolved or self.support_gaps else count.rate()
+        return rates
 
 
 def _meaning(target: Target, link: Link, actual: str) -> bool:
@@ -335,7 +356,9 @@ class Rubric:
             blind_id=identity,
             output_digest=observation.digest,
             guide_digest=self.guide.digest,
-            alternative=ALT if self.targets else None,
+            alternative=ALT
+            if any(t.disposition == "required" for t in self.targets.values())
+            else None,
         )
         task = ev.ScoringTask(case=self.case, key=self.key, guide=self.guide, seal=seal)
         return ev.score(task=task, observation=observation)
@@ -382,30 +405,26 @@ def checkpoint(
     )
 
 
-def procurement_credit(
-    *, packet: Packet, review: Review, blind: Blind, key: PacketKey
-) -> dict[str, int]:
-    """Bind the signed interpretation to the independent source key before SDK scoring."""
-    targets = {t.id: t for t in key.targets if t.disposition in ("required", "optional")}
-    if not targets:
-        return {}
-    revisions = {s.id: s.sha256 for s in packet.sources}
-    missing = sum(
-        not t.evidence or any(e.source not in revisions for e in t.evidence)
-        for t in targets.values()
-    )
-    if missing:
-        return {"unmapped.missing_evidence": missing}
-    grades = {g.proposal: g for g in review.grades}
+def _procurement_links(
+    blind: Blind,
+    grades: dict[str, Grade],
+    targets: dict[str, Target],
+) -> tuple[tuple[Link, ...], dict[int, str]]:
+    """Project only source-keyed matches. Retain the reason for each unmapped position."""
     marks: list[Link] = []
+    pending: dict[int, str] = {}
     for i, proposal in enumerate(blind.proposals, 1):
         grade = grades[proposal.id]
         if not grade.credited:
             continue
+        if grade.target is None:
+            pending[i] = "extension"
+            continue
+        if grade.target not in targets:
+            pending[i] = "missing_evidence"
+            continue
         if not proposal.evidence:
             raise ValueError("Credit requires at least one reopenable source witness.")
-        if grade.target is None:
-            return {"unmapped.extension": 1}
         target = targets[grade.target]
         if target.kind != proposal.kind:
             raise ValueError("Match the kind of the observable schema meaning.")
@@ -420,21 +439,68 @@ def procurement_credit(
                 position=i,
             )
         )
+    return tuple(marks), pending
 
-    rubric = Rubric.bind(
-        key.model_copy(update={"targets": tuple(targets.values())}), source=revisions
-    )
-    scored = checkpoint(
-        blind, links=tuple(marks), identity=blind.id, stage=ev.Stage.PENDING, rubric=rubric
-    )
-    if scored.unresolved:
-        return {"unmapped.claim": len(scored.unresolved)}
-    return {
-        "correct": scored.precision.hits,
-        "recovered": scored.recall.hits,
-        "supported_links": scored.evidence.hits,
-        "links": scored.evidence.total,
+
+def procurement_credit(
+    *, packet: Packet, review: Review, blind: Blind, key: PacketKey
+) -> dict[str, int]:
+    """Bind the signed interpretation to the independent source key before SDK scoring."""
+    revisions = {s.id: s.sha256 for s in packet.sources}
+    targets = {
+        t.id: t
+        for t in key.targets
+        if t.disposition in ("required", "optional")
+        and t.evidence
+        and all(e.source in revisions for e in t.evidence)
     }
+    # Only ordinal references leave the sealed packet. The key and blind retain the IDs.
+    required = {t.id for t in key.targets if t.disposition == "required"}
+    missing = required - targets.keys()
+    counts = {
+        f"unmapped.missing_evidence.t{i}": 1
+        for i, t in enumerate(key.targets, 1)
+        if t.id in missing
+    }
+    if missing:
+        counts["unmapped.missing_evidence"] = len(missing)
+    grades = {g.proposal: g for g in review.grades}
+    counts.update(
+        {
+            f"unsupported.p{i}": 1
+            for i, p in enumerate(blind.proposals, 1)
+            if grades[p.id].verdict == "unsupported" or grades[p.id].unsupported_bound
+        }
+    )
+    marks, pending = _procurement_links(blind, grades, targets)
+    if targets:
+        rubric = Rubric.bind(
+            key.model_copy(update={"targets": tuple(targets.values())}), source=revisions
+        )
+        scored = checkpoint(
+            blind, links=marks, identity=blind.id, stage=ev.Stage.PENDING, rubric=rubric
+        )
+        for i, p in enumerate(blind.proposals, 1):
+            if p.id in scored.unresolved or grades[p.id].target in rubric.unmapped:
+                pending[i] = "claim"
+        counts.update(
+            {
+                f"unmapped.claim.t{i}": 1
+                for i, t in enumerate(key.targets, 1)
+                if t.id in rubric.unmapped
+            }
+        )
+        counts["links"] = scored.evidence.total
+        if not pending:
+            counts["correct"] = scored.precision.hits
+        if all(not blind.proposals[i - 1].evidence for i in pending):
+            counts["supported_links"] = scored.evidence.hits
+        if required <= rubric.targets.keys() and all(
+            grades[blind.proposals[i - 1].id].target not in required for i in pending
+        ):
+            counts["recovered"] = scored.recall.hits
+    counts.update({f"unmapped.{reason}.p{i}": 1 for i, reason in pending.items()})
+    return counts
 
 
 class Span(Artifact):

@@ -255,8 +255,8 @@ def _freight_evidence(saved: Capture) -> str:
             measures=tuple((k, v) for k, v in values.items() if v is not None),
         )
 
-    report = evaluation.evaluate(assigned=tuple(roster), read=inspect_saved)
-    return report.analyses[0].model_dump_json()
+    table = evaluation.evaluate(assigned=tuple(roster), read=inspect_saved)
+    return table.model_dump_json()
 
 
 def replay(directory: Path, pin: str) -> None:

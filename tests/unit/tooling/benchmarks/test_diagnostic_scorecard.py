@@ -1,10 +1,12 @@
 """Hand-counted synthetic observables. A proposal label alone earns no credit."""
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from pydantic_evals.reporting import TableResult
 
 from benchmarks.diagnostics.metrics import Reference, Rubric, Snapshot, checkpoint
-from benchmarks.diagnostics.study import Ledger, Study, Submission, Witness
+from benchmarks.diagnostics.study import Ledger, ProfileReport, Study, Submission, Witness
 from benchmarks.diagnostics.trace import Stage, Trace
 from benchmarks.diagnostics.views import Link, View
 from benchmarks.procurement_data import EvidenceKey, Target
@@ -412,6 +414,26 @@ def test_assess_the_emissions_and_the_dispute_separately(variant: str) -> None:
         assert not finding.diagnostics[0].confirmed
 
 
+def _reported(
+    study: Study, rows: tuple[Submission, ...], hosts: tuple[Witness, ...]
+) -> ProfileReport:
+    """Compare every exported measurement to its assigned row, including unavailable cells."""
+    exported: list[str] = []
+    report = study.reconcile(rows, witnesses=hosts, export=exported.append)[0]
+    table = TableResult.model_validate_json(exported[0])
+    for finding, cells in zip(report.findings, table.rows, strict=False):
+        assert cells[:3] == [
+            finding.task.blind_id,
+            finding.terminal or "absent",
+            finding.delivery.grade is not None,
+        ]
+        assert dict(zip(table.columns[3:], cells[3:], strict=True)) == {
+            k: finding.metrics.get(k) for k in table.columns[3:]
+        }
+        assert {k for k, v in finding.metrics.items() if v is not None} <= set(table.columns)
+    return report
+
+
 def _with_fee(
     index: int, layout: str, *, consequential: bool, cited: bool
 ) -> tuple[Study, Submission, Witness, Submission, Witness]:
@@ -578,9 +600,59 @@ def test_disputed_occurrence_cannot_change_precision(index: int, layout: str) ->
     witness = host.model_copy(
         update={"submission": disputed.digest(), "packet": disputed.output_digest}
     )
-    pending = study.reconcile((disputed, peer), witnesses=(witness, other))[0]
+    pending = _reported(study, (disputed, peer), (witness, other))
     assert pending.pairs()[0].difference.get("handoff.precision") is None
     assert pending.pairs()[0].difference["calls"] == -1
+    if layout == "grouped":
+        return
+    for damage in ("missing", "all", "position", "kind", "quote", "restored"):
+        marks = tuple(
+            m.model_copy(
+                update={
+                    damage: 2
+                    if damage == "position"
+                    else "relationship"
+                    if damage == "kind"
+                    else "other"
+                }
+            )
+            if m.observable == "p3"
+            and m.stage != Stage.RAW
+            and damage in {"position", "kind", "quote"}
+            else m
+            for m in witness.links
+            if m.observable != "p3"
+            or (damage != "all" and (m.stage == Stage.RAW or damage != "missing"))
+        )
+        revised = witness.model_copy(update={"links": marks})
+        result = _reported(study, (disputed, peer), (revised, other))
+        finding = result.findings[index]
+        diff = result.pairs()[0].difference
+        assert finding.completed
+        assert finding.delivery.grade is None
+        assert finding.delivery.missing
+        assert "pending unsupported/p3" in finding.limitations
+        assert finding.delivery.outcome is None
+        assert finding.handoff_success is None
+        assert (result.compact, result.direct)[index].all_successful is None
+        assert not finding.delivery.confirmed_harm
+        assert not result.ranking()
+        assert finding.checkpoints["handoff"].precision.total == len(FACTS) + 1
+        assert finding.checkpoints["handoff"].successful() is None
+        for key in ("handoff.precision", "handoff.evidence", "handoff.sufficient"):
+            assert finding.metrics[key] is None
+            assert diff[key] is None
+        assert diff["calls"] == -1
+        assert diff["handoff.recall"] == 0
+        assert diff["reviewed.recall"] == 0
+        if damage == "missing":
+            wrong = revised.model_copy(update={"answers": ("deliver", None)})
+            failed = _reported(study, (disputed, peer), (wrong, other))
+            assert failed.findings[index].delivery.outcome is False
+            assert failed.findings[index].delivery.missing
+            assert failed.pairs()[0].difference["handoff.precision"] is None
+        if damage == "restored":
+            assert result == pending
 
 
 @pytest.mark.parametrize("index", [0, 1], ids=["compact", "direct"])
@@ -830,6 +902,7 @@ def test_a_missing_reading_does_not_unverify_the_actual_sends() -> None:
         (None, "yes", False),
         ("defer", None, None),
         (None, "no", None),
+        (None, None, None),
     ],
 )
 def test_failure_survives_an_unrelated_missing_answer(
@@ -839,8 +912,20 @@ def test_failure_survives_an_unrelated_missing_answer(
     row = simulated_submission(study.plan.tasks[index], index + 1)
     host = observed_witness(study, row).model_copy(update={"answers": (first, second)})
 
-    report = study.reconcile((row,), witnesses=(host,))[0]
+    report = _reported(study, (row,), (host,))
     finding = report.findings[index]
+    arm = (report.compact, report.direct)[index]
+    absent = tuple(i for i, v in enumerate((first, second), 1) if v is None)
+    assert finding.completed
+    assert finding.delivery.grade is not None
+    assert finding.delivery.missing == bool(absent)
+    assert finding.metrics["missing"] == int(bool(absent))
+    assert (row.blind_id in arm.missing) == bool(absent)
+    assert row.blind_id not in arm.failures  # No reader operation failed.
+    assert finding.metrics["success"] == (None if result is None else int(result))
+    assert finding.metrics["handoff.recall"] == 1
+    for position in absent:
+        assert f"missing consumer probe {position}" in finding.limitations
     assert finding.handoff_success is result
     assert finding.delivery.outcome is result
     assert (report.direct if index else report.compact).all_successful is result
@@ -871,3 +956,104 @@ def test_operational_measurements_survive_unrelated_gaps(index: int, gap: str) -
         assert differences["raw.recovered"] is None
     if gap != "traces":
         assert "unverified handoff timing" in result.findings[index].limitations
+
+
+def _measured_pair(
+    index: int, *, stop: int = 4, fault: str = "", invalid_latency: bool = False
+) -> ProfileReport:
+    key = _reference()
+    study = simulated_study(reference=key)
+    rows = [simulated_submission(t, i) for i, t in enumerate(study.plan.tasks[:2], 1)]
+    hosts = [observed_witness(study, r).model_copy(update={"answers": key.answers}) for r in rows]
+    row, host = rows[index], hosts[index]
+    work = row.work
+    if fault == "context":
+        work = work.model_copy(update={"context_tokens": 40000})
+    elif fault == "allowance":
+        work = work.model_copy(update={"effective_output_limits": (128,) * len(work.attempts)})
+    elif fault == "limits":
+        host = host.model_copy(
+            update={
+                "effective_limits": host.effective_limits.model_copy(
+                    update={"per_send_output": 128}
+                )
+            }
+        )
+    elif fault in ("quote", "unverified"):
+        host = host.model_copy(update={"quotations_match": False if fault == "quote" else None})
+    if invalid_latency:
+        work = work.model_copy(update={"elapsed_ns": 0})
+    assert row.clock is not None
+    rows[index] = _reseal(
+        row.model_copy(
+            update={"work": work, "clock": row.clock.model_copy(update={"stop_s": stop})}
+        )
+    )
+    hosts[index] = host.model_copy(update={"submission": rows[index].digest()})
+    result = _reported(study, tuple(rows), tuple(hosts))
+    pair = result.pairs()[0].difference
+    assert result.findings[index].completed
+    assert pair["calls"] == -1
+    assert pair["input_tokens"] == pair["output_tokens"] == pair["cost_micro_usd"] == 0
+    return result
+
+
+@pytest.mark.parametrize("index", [0, 1])
+@settings(max_examples=10, deadline=None, derandomize=True)
+@example(stop=59, invalid_latency=False)
+@example(stop=4, invalid_latency=True)
+@example(stop=59, invalid_latency=True)
+@example(stop=4, invalid_latency=False)
+@given(stop=st.integers(min_value=1, max_value=60), invalid_latency=st.booleans())
+def test_reported_time_requires_its_own_witness(
+    index: int, stop: int, *, invalid_latency: bool
+) -> None:
+    result = _measured_pair(index, stop=stop, invalid_latency=invalid_latency)
+    finding = result.findings[index]
+    pair = result.pairs()[0].difference
+    series = next(r for r in result.series() if r.arm == finding.task.arm)
+    witnessed = 4
+    for field in ("completion_s", "elapsed_s"):
+        assert finding.metrics[field] == (witnessed if stop == witnessed else None)
+        assert pair[field] == (0 if stop == witnessed else None)
+        assert series.metrics[field].high == (witnessed if stop == witnessed else None)
+    assert ("unverified task duration" in finding.limitations) == (stop != witnessed)
+    assert ("inconsistent elapsed time" in finding.limitations) == invalid_latency
+    assert (finding.metrics["latency_ns"] is None) == invalid_latency
+    assert pair["latency_ns"] == (None if invalid_latency else -1)
+    assert pair["handoff.recall"] == 0
+    assert finding.delivery.missing == (invalid_latency or stop != witnessed)
+
+
+@pytest.mark.parametrize("index", [0, 1])
+@pytest.mark.parametrize(
+    ("fault", "reason"),
+    [
+        ("context", "ineligible window"),
+        ("allowance", "unverified or conflicting per-send allowance"),
+        ("limits", "unverified effective limits"),
+        ("quote", "unverified literal quotations"),
+        ("unverified", "unverified literal quotations"),
+    ],
+)
+def test_comparison_requires_matched_opportunity_and_evidence(
+    index: int, fault: str, reason: str
+) -> None:
+    for damaged in (True, False):
+        report = _measured_pair(index, fault=fault if damaged else "")
+        finding = report.findings[index]
+        assert finding.delivery.missing == damaged
+        assert (reason in finding.limitations) == damaged
+        pair = report.pairs()[0].difference
+        assert pair["elapsed_s"] == 0
+        for stage in ("handoff", "reviewed", "reopened"):
+            for field in ("recall", "evidence", "precision"):
+                name = f"{stage}.{field}"
+                assert pair.get(name) == (None if damaged else 0)
+                if damaged and fault in ("quote", "unverified"):
+                    assert finding.metrics.get(name) is None
+                    assert finding.handoff_success is None
+                else:
+                    assert finding.metrics[name] == 1
+        if fault in ("context", "allowance", "limits"):
+            assert pair["raw.recovered"] == (None if damaged else 0)

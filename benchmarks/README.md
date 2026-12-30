@@ -46,10 +46,15 @@ environment without telemetry exporters. Use the same private directory
 as `submit`. Missing outputs and pending judgments remain in the assigned
 inventory. Keep review votes separate from SDK credit. The SDK checks each
 mapped claim against the frozen meaning and source anchors. Inspect
-`unmapped.*` counts when the key or mapping cannot support a score.
-Mappings, clarifications and executable graph checks retain their own
-counts. A successful evaluation can include negative grades and failed
-reader operations.
+`unmapped.*` counts when the key or mapping cannot support a score. A
+suffix such as `p3` identifies the third blind proposal and `t3` the
+third key entry. Neither exposes the original identifier. An unscored
+extension leaves independent required recovery available. Mappings,
+clarifications and executable graph checks retain their own counts.
+
+`evaluate_procurement` returns the validated Pydantic Evals `TableResult`.
+The full framework report, evaluator reasons and case metadata stay
+internal. Reader operations can fail even when evaluation succeeds.
 
 The single-packet `smoke` command sends live requests and can incur charges.
 It needs separate approval. The [capture operation](procurement_run.py)

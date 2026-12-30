@@ -63,9 +63,8 @@ from domain_kernel.shared.hashing import Hashing
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from pydantic_evals.reporting import EvaluationReport
+    from pydantic_evals.reporting import TableResult
 
-    from benchmarks.evaluation import Evidence
     from benchmarks.procurement_data import Packet, Split
     from benchmarks.procurement_score import Arm, Judgment
     from domain_kernel.discovery.application.results.truncated_response import TruncatedResponse
@@ -102,7 +101,7 @@ def _campaign_outputs(
 
 def evaluate_procurement(
     *, corpus: Corpus, keys: KeySet, campaign: Campaign, judgments: Judgments
-) -> EvaluationReport[str, Evidence, None]:
+) -> TableResult:
     """Grade saved outputs and preserve missing work and independent-review status."""
     packets = {p.id: p for p in corpus.packets if p.split == campaign.split}
     keys_by_packet = {k.packet: k for k in keys.packets}
@@ -524,11 +523,11 @@ def _evaluate(*, options: Options, output: Path) -> None:
         if options.judgments is not None
         else Judgments(packets=())
     )
-    report = evaluate_procurement(corpus=corpus, keys=keys, campaign=campaign, judgments=judgments)
+    table = evaluate_procurement(corpus=corpus, keys=keys, campaign=campaign, judgments=judgments)
 
     Checkpoints.write_private(
         path=output / "evaluation.json",
-        payload=report.analyses[0].model_dump_json(indent=2).encode(),
+        payload=table.model_dump_json(indent=2).encode(),
     )
 
 

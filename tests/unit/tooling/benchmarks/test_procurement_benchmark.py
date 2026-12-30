@@ -5,7 +5,9 @@ from datetime import date
 from pathlib import Path
 
 import pytest
+from pydantic_evals.reporting import TableResult
 
+from benchmarks.diagnostics.metrics import procurement_credit
 from benchmarks.evaluation import EvaluationError
 from benchmarks.procurement import MeteredLuna, evaluate_procurement
 from benchmarks.procurement_data import (
@@ -218,6 +220,16 @@ def _award_packet() -> Packet:
     )
 
 
+def _reviewed_counts(table: TableResult) -> dict[str, float]:
+    (reviewed,) = (row for row in table.rows if row[2] is True)
+    assert reviewed[1] == "complete"
+    return {
+        k: v
+        for k, v in zip(table.columns[3:], reviewed[3:], strict=True)
+        if isinstance(v, (int, float))
+    }
+
+
 def _clarification_score(
     *, blind: Blind, review: Review, expected: tuple[str, ...]
 ) -> dict[str, float]:
@@ -261,11 +273,9 @@ def _clarification_score(
         ),
     )
     arms = ("open", "late", "guided", "direct", "default-cap")
-    assert len(report.cases) == len(arms)
-    graded = [c.output for c in report.cases if c.output.assessed]
-    assert len(graded) == 1
-    assert sum(c.output.delivery == "absent" for c in report.cases) == len(arms) - 1
-    return dict(graded[0].measures)
+    assert len(report.rows) == len(arms)
+    assert sum(row[1] == "absent" for row in report.rows) == len(arms) - 1
+    return _reviewed_counts(report)
 
 
 def test_clarification_score_penalizes_unnecessary_and_duplicate_questions() -> None:
@@ -376,10 +386,8 @@ def test_external_graph_without_review_can_be_scored_on_the_same_key() -> None:
             )
         ),
     )
-    (case,) = report.cases
-    assert case.output.assessed
-    assert case.output.delivery == "complete"
-    score = dict(case.output.measures)
+    assert len(report.rows) == 1
+    score = _reviewed_counts(report)
     assert score["required"] == score["recovered"] == score["correct"] == 1
     assert score["proposals"] == len(view.proposals)
     assert score["expected_clarifications"] == 1
@@ -518,9 +526,79 @@ def test_procurement_requires_independent_evidence_for_each_occurrence(
             )
         ),
     )
-    measures = dict(result.cases[0].output.measures)
+    measures = _reviewed_counts(result)
     assert measures.get("correct") == hits
     assert measures.get("recovered") == hits
     assert measures.get("supported_links") == hits
     if hits is None:
         assert measures["unmapped.missing_evidence"] == len(targets)
+
+
+@pytest.mark.parametrize("variation", ["unused", "missing", "extension", "keyed", "unsupported"])
+def test_optional_procurement_evidence_is_local_to_its_occurrence(variation: str) -> None:
+    packet = _award_packet()
+    examples = ("Lot closed", "Insufficient bids", "Three bidders")
+    targets: list[Target] = []
+    proposals: list[Proposal] = []
+    grades: list[Grade] = []
+    for i, value in enumerate(examples, 1):
+        extra = i == len(examples)
+        name = f"t{i}"
+        key = EvidenceKey(source="notice", locator=f"A{i}", quote=value)
+        if not extra or variation not in ("extension", "unsupported"):
+            targets.append(
+                Target(
+                    id=name,
+                    question="award",
+                    kind="concept",
+                    meaning=value,
+                    disposition="optional" if extra else "required",
+                    evidence=() if extra and variation != "keyed" else (key,),
+                )
+            )
+        if extra and variation == "unused":
+            continue
+        anchor = Anchor(
+            source=key.source,
+            revision="sha256:" + packet.sources[0].sha256,
+            locator=key.locator,
+            quote=value,
+        )
+        proposal = Proposal(
+            id=f"private-item-{i}",
+            title=name,
+            kind="concept",
+            meaning=value,
+            evidence=() if extra and variation == "unsupported" else (anchor,),
+        )
+        proposals.append(proposal)
+        grades.append(
+            Grade(
+                proposal=proposal.id,
+                target=None if extra and variation in ("extension", "unsupported") else name,
+                verdict="match"
+                if not extra
+                else "unsupported"
+                if variation == "unsupported"
+                else "extension",
+            )
+        )
+    scores = procurement_credit(
+        packet=packet,
+        key=PacketKey(packet=packet.id, targets=tuple(targets)),
+        review=Review(reviewer="first", grades=tuple(grades)),
+        blind=Blind(id="award", proposals=tuple(proposals)),
+    )
+    assert scores.get("recovered") == len(examples) - 1
+    assert "private-item-" not in str(scores)
+    assert scores["links"] == (2 if variation in ("unused", "unsupported") else 3)
+    if variation in ("missing", "extension"):
+        assert "correct" not in scores
+        assert "supported_links" not in scores
+        reason = "missing_evidence" if variation == "missing" else "extension"
+        assert scores[f"unmapped.{reason}.p3"] == 1
+    else:
+        expected = 3 if variation == "keyed" else 2
+        assert scores["correct"] == scores["supported_links"] == expected
+        if variation == "unsupported":
+            assert scores["unsupported.p3"] == 1

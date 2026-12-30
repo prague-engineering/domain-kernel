@@ -423,8 +423,9 @@ native case per assigned ID, including unstarted work. It allows one
 evaluation, one case at a time, with task and evaluator retries disabled.
 Only an opaque ID, delivery state, assessment coverage and approved
 measurements reach the framework. A failed task, missing check, invalid
-identity or failed report blocks evaluation. Check the native table title,
-columns and every typed cell against the approved evidence before export.
+identity or failed report blocks evaluation. The evaluator checks the native
+table title, columns and every typed cell before returning a detached
+`TableResult`. The complete report and its annotations stay internal.
 Inspect the affected IDs on `EvaluationError` and preserve the original ledger.
 
 Pass `export=reports.append` to `study.replay` to collect the native
@@ -440,10 +441,17 @@ Two equally incomplete sets cannot establish a tie. Confirmed omissions
 remain measurable, even if an unrelated allegation is pending. A
 contradicted failure leaves a gap. A verified failure makes all-trial
 success false even alongside unknown work. For example, a wrong consumer
-answer remains wrong when the next answer is absent. Otherwise an
-unanswered requirement leaves success unknown. A missing semantic trace
-or handoff timestamp leaves independently verified calls, usage and costs
-intact. Compare partial sends separately from full completion.
+answer remains wrong when the next answer is absent. The missing position
+appears in `limitations` and the assignment stays in `missing` even with
+a completed source grade (`Assessed`). Without a confirmed failure, an
+unanswered requirement leaves success unknown.
+
+A disputed claim stays in the emitted count even if its mark disappears.
+Inspect `support_gaps` alongside raw counts. Use the published rates for
+comparisons. Missing or invalid marks cannot establish unsupported claims.
+Unmatched opportunities block semantic differences. A contradicted clock
+withholds the affected times. Neither a missing semantic trace nor a missing
+handoff timestamp erases independently verified usage.
 
 - Inspect `findings` for each trial, its limitations, raw checkpoint
   numerators and denominators, measured resources, review fixes and
