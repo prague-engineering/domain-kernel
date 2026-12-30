@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, final, override
 
+from domain_kernel._configuration_limits import source_limits
 from domain_kernel._inspection import inspect_handling
 from domain_kernel.configuration import (
     AwsStatic,
@@ -22,8 +23,10 @@ from domain_kernel.configuration import (
 from domain_kernel.diagnostics import (
     ConfigurationReport,
     ConfigurationSetting,
+    ConfigurationSource,
     DatabaseInitialization,
 )
+from domain_kernel.limits import LimitOrigin
 from domain_kernel.modeling.application.dependencies import DependencyTransaction
 from domain_kernel.modeling.application.exports import ExportDestination
 from domain_kernel.modeling.application.services.manage_models_service import ManageModelsService
@@ -55,9 +58,13 @@ from domain_kernel.sources.infrastructure.filesystem_store import (
     FilesystemArtifactStore,
     FilesystemOriginalStore,
 )
+from domain_kernel.sources.infrastructure.parser_process import ParserProcess
 from domain_kernel.sources.infrastructure.s3_reader import S3ReaderAdapter
 from domain_kernel.sources.infrastructure.s3_store import S3ArtifactStore, S3OriginalStore
-from domain_kernel.sources.infrastructure.sharepoint_reader import SharePointReaderAdapter
+from domain_kernel.sources.infrastructure.sharepoint_reader import (
+    METADATA_BYTES,
+    SharePointReaderAdapter,
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Mapping, Sequence
@@ -265,6 +272,18 @@ def source_runtime(
         for name in ("pdf", "word", "excel", "csv", "document"):
             _ = parsers.setdefault(name, parser)
     return SourceRuntime(
+        document_worker=ParserProcess(),
+        reader_limits={
+            name: METADATA_BYTES
+            for name, reader in readers.items()
+            if isinstance(reader, SharePointReaderAdapter)
+        },
+        source_limits=source_limits(
+            config=config,
+            source=LimitOrigin.TOML
+            if settings.configuration_source is ConfigurationSource.TOML
+            else LimitOrigin.PYTHON,
+        ),
         readers=readers,
         parsers=parsers,
         stores=stores,
@@ -275,6 +294,7 @@ def source_runtime(
             max_pages=config.processing.max_pages,
             max_table_cells=config.processing.max_table_cells,
             max_tables=config.processing.max_tables,
+            parse_timeout_seconds=config.processing.parse_timeout_seconds,
         ),
         parsed_providers={
             provider.name: provider.resolver for provider in integrations.parsed_source_providers

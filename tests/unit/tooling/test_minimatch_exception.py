@@ -17,7 +17,7 @@ if TYPE_CHECKING:
 
 _ADVISORY = "GHSA-p9q2-3w37-w9wr"
 _REPO = "prague-engineering/domain-kernel"
-_BRANCH = "feat/84-discovery-request-history"
+_BRANCH = "feat/95-document-intake-citations"
 _SHA = "c" * 40
 
 _FIXTURES = r"""
@@ -119,7 +119,7 @@ def test_minimatch_disposition(tmp_path: Path, case: str) -> None:
     if not bash or not shutil.which("jq"):
         pytest.skip("The GitHub runner uses bash and jq")
     merge = {
-        "number": 165 if case == "other-merge" else 166,
+        "number": 166 if case == "other-merge" else 170,
         "merged_at": "today",
         "merge_commit_sha": "d" * 40 if case == "unconfirmed" else _SHA,
         "base": {"ref": "main"},
@@ -150,7 +150,7 @@ def test_minimatch_disposition(tmp_path: Path, case: str) -> None:
         "GITHUB_ACTIONS": "false" if case == "local" else "true",
         "GITHUB_REPOSITORY": "other/repo" if case == "other-repository" else _REPO,
         "GITHUB_EVENT_NAME": "push" if push else "pull_request",
-        "GITHUB_REF": "refs/heads/main" if push else "refs/pull/166/merge",
+        "GITHUB_REF": "refs/heads/main" if push else "refs/pull/170/merge",
         "GITHUB_BASE_REF": "other" if case == "other-target" else "main",
         "GITHUB_HEAD_REF": "other" if case == "other-branch" else _BRANCH,
         "GITHUB_RUN_ATTEMPT": "2" if case == "rerun" else "1",
@@ -158,7 +158,7 @@ def test_minimatch_disposition(tmp_path: Path, case: str) -> None:
         "HEAD_REPOSITORY": "other/repo" if case == "fork" else _REPO,
         "BASE_SHA": "d" * 40
         if case == "other-base"
-        else "8428a58f2ea85988798d412645ae9f08fd40432f",
+        else "9f626823bbe1eeb040b150197686ccbfc992d204",
         "NOW": {"expired": "1798838953", "missing-time": ""}.get(case, "1798838952"),
         "MERGE": json.dumps([merge]),
         "OSV": "" if case == "unavailable" else json.dumps(osv),
@@ -168,7 +168,7 @@ def test_minimatch_disposition(tmp_path: Path, case: str) -> None:
         "STATUS": {"clean": "0", "audit-error": "2"}.get(case, "1"),
     }
     if case in {"other-pr", "tag"}:
-        env["GITHUB_REF"] = "refs/pull/165/merge" if case == "other-pr" else "refs/tags/v0.1.0a1"
+        env["GITHUB_REF"] = "refs/pull/166/merge" if case == "other-pr" else "refs/tags/v0.1.0a1"
     if case in {"schedule", "manual"}:
         env["GITHUB_EVENT_NAME"] = "schedule" if case == "schedule" else "workflow_dispatch"
     script = REPOSITORY_ROOT / "development/audit_docs.sh"
@@ -184,4 +184,4 @@ def test_minimatch_disposition(tmp_path: Path, case: str) -> None:
     granted = case in {"pr", "merge"}
     assert result.returncode == (0 if granted else int(env["STATUS"])), result.stderr
     assert env["REPORT"] in result.stdout
-    assert ("::notice::PR #166" in result.stdout) == granted
+    assert ("::notice::PR #170" in result.stdout) == granted

@@ -89,6 +89,7 @@ from domain_kernel.discovery.domain.value_objects.sealed_draft import SealedDraf
 from domain_kernel.discovery.domain.value_objects.source_checkpoint import SourceCheckpoint
 from domain_kernel.discovery.domain.value_objects.text_claim import TextClaim
 from domain_kernel.discovery.domain.value_objects.verified_reference import VerifiedReference
+from domain_kernel.limits import LimitConstraint, LimitOrigin, LimitRecord, LimitReport, LimitState
 from domain_kernel.modeling.domain.enums.definition_change_kind import DefinitionChangeKind
 from domain_kernel.modeling.domain.enums.definition_kind import DefinitionKind
 from domain_kernel.modeling.domain.enums.definition_origin import DefinitionOrigin
@@ -435,6 +436,7 @@ from domain_kernel.sources.domain.identifiers.person_id import PersonId
 from domain_kernel.sources.domain.identifiers.source_id import SourceId
 from domain_kernel.sources.domain.identifiers.source_revision_id import SourceRevisionId
 from domain_kernel.sources.domain.models import (
+    DocumentIntake,
     Evidence,
     FileOrigin,
     IngestedSource,
@@ -588,7 +590,11 @@ _RECORDS: tuple[type[object], ...] = (
     RelationshipEnforcementObligation,
     SemanticArtifactMetadata,
     SchemaArtifactMetadata,
+    LimitRecord,
+    LimitConstraint,
+    LimitReport,
     FileOrigin,
+    DocumentIntake,
     IngestedSource,
     OriginalCopy,
     OriginalWriteIntent,
@@ -872,6 +878,8 @@ ENUM_TYPES: dict[str, type[StrEnum]] = {
         InferredColumnType,
         ScopeDisposition,
         CoverageStatus,
+        LimitOrigin,
+        LimitState,
         ValueSetMembership,
     )
 }

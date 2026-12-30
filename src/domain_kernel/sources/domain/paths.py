@@ -6,7 +6,7 @@ from pathlib import PurePosixPath
 
 from domain_kernel.shared.domain.validators.path_validation import PathValidation
 
-__all__ = ["matches_globs", "require_glob"]
+__all__ = ["excluded_folder", "matches_globs", "require_glob"]
 
 
 def require_glob(*, pattern: str) -> None:
@@ -14,6 +14,14 @@ def require_glob(*, pattern: str) -> None:
     parts = PathValidation.relative_parts(path=pattern)
     if any("**" in part and part != "**" for part in parts):
         raise ValueError("Use ** as a complete glob segment")
+
+
+def excluded_folder(*, path: str, exclude: tuple[str, ...]) -> bool:
+    """Prune an explicitly excluded subtree before any of its children are listed."""
+    selected = PurePosixPath(path)
+    return any(
+        selected.full_match(pattern.removesuffix("/**"), case_sensitive=True) for pattern in exclude
+    )
 
 
 def matches_globs(*, path: str, include: tuple[str, ...], exclude: tuple[str, ...]) -> bool:

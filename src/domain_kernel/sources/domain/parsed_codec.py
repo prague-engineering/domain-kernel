@@ -9,7 +9,8 @@ from domain_kernel.shared.canonical_json import CanonicalJson
 from domain_kernel.shared.domain.codecs.decimal_text import DecimalText
 from domain_kernel.shared.domain.value_objects.blank_node import BlankNode
 from domain_kernel.shared.domain.value_objects.iri import Iri
-from domain_kernel.shared.errors.resource_limit_error import ResourceLimitError
+from domain_kernel.sources.domain.bounds import check_bound
+from domain_kernel.sources.domain.normalized_budget import check_part_pages
 from domain_kernel.sources.domain.parsed import (
     DocumentSpan,
     ExternalLocation,
@@ -20,6 +21,8 @@ from domain_kernel.sources.domain.parsed import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from domain_kernel.shared.domain.value_objects.rdf_literal import RdfLiteral
     from domain_kernel.shared.json_value import JsonValue
     from domain_kernel.sources.domain.models import ProcessingLimits
@@ -111,39 +114,53 @@ def part_value(*, part: ParsedPart) -> JsonValue:
     }
 
 
-def _check_limits(*, payload: ParsedPayload, limits: ProcessingLimits) -> None:
-    maximum = min(limits.max_source_bytes, limits.max_expanded_bytes)
-    approximate_bytes = 0
-    for part in payload.parts:
-        locators = (part.locator,)
+def check_capture_size(*, size: int, limits: ProcessingLimits) -> None:
+    """Apply both byte ceilings to the canonical host-supplied capture."""
+    for path, maximum in (
+        ("processing.max_source_bytes", limits.max_source_bytes),
+        ("processing.max_expanded_bytes", limits.max_expanded_bytes),
+    ):
+        check_bound(
+            path=path,
+            maximum=maximum,
+            observed=size,
+            message="Supply a parsed capture within the configured byte limit.",
+        )
+
+
+def check_capture_parts(*, parts: Sequence[ParsedPart], limits: ProcessingLimits) -> None:
+    """Bound a host capture or the portion authorized for exact evidence retrieval."""
+    approximate_bytes = cells = tables = 0
+    for part in parts:
         if isinstance(part, ParsedText):
             approximate_bytes += len(part.text)
         elif isinstance(part, ParsedGraph):
             approximate_bytes += len(part.statements)
         else:
-            approximate_bytes += len(part.columns) * len(part.rows)
-            locators = (*locators, *part.row_locators)
-        if approximate_bytes > maximum:
-            raise ResourceLimitError(message="Supply a smaller parsed capture.")
-        if any(
-            isinstance(item, DocumentSpan)
-            and item.page is not None
-            and item.page > limits.max_pages
-            for item in locators
-        ):
-            raise ResourceLimitError(
-                message="Use parsed page locators within the configured limit."
+            tables += 1
+            cells += len(part.columns) * (1 + len(part.rows))
+            check_bound(
+                path="processing.max_tables",
+                maximum=limits.max_tables,
+                observed=tables,
+                message="Supply fewer tables.",
             )
+            check_bound(
+                path="processing.max_table_cells",
+                maximum=limits.max_table_cells,
+                observed=cells,
+                message="Supply fewer table cells.",
+            )
+            approximate_bytes += len(part.columns) * len(part.rows)
+        check_capture_size(size=approximate_bytes, limits=limits)
+        check_part_pages(part=part, limits=limits)
 
 
 def canonical_capture(*, payload: ParsedPayload, limits: ProcessingLimits) -> bytes:
     """Hash normalized content independently of the time the host captured it."""
-    _check_limits(payload=payload, limits=limits)
+    check_capture_parts(parts=payload.parts, limits=limits)
     wire = capture_bytes(payload=payload)
-    if len(wire) > min(limits.max_source_bytes, limits.max_expanded_bytes):
-        raise ResourceLimitError(
-            message="Supply a parsed capture within the configured byte limit."
-        )
+    check_capture_size(size=len(wire), limits=limits)
     return wire
 
 

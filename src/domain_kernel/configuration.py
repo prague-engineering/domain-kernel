@@ -237,7 +237,7 @@ class Storage(ConfigurationModel):
 
 
 class InMemoryProcessing(ConfigurationModel):
-    """Configure in memory processing."""
+    """Bound each document independently. Only Python None disables the parser clock."""
 
     mode: Literal["memory"] = Field(default="memory", init=False)
     max_source_bytes: PositiveInt = 64 * 1024 * 1024
@@ -246,6 +246,7 @@ class InMemoryProcessing(ConfigurationModel):
     max_pages: PositiveInt = 1000
     max_table_cells: PositiveInt = 1_000_000
     max_tables: PositiveInt = 128
+    parse_timeout_seconds: PositiveInt | None = 300
 
 
 class DocumentCopyPolicy(StrEnum):

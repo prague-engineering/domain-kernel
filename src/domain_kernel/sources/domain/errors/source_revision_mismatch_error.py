@@ -12,4 +12,9 @@ class SourceRevisionMismatchError(CodedDomainError):
 
     def __init__(self) -> None:
         """Guide callers to the original pinned bytes."""
-        super().__init__(message="Provide the original bytes and exact source revision.")
+        super().__init__(
+            message=(
+                "Provide the original bytes and exact source revision or "
+                "explicitly reacquire changed input under a new key."
+            )
+        )

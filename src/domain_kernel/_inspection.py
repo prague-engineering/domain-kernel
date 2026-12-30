@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from domain_kernel._configuration_limits import configuration_limits
 from domain_kernel._gateway_binding import supplied_options
 from domain_kernel._journal_payloads import journals
 from domain_kernel.configuration import DocumentCopyPolicy, InferenceDestination
@@ -26,7 +27,6 @@ from domain_kernel.limits import (
     LimitOrigin,
     LimitRecord,
     LimitState,
-    configuration_limits,
 )
 
 if TYPE_CHECKING:
@@ -320,6 +320,7 @@ def inspect_handling(
         ),
         configuration_limits(
             config=config,
+            sources=runtime.source_limits,
             source=LimitOrigin.TOML
             if settings.configuration_source.value == "toml"
             else LimitOrigin.PYTHON,

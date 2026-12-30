@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, ClassVar, Final
 
 from pydantic import AliasPath, BaseModel, ConfigDict, Field
 
+from development.public_api.document_ledger import write_inputs
 from development.public_api.manifest import Contract, Journey, Planned
 from development.public_api.verification import ContractVerifier
 
@@ -146,6 +147,9 @@ class InstalledConsumers:
         for module, journeys in sorted(programs.items(), key=lambda item: item[0] == "consumption"):
             folder = self._package.workspace / module
             folder.mkdir()
+            documents = any(route.consumer == "documents.ingest" for route in journeys)
+            if documents:
+                write_inputs(root=folder)
             arguments = self._deliver(folder) if module in {"consumption", "exchange"} else ()
             self._package.run(
                 args=(
@@ -157,6 +161,17 @@ class InstalledConsumers:
                 ),
                 cwd=folder,
             )
+            if documents:
+                inputs = folder / "inputs"
+                digest = (
+                    "sha256:" + hashlib.sha256((inputs / "report.pdf").read_bytes()).hexdigest()
+                )
+                # A new isolated interpreter must resolve the exact keys without reading originals.
+                _ = inputs.rename(folder / "withdrawn")
+                self._package.run(
+                    args=("-I", str(self._package.workspace / "documents.py"), digest),
+                    cwd=folder,
+                )
             if module in {"consumption", "exchange"} and set(folder.iterdir()) != {
                 folder / "release.json"
             }:
