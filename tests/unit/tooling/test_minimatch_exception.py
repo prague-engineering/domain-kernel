@@ -16,6 +16,8 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 _ADVISORY = "GHSA-p9q2-3w37-w9wr"
+_EXTRA = "GHSA-69rp-mmxg-f33g"
+_GLOB = "@isaacs/nonrecursive-glob-match"
 _REPO = "prague-engineering/domain-kernel"
 _BRANCH = "feat/85-discovery-execution-limits"
 _SHA = "c" * 40
@@ -24,26 +26,35 @@ _FIXTURES = r"""
 git() { echo "$TREE"; }
 gh() { echo "$PULLS"; }
 date() { echo "$NOW"; }
-shasum() { cat >/dev/null; return "$CHANGED"; }
+shasum() {
+  if [[ "$*" == "-a 256" ]]; then command shasum "$@"; return; fi
+  cat >/dev/null
+  return "$CHANGED"
+}
 curl() {
   case "$*" in
     *registry.npmjs.org/minimatch*) echo "$NPM" ;;
+    *registry.npmjs.org/@isaacs%2fnonrecursive-glob-match*) echo "$GLOB_NPM" ;;
     *api.osv.dev/v1/vulns/GHSA-p9q2-3w37-w9wr*) echo "$OSV" ;;
+    *api.osv.dev/v1/vulns/GHSA-69rp-mmxg-f33g*) echo "$EXTRA_OSV" ;;
     *) return 1 ;;
   esac
 }
 pnpm() {
   [[ "$*" == "--silent run audit:docs --json" ]] || exit 2
-  echo "$REPORT"
+  printf '%s\n' "$REPORT"
   return "$STATUS"
 }
 """
 
 
 def _audit(case: str) -> str:
-    paths = [f"apps__docs>eslint>plugin-{i}>minimatch" for i in range(65)]
+    fixture = REPOSITORY_ROOT / "tests/unit/tooling/fixtures/minimatch_paths.txt"
+    paths = fixture.read_text().splitlines()
     if case == "other-path":
         paths[0] = "other>minimatch"
+    if case == "extra-replaced-path":
+        paths[0] = "apps__docs>eslint>different>minimatch"
     finding = {
         "version": "11.0.10" if case == "wrong-version" else "11.0.22",
         "dev": case != "runtime",
@@ -61,12 +72,50 @@ def _audit(case: str) -> str:
         "findings": [finding],
     }
     advisories = {"1255162": entry}
+    if case.startswith("extra-"):
+        glob_paths = [f"{path}>{_GLOB}" for path in reversed(paths)]
+        if case == "extra-unpaired":
+            glob_paths[1] = glob_paths[0]
+        advisories["1255222"] = {
+            **entry,
+            "id": 1255222,
+            "module_name": _GLOB,
+            "github_advisory_id": _EXTRA,
+            "vulnerable_versions": ">=1.0.1 <=1.1.10",
+            "patched_versions": ">=1.1.11",
+            "findings": [
+                {
+                    **finding,
+                    "version": "1.1.9" if case == "extra-glob-version" else "1.1.10",
+                    "paths": glob_paths,
+                    "dev": case != "extra-runtime",
+                }
+            ],
+        }
+        advisories["1255223"] = {
+            **entry,
+            "id": 1255223,
+            "github_advisory_id": "GHSA-other" if case == "extra-id" else _EXTRA,
+            "vulnerable_versions": ">=11.0.0 <=11.0.22",
+            "patched_versions": ">=11.0.23",
+            "findings": [
+                {
+                    **finding,
+                    "version": "11.0.21" if case == "extra-version" else "11.0.22",
+                    "paths": paths[1:] if case == "extra-missing-path" else paths[::-1],
+                }
+            ],
+        }
+        if case == "extra-partial":
+            del advisories["1255222"]
+        if case == "extra-fourth":
+            advisories["1255224"] = entry
     if case == "other-finding":
         advisories["2"] = entry
     counts = {
         "info": 0,
         "low": 0,
-        "moderate": 1,
+        "moderate": 3 if case.startswith("extra-") and case != "extra-count" else 1,
         "high": int(case == "other-severity"),
         "critical": 0,
     }
@@ -83,6 +132,30 @@ def _audit(case: str) -> str:
     [
         "pr",
         "merge",
+        "extra-pr",
+        "extra-merge",
+        "extra-rerun",
+        "extra-expired",
+        "extra-stale-head",
+        "extra-wrong-base",
+        "extra-changed-inputs",
+        "extra-glob-version",
+        "extra-version",
+        "extra-id",
+        "extra-partial",
+        "extra-fourth",
+        "extra-count",
+        "extra-runtime",
+        "extra-unpaired",
+        "extra-missing-path",
+        "extra-replaced-path",
+        "extra-revised",
+        "extra-withdrawn",
+        "extra-no-osv",
+        "extra-glob-release",
+        "extra-glob-cooldown",
+        "extra-cooldown",
+        "extra-old-revised",
         "other-pr",
         "previous-pr",
         "second-pr",
@@ -127,7 +200,15 @@ def test_minimatch_disposition(tmp_path: Path, case: str) -> None:
     bash = shutil.which("bash")
     if not bash or not shutil.which("jq"):
         pytest.skip("The GitHub runner uses bash and jq")
-    push = case in {"merge", "other-merge", "rerun", "unconfirmed", "tag"}
+    push = case in {
+        "merge",
+        "other-merge",
+        "rerun",
+        "unconfirmed",
+        "tag",
+        "extra-merge",
+        "extra-rerun",
+    }
     pull = {
         "number": 172 if case == "previous-pr" else 173,
         "user": {"login": "another" if case == "wrong-owner" else "matejpalenik"},
@@ -141,12 +222,31 @@ def test_minimatch_disposition(tmp_path: Path, case: str) -> None:
     npm = {
         "dist-tags": {"latest": "11.0.32" if case == "new-release" else "11.0.31"},
         "time": {
-            "11.0.25": "2026-12-25T21:29:13.651Z" if case != "cooldown" else "2026-12-01T00:00:00Z"
+            "11.0.23": "" if case == "extra-cooldown" else "2026-12-25T00:35:59.577Z",
+            "11.0.25": "2026-12-25T21:29:13.651Z" if case != "cooldown" else "2026-12-01T00:00:00Z",
         },
+    }
+    glob_npm = {
+        "dist-tags": {"latest": "1.1.15" if case == "extra-glob-release" else "1.1.14"},
+        "time": {"1.1.11": "" if case == "extra-glob-cooldown" else "2026-12-25T00:32:55.374Z"},
+    }
+    extra_osv = {
+        "id": _EXTRA,
+        "modified": "changed" if case == "extra-revised" else "2026-12-31T00:45:47.190020467Z",
+        "withdrawn": "today" if case == "extra-withdrawn" else None,
+        "affected": [
+            {
+                "package": {"name": name, "ecosystem": "npm"},
+                "ranges": [{"type": "SEMVER", "events": [{"introduced": start}, {"fixed": end}]}],
+            }
+            for name, start, end in (("minimatch", "11.0.0", "11.0.23"), (_GLOB, "1.0.1", "1.1.11"))
+        ],
     }
     osv = {
         "id": _ADVISORY,
-        "modified": "changed" if case == "revised" else "2026-12-30T00:45:46.662424028Z",
+        "modified": "changed"
+        if case in {"revised", "extra-old-revised"}
+        else "2026-12-30T00:45:46.662424028Z",
         "withdrawn": "today" if case == "withdrawn" else None,
         "affected": [
             {
@@ -165,22 +265,26 @@ def test_minimatch_disposition(tmp_path: Path, case: str) -> None:
         "GITHUB_REF": "refs/heads/main" if push else "refs/pull/173/merge",
         "GITHUB_BASE_REF": "other" if case == "other-target" else "main",
         "GITHUB_HEAD_REF": "other" if case == "other-branch" else _BRANCH,
-        "GITHUB_RUN_ATTEMPT": "2" if case == "rerun" else "1",
+        "GITHUB_RUN_ATTEMPT": "2" if case in {"rerun", "extra-rerun"} else "1",
         "GITHUB_SHA": _SHA,
         "HEAD_REPOSITORY": "other/repo" if case == "fork" else _REPO,
         "BASE_SHA": "8e1410a98868a88e6ba4a32cf1ffa3b7b3fe9807"
-        if case == "other-base"
+        if case in {"other-base", "extra-wrong-base"}
         else "7937ee335d153ce79ab7dc7a066d6d1d1f0f22e3",
         "NOW": {"expired": "1798838953", "missing-time": ""}.get(case, "1798838952"),
-        "HEAD_SHA": "a" * 40 if case == "wrong-head" else _SHA,
+        "HEAD_SHA": "a" * 40 if case in {"wrong-head", "extra-stale-head"} else _SHA,
         "TREE": "a" * 40 if case == "wrong-tree" else "b09224fbde88ca7b066c135d33ed923a39cc65ab",
         "PULLS": json.dumps([pull] * {"no-pr": 0, "second-pr": 2}.get(case, 1)),
         "OSV": "" if case == "unavailable" else json.dumps(osv),
         "NPM": json.dumps(npm),
-        "CHANGED": "1" if case == "changed-inputs" else "0",
+        "GLOB_NPM": json.dumps(glob_npm),
+        "EXTRA_OSV": "" if case == "extra-no-osv" else json.dumps(extra_osv),
+        "CHANGED": "1" if case in {"changed-inputs", "extra-changed-inputs"} else "0",
         "REPORT": _audit(case),
         "STATUS": {"clean": "0", "audit-error": "2"}.get(case, "1"),
     }
+    if case.startswith("extra-"):
+        env["NOW"] = "1798761600" if case == "extra-expired" else "1798761599"
     if case == "previous-tree":
         env["TREE"] = "d93fc48f43919057d20984c05d6980afcaf29dc8"
     if case in {"other-pr", "tag"}:
@@ -197,7 +301,9 @@ def test_minimatch_disposition(tmp_path: Path, case: str) -> None:
         check=False,
         timeout=10,
     )
-    granted = case in {"pr", "merge"}
+    granted = case in {"pr", "merge", "extra-pr", "extra-merge"}
     assert result.returncode == (0 if granted else int(env["STATUS"])), result.stderr
     assert env["REPORT"] in result.stdout
     assert ("::notice::Issue #85" in result.stdout) == granted
+    notices = [line for line in result.stdout.splitlines() if line.startswith("::notice::")]
+    assert any(_EXTRA in line for line in notices) == (case in {"extra-pr", "extra-merge"})
