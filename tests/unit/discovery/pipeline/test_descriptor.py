@@ -32,3 +32,16 @@ def test_strategy_must_declare_a_closed_nonempty_capability_set() -> None:
     for kinds in ((), (concept, concept)):
         with pytest.raises(ValueError, match="kind"):
             _ = dk.PipelineDescriptor(name="rules", version="1", kinds=kinds)
+
+
+@pytest.mark.parametrize("safety", [None, *dk.ReinvocationSafety])
+def test_repeat_setup_requires_explicit_safety(safety: dk.ReinvocationSafety | None) -> None:
+    descriptor = dk.PipelineDescriptor(
+        name="rules", version="1", kinds=(dk.DefinitionKind.RULE,), reinvocation_safety=safety
+    )
+    descriptor.require_compatible()
+    if safety is dk.ReinvocationSafety.SAFE:
+        descriptor.require_compatible(reinvocation=True)
+    else:
+        with pytest.raises(dk.ProposalValidationError, match="reinvocation_safety"):
+            descriptor.require_compatible(reinvocation=True)

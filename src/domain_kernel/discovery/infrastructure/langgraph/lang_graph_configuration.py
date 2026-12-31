@@ -222,7 +222,7 @@ class LangGraphConfiguration(GatewayOptions):
             gateway = self.gateway if route is None else route.gateway
             if gateway is not None and (
                 not isinstance(gateway, SchemaDiscoveryGateway)
-                or not gateway.supports_schema_discovery
+                or gateway.supports_schema_discovery is not True
             ):
                 return False
 

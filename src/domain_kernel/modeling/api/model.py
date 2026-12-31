@@ -96,6 +96,7 @@ from domain_kernel.shared.domain.value_objects.unit_definition import UnitDefini
 from domain_kernel.shared.errors.missing_capability_error import MissingCapabilityError
 from domain_kernel.shared.errors.scope_mismatch_error import ScopeMismatchError
 from domain_kernel.shared.errors.stale_state_error import StaleStateError
+from domain_kernel.shared.errors.unsupported_capability_error import UnsupportedCapabilityError
 from domain_kernel.shared.validators.runtime_type_validation import RuntimeTypeValidation
 from domain_kernel.shared.validators.sequence_validation import SequenceValidation
 from domain_kernel.shared.validators.text_validation import TextValidation
@@ -107,6 +108,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Mapping, Sequence
 
     from domain_kernel.data_handling import DataAuthority
+    from domain_kernel.discovery.api.discovery_pipeline import DiscoveryPipeline
     from domain_kernel.discovery.application.commands.recovery_decision import RecoveryDecision
     from domain_kernel.discovery.application.commands.verified_response import VerifiedResponse
     from domain_kernel.discovery.application.protocols.extract_proposals import (
@@ -181,6 +183,7 @@ class Model:
         principal: Principal = DEFAULT_PRINCIPAL,
         artifact_destinations: Mapping[str, ExportDestination] | None = None,
         validator: CompositeModelValidator | None = None,
+        discovery_pipeline: DiscoveryPipeline | None = None,
         extraction: Extraction | None = None,
         inference_limits: LimitReport | None = None,
         data_authority: DataAuthority | None = None,
@@ -189,6 +192,7 @@ class Model:
         """Bind a detached metadata snapshot to the client's resource factory."""
         self._info = info
         self._principal = principal
+        self._discovery_pipeline = discovery_pipeline
         self._extraction = extraction
         self._inference_limits = inference_limits
         self._guidance = GuidanceAccess(actor=principal.actor, authority=data_authority)
@@ -754,6 +758,10 @@ class Model:
             RunDiscoveryService,
         )
 
+        if self._discovery_pipeline is not None:
+            raise UnsupportedCapabilityError(
+                message="Cannot execute custom discovery yet. Select a gateway alone."
+            )
         return RunDiscoveryService(
             scope=self.scope,
             resources=DiscoveryResources(resources=self._resources).discovery,

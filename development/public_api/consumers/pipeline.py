@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -133,6 +134,20 @@ async def propose(*, request: dk.DiscoveryInput, validator: dk.ProposalValidator
     expected = 5
     strategy: dk.DiscoveryPipeline = Procurement()
     strategy.descriptor.require_compatible()
+    client = dk.Client(
+        config=dk.ClientConfiguration(),
+        integrations=dk.ClientIntegrations(discovery_pipeline=strategy),
+    )
+    report = client.inspect_configuration()
+    _ = assert_type(report.discovery_reader, dk.PipelineDescriptor | None)
+    _ = assert_type(report.supports_schema_discovery, bool | None)
+    if (
+        report.discovery_reader != strategy.descriptor
+        or report.supports_schema_discovery is not None
+    ):
+        raise RuntimeError("The client lost the selected custom reader.")
+    if {"litellm", "openai", "langgraph"}.intersection(sys.modules):
+        raise RuntimeError("Client composition loaded an optional inference runtime.")
     if request.descriptor != strategy.descriptor or strategy.descriptor.declares_safe:
         raise RuntimeError("The default strategy must be compatible and unsafe to repeat.")
     for declaration in dk.ReinvocationSafety:
