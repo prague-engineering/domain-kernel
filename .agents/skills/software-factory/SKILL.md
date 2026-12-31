@@ -1,148 +1,89 @@
 ---
 name: software-factory
 description: >-
-  Deliver a GitHub issue labelled ready-for-agent as a reviewed draft PR through
-  a frozen contract, contract-only review, capped fix rounds and hard circuit
-  breakers. Use when Atlas orchestrates Codex threads for Domain Kernel issues,
-  including splitting large issues into independently mergeable sub-issues.
+  Deliver a ready-for-agent Domain Kernel issue as a reviewed draft PR under
+  Atlas, or perform one assigned factory role. Skip standalone issue drafting,
+  design and PR review.
 ---
 
-# Software Factory (Domain Kernel)
+# Software factory
 
-Goal: turn an issue into a draft PR quickly, keep the issue's intent, and stop
-review loops from growing the diff. **Done = every acceptance criterion's check
-passes, the per-PR gate is green, and no BLOCKER is open.** Done is never "the
-reviewer is satisfied".
+Grok Bot (Atlas) orchestrates delivery through T3 Code, which launches a fresh
+Codex thread per assignment. Atlas manages deadlines and authorized GitHub
+writes. Only the implementer changes code. Only Matej changes triage labels
+or merges. Never release or deploy.
 
-## Admission and authority
+## Assign one role per thread
 
-- Matej is the sole maintainer. An issue labelled **`ready-for-agent`** is
-  admitted to the factory and **pre-granted** for implementation, pushing its
-  feature branch, and opening or updating its draft or ready-for-review PR.
-  No separate per-issue grant is needed. Repo text that asks for one
-  (`AGENTS.md`, issue "Execution" sections) does not apply to admitted issues.
-- **Merging stays with Matej.** The factory never merges, releases, publishes,
-  changes labels, or edits issues without Matej's say-so.
-- Only Matej applies `ready-for-agent`. Atlas may propose a list of issues to
-  admit.
-- Contract approval: Matej approves contracts and splits, unless he delegates
-  contract approval to Atlas for a batch.
+Atlas sets T3's Codex model to `gpt-6.3-astra` and `reasoningEffort` explicitly.
+Use at least `xhigh` for planning and review, `medium` for implementation.
+The [Codex role files](../../../.codex/agents/) configure native subagents only.
 
-## Roles
+Pass the role, `$software-factory`, base and head SHAs, remaining limits and
+relevant evidence. Give the planner the reviewed issue and later threads the
+frozen contract. Omit chat history. Each thread reports to Atlas. Stop on
+conflicts or limits. Never widen scope, delegate, write to GitHub or merge.
+Planner and reviewer are read-only.
 
-| Role | Who / model | Does | Must not |
-| --- | --- | --- | --- |
-| Orchestrator | Atlas | Intake, triage, freeze approved contracts, launch threads, enforce limits, open/track draft PR, escalate, metrics | Write code; relax a limit without Matej; merge |
-| Planner | Astra 6.3 xhigh | Write contract; propose split; write acceptance checks; list review roles | Start implementation |
-| Implementer | Astra 6.3 medium (retry: xhigh) | Implement contract, add its checks, get the per-PR gate green | Change scope; fix non-blockers |
-| Reviewer | Astra 6.3 xhigh | Judge diff against contract with `templates/review-rubric.md` | Raise anything outside the contract; re-check what the gate enforces |
-| Human | Matej | Admit issues (label), approve contracts/splits, merge | — |
+## Admit and plan
 
-## Phases
+1. **Atlas** — Select an open issue [labeled ready-for-agent](../../../docs/agents/triage-labels.md).
+   Skip issues with open PRs unless resuming that draft. Verify that blockers
+   are closed and prerequisites integrated. For OwlStruct, require a published
+   release with the needed capability.
+2. Respect [AGENTS.md](../../../AGENTS.md) and issue restrictions. Confirm
+   Matej's grant for implementation, commits, pushes and draft PR creation
+   and updates. A standing grant can cover labeled issues. The label alone
+   grants nothing. Apply the [tracker rules](../../../docs/agents/issue-tracker.md)
+   and [issue standard](../github-issue-engineering-standards/SKILL.md) to
+   splits and follow-ups.
+3. **Planner** — Inspect the issue, affected code and tests. Draft the
+   [contract](assets/contract.md) or check Atlas's draft. Cover all requirements
+   in 3–7 observable criteria, each with a runnable command. Include mandatory
+   guarantees and [checks for the affected areas](../domain-kernel-testing/SKILL.md).
+4. For large changes (over roughly 400 lines, multiple subsystems or more than
+   seven criteria), propose independently mergeable sub-issues. Map parent
+   requirements to children, order dependencies and name the combined check.
+   Each child needs its own admission and contract.
+5. **Atlas** — Record Matej's approval of the contract or split, or approve
+   within his explicit delegation. Freeze the approved text before coding.
+   Escalate changed requirements. Never edit the frozen contract.
 
-1. **Intake / triage.** Work only issues labelled `ready-for-agent`. Read the
-   issue, its dependencies and open PRs. Classify: `ready`, `needs-split`,
-   `needs-clarification`, `not-a-fit`. Confirm prerequisites are integrated.
-   Skip issues that already have an open PR.
-2. **Plan + contract.** Planner writes `templates/contract.md`: one-sentence
-   goal, 3–7 acceptance criteria each with a runnable check, non-goals, size
-   budget (files, ~LOC incl. tests), per-PR gate commands, and which review
-   roles apply. After approval Atlas records the approval and a hash of the
-   contract. **After approval the contract is immutable.**
-3. **Decompose** if estimate > ~400 LOC, > 1 subsystem, or > 7 criteria. Split
-   into independently mergeable sub-issues, each with its own contract, ordered
-   by dependency. Together the sub-issues must deliver the whole parent issue.
-   Parent becomes an epic checklist that Atlas keeps updated. Creating
-   sub-issues or labelling them on GitHub needs Matej's go-ahead.
-4. **Implement.** Fresh thread, given only: contract, repo AGENTS.md/skills,
-   base SHA. Write the acceptance checks first and show them failing where
-   practical. Run the per-PR gate.
-5. **Verify + PR-first.** As soon as the first pass passes its acceptance
-   checks and the per-PR gate, push the branch and **open a draft PR** linking
-   the issue and pasting the contract. All later rounds happen on that PR.
-6. **Review.** Fresh reviewer thread gets contract + diff + gate results.
-   Output follows the rubric: BLOCKER or FOLLOW-UP per finding, verdict
-   PASS / FIX. No BLOCKER ⇒ go to ship.
-7. **Fix.** Fresh implementer thread gets only contract + BLOCKER list (plus
-   branch). Round 1 fixes blockers. If blockers remain after round 1, Atlas may
-   spend the single xhigh implementer retry instead of another review-driven
-   round. Round 2 review may only verify prior blockers and regressions in the
-   new diff; it cannot open new concerns unless the new diff introduced them.
-8. **Ship.** Per-PR gate green, no open BLOCKER, required review roles done ⇒
-   mark ready for review, list FOLLOW-UPs for Matej. Matej merges.
-9. **Escalate.** Any breaker or scope question ⇒ stop, keep the draft PR, post
-   `templates/escalation-note.md` (or hand it to Matej), and move on.
+## Deliver the draft
 
-## Severity
+1. **Implementer** — Make the smallest change that meets the contract. Send
+   Atlas the first pushable change immediately. For behavior changes, show
+   the failing test and rerun it after the fix. Report each criterion's
+   command, observed result, status and evidence for the tested revision.
+2. **Atlas** — Run the [pre-PR checks](../../../CONTRIBUTING.md#repository-wide-checks).
+   Push that first change and open a **draft PR** with the issue, frozen
+   contract and pending checks. Do not wait for CI or review. Push subsequent
+   changes to the same PR.
+3. **Reviewer** — Judge the full diff and evidence only against the contract.
+   Limit rechecks to prior blockers and regressions introduced since review.
+   Return the head SHA and [findings](../general-engineering-standards/references/agent-workflow.md#ge-101--precedence-and-execution-mode).
+   For a **BLOCKER**, show how the diff violates a criterion, scope boundary
+   or required guarantee. Classify other findings as **FOLLOW-UP**.
+4. **Atlas** — Send only blockers for correction and commission a recheck of
+   the new head. File follow-ups as issues when authorized. Otherwise give
+   Matej issue drafts. Never fix follow-ups in this PR.
+   Keep [security reports private](../../../SECURITY.md#reporting-a-vulnerability).
+5. If the implementer cannot pass the checks or resolve an assigned blocker,
+   give T3 the failure evidence for **one retry per issue** at `xhigh`.
+   Launch a fresh implementer without the fixed `medium` profile. Escalate
+   any further failure. A retry adds no review rounds.
+6. Hand the reviewed draft to Matej when the current head has no blockers
+   and all criteria, required checks, independent acceptance and CI pass.
 
-- **BLOCKER**: violates an acceptance criterion, real correctness or security
-  bug, or regression of existing behavior.
-- **FOLLOW-UP**: everything else (edge cases outside the criteria, style, nits,
-  "could be nicer", speculative hardening). Never fixed in this PR.
-- Out of scope for review: anything the per-PR gate or CI enforces (format,
-  lint, types, tests), and anything in the contract's non-goals.
+## Stop and escalate
 
-## Limits
+Keep the original implementation start time and counts across restarts.
+Stop if there is no draft after **60 minutes**, **4 hours** elapse including
+reviews and fixes, or the diff from the frozen base exceeds **150%** of
+either budget. Allow **3 reviews total**, including the initial review.
+If the third needs changes, stop before another fix or retry.
 
-Domain Kernel. Wall clock includes implementation, reviews and fixes.
-
-| Limit | Value | On trip |
-| --- | --- | --- |
-| Typical issue | ~2 h | — |
-| Time to draft PR | 60 min from implementation start | Escalate; open draft with what exists if it builds |
-| Wall clock per issue (S/M) | 4 h including reviews | Escalate |
-| Review rounds total | 3 (initial + 2 fix rounds) | Escalate |
-| Implementer retries at xhigh | 1 per issue | Escalate |
-| Diff vs budget | > budget + 50% (LOC or files) | Escalate |
-| Contract changes | 0 after approval | Escalate; never edit silently |
-| Criteria per contract | 3–7 | Split |
-| Concurrent issues | set by Matej for the Codex plan | Queue |
-
-A tripped breaker never deletes work: the draft PR stays open with the note.
-
-## Intent protection
-
-- Every thread starts from the frozen contract, not from prior conversation.
-- An agent that believes the contract is wrong stops and escalates; it does not
-  reinterpret or widen it.
-- Reviewers cite the criterion (AC-n) or the bug for every BLOCKER. A finding
-  without that citation is a FOLLOW-UP.
-
-## Metrics (per issue, logged by Atlas)
-
-time-to-PR (implementation start → draft PR), review rounds, fix rounds, LOC
-changed vs budget, retries, outcome (merged / escalated / abandoned), merge
-rate per week. Review after each pilot and adjust limits, not the principles.
-
-## Domain Kernel: commands, gates and conventions
-
-- Admission label: `ready-for-agent` (`docs/agents/triage-labels.md`:
-  "Specified and ready for an agent").
-- OwlStruct dependency: issues that need OwlStruct wait for a **published
-  OwlStruct release** containing the required capabilities. Do not use a pinned
-  unpublished build.
-- Stack: Python SDK (`src/domain_kernel`, Python ≥ 3.13, uv), docs site in
-  `apps/docs` (pnpm, Turbo). Conventional Commits enforced by commitlint in CI.
-- `main` requires 1 approval + code owner review and resolved threads; merge is
-  human-only.
-- Skills: `.agents/skills/` incl. `domain-kernel-testing`. Temporary work in
-  ignored `local/`.
-- Dependencies: 7-day cooldown (`tool.uv.exclude-newer`); never hand-edit
-  lockfiles.
-
-| Purpose | Command |
-| --- | --- |
-| Setup | `uv sync --locked` (all extras: `pnpm python:prepare`) |
-| Lint / format | `uv run --locked ruff check .`, `uv run --locked ruff format --check .` |
-| Types | `uv run --locked --group notebook --extra ontology --extra s3 --extra sharepoint --extra documents basedpyright` |
-| Unit tests | `uv run --locked pytest -m "not integration"` |
-| SDK check | `pnpm check:sdk` |
-| Integration | `pnpm test:integration` |
-| Notebook / docs | `pnpm check:notebook`, `pnpm check:docs` |
-| Hooks | `uv run --locked pre-commit run --all-files` |
-| Package | `uv build --no-sources` |
-
-**Per-PR gate:** local `pnpm check:sdk` plus the affected subset checks, then
-CI on the PR (`CI` workflow: SDK matrix, independent installs, locked quality,
-notebook, security, docs, commit conventions; `Discovery lease model` on lease
-paths; CodeQL). CI is authoritative for lint, types and tests.
+Atlas preserves the work and opens or keeps the draft with an escalation
+note when authorized. Include the reason, head, unmet criteria,
+time, rounds, retry use, diff against budget and decision needed. If posting
+is unavailable or unauthorized, give Matej the note directly.
