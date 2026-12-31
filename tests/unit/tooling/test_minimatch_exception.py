@@ -206,14 +206,53 @@ def _audit(case: str, *, path_case: str) -> str:
     ],
 )
 def test_minimatch_disposition(tmp_path: Path, case: str) -> None:
-    granted = case in {"pr", "merge", "extra-pr", "extra-merge"}
+    granted = case not in {
+        "extra-expired",
+        "extra-changed-inputs",
+        "extra-glob-version",
+        "extra-version",
+        "extra-id",
+        "extra-partial",
+        "extra-fourth",
+        "extra-count",
+        "extra-runtime",
+        "extra-unpaired",
+        "extra-missing-path",
+        "extra-replaced-path",
+        "extra-revised",
+        "extra-withdrawn",
+        "extra-no-osv",
+        "extra-glob-release",
+        "extra-glob-cooldown",
+        "extra-cooldown",
+        "extra-old-revised",
+        "other-repository",
+        "local",
+        "expired",
+        "missing-time",
+        "changed-inputs",
+        "new-release",
+        "cooldown",
+        "revised",
+        "withdrawn",
+        "unavailable",
+        "wrong-version",
+        "runtime",
+        "other-path",
+        "other-finding",
+        "other-severity",
+        "other-advisory",
+        "audit-error",
+        "malformed",
+        "clean",
+    }
     _check_disposition(tmp_path=tmp_path, case=case, granted=granted)
 
 
 @pytest.mark.parametrize("event", ["pr", "merge"])
 @pytest.mark.parametrize(
     "now",
-    [pytest.param("1798761599", id="before"), pytest.param("1798838952", id="after")],
+    [pytest.param("1801267199", id="before"), pytest.param("1801267200", id="after")],
 )
 @pytest.mark.parametrize("path_case", ["unchanged", "reordered", "substituted"])
 def test_original_paths(tmp_path: Path, event: str, now: str, path_case: str) -> None:
@@ -221,7 +260,7 @@ def test_original_paths(tmp_path: Path, event: str, now: str, path_case: str) ->
     _check_disposition(
         tmp_path=tmp_path,
         case=event,
-        granted=path_case != "substituted",
+        granted=path_case != "substituted" and now < "1801267200",
         now=now,
         path_case=path_case,
     )
@@ -309,7 +348,7 @@ def _check_disposition(
         "BASE_SHA": "8e1410a98868a88e6ba4a32cf1ffa3b7b3fe9807"
         if case in {"other-base", "extra-wrong-base"}
         else "7937ee335d153ce79ab7dc7a066d6d1d1f0f22e3",
-        "NOW": {"expired": "1798838953", "missing-time": ""}.get(case, "1798838952"),
+        "NOW": {"expired": "1801267200", "missing-time": ""}.get(case, "1801267199"),
         "HEAD_SHA": "a" * 40 if case in {"wrong-head", "extra-stale-head"} else _SHA,
         "TREE": "a" * 40 if case == "wrong-tree" else "b09224fbde88ca7b066c135d33ed923a39cc65ab",
         "PULLS": json.dumps([pull] * {"no-pr": 0, "second-pr": 2}.get(case, 1)),
@@ -324,7 +363,7 @@ def _check_disposition(
     if now is not None:
         env["NOW"] = now
     if case.startswith("extra-"):
-        env["NOW"] = "1798761600" if case == "extra-expired" else "1798761599"
+        env["NOW"] = "1801267200" if case == "extra-expired" else "1801267199"
     if case == "previous-tree":
         env["TREE"] = "d93fc48f43919057d20984c05d6980afcaf29dc8"
     if case in {"other-pr", "tag"}:
@@ -343,6 +382,6 @@ def _check_disposition(
     )
     assert result.returncode == (0 if granted else int(env["STATUS"])), result.stderr
     assert env["REPORT"] in result.stdout
-    assert ("::notice::Issue #85" in result.stdout) == granted
+    assert ("::notice::Accept " in result.stdout) == granted
     notices = [line for line in result.stdout.splitlines() if line.startswith("::notice::")]
-    assert any(_EXTRA in line for line in notices) == (case in {"extra-pr", "extra-merge"})
+    assert any(_EXTRA in line for line in notices) == (granted and case.startswith("extra-"))

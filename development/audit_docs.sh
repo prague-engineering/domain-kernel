@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Keep the raw audit visible. The additional pair expires at 2027-01-01 00:00 UTC.
-# The original minimatch decision ends separately at 2027-01-01 21:29:13 UTC.
+# Keep the raw audit visible. Accept only the reviewed docs minimatch findings.
+# Reason: issue #167 tracks the minimatch update after the seven-day cooldown.
+# All three moderate entries expire at 2027-01-30 00:00 UTC.
 set -euo pipefail
 
 source "$(dirname "${BASH_SOURCE[0]}")/audit_scope.sh"
@@ -87,11 +88,10 @@ if reviewed_inputs &&
        [.affected[].ranges[]] == [{"type":"SEMVER","events":[{"introduced":"11.0.0"},{"fixed":"11.0.25"}]}])
      ' > /dev/null &&
    { [[ "$scope" == original ]] || extra_eligible; } &&
-   now=$(date -u +%s) && [[ "$now" =~ ^[0-9]{10}$ && "$now" < 1798838953 ]] &&
-   [[ "$scope" == original || "$now" < 1798761600 ]]; then
-  echo "::notice::Issue #85 accepts $advisory only for docs minimatch 11.0.22 until 2027-01-01 21:29:13 UTC."
+   now=$(date -u +%s) && [[ "$now" =~ ^[0-9]{10}$ && "$now" < 1801267200 ]]; then
+  echo "::notice::Accept $advisory only for docs minimatch 11.0.22 until 2027-01-30 00:00 UTC. See issue #167."
   if [[ "$scope" == combined ]]; then
-    echo "::notice::Issue #85 accepts $extra only for docs minimatch 11.0.22 and @isaacs/nonrecursive-glob-match 1.1.10 until 2027-01-01 00:00 UTC."
+    echo "::notice::Accept $extra only for docs minimatch 11.0.22 and @isaacs/nonrecursive-glob-match 1.1.10 until 2027-01-30 00:00 UTC. See issue #167."
   fi
 else
   exit "$status"

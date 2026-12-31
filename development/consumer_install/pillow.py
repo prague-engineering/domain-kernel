@@ -1,4 +1,4 @@
-"""Temporary, issue-specific disposition for an unpatched optional document dependency."""
+"""Temporary repository disposition for an unpatched optional document dependency."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ if TYPE_CHECKING:
     from development.consumer_install.inventory import Selection
 
 _ADVISORY: Final = "GHSA-rr9w-vmjp-9cg9"
-_EXPIRES: Final = datetime(2027, 1, 7, tzinfo=UTC)
+_EXPIRES: Final = datetime(2027, 1, 30, tzinfo=UTC)
 _REVIEWED: Final = "2026-12-22T00:45:13.627279936Z"
 _PROFILES: Final = frozenset(
     {
