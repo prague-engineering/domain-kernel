@@ -176,6 +176,7 @@ class RecordKey:
             return (
                 self._scope(run.scope)
                 and run.id.value == self.identifier
+                and (not value.exact or value.ledger is not None)
                 and self._version(run.version)
             )
         if isinstance(value, Alignment):
