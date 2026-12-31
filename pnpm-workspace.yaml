@@ -4,6 +4,10 @@ packages:
 minimumReleaseAge: 10080
 minimumReleaseAgeStrict: true
 minimumReleaseAgeIgnoreMissingTime: false
+# #167: allow the two patched releases until their seven-day cooldowns end.
+minimumReleaseAgeExclude:
+  - minimatch@11.0.25 # Remove 2027-01-01 at 21:29:14 UTC
+  - "@isaacs/nonrecursive-glob-match@1.1.13" # Remove 2027-01-01 at 17:58:57 UTC
 trustLockfile: false
 trustPolicy: no-downgrade
 blockExoticSubdeps: true
@@ -19,5 +23,5 @@ overrides:
   # Security fixes retained until the upstream dependency ranges include them.
   # GHSA-rj75-hqrm-r3gf and GHSA-g3hv-75wg-m249; validate with docs lint/build tests.
   "@tailwindcss/typography>postcss-selector-parser": 6.1.6
-  "@typescript-eslint/typescript-estree>minimatch": 11.0.22
+  "@typescript-eslint/typescript-estree>minimatch": 11.0.25
   "eslint>cross-spawn": 7.1.2
