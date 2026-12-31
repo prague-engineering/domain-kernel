@@ -44,7 +44,7 @@ Select additional skills by task. Routine changes need only the applicable ones.
 | Task | Shared method or project extension |
 |---|---|
 | Draft, refine or review an implementation or dependency maintenance issue | [GitHub Issue Engineering Standard](.agents/skills/github-issue-engineering-standards/SKILL.md) |
-| Deliver an admitted `ready-for-agent` issue as a reviewed draft PR | [Software factory](.agents/skills/software-factory/SKILL.md) |
+| Deliver an admitted `ready-for-agent` issue | [Software factory](.agents/skills/software-factory/SKILL.md) |
 | Resolve a design decision, migration or interface change | [Technical design](.agents/skills/technical-design/SKILL.md) |
 | Investigate a defect with an uncertain cause | [Debugging](.agents/skills/debugging/SKILL.md) |
 | Develop behavior with TDD or select SDK, database, package or notebook checks | [Domain Kernel testing](.agents/skills/domain-kernel-testing/SKILL.md) |
@@ -58,6 +58,24 @@ Select additional skills by task. Routine changes need only the applicable ones.
 Use the existing architecture chapters for maintained contracts, `docs/evidence/`
 for repository evidence and ignored `local/` for temporary work. Feedback capture
 is off by default. Installation grants no permission to record or share feedback.
+
+### Software factory
+
+Start with the [factory quick reference](docs/factory.md). Domain (Grok Bot)
+controls the factory and acts only when Matej asks. No proactive checks or
+monitoring. Matej's `ready-for-agent` label is the standing grant for that
+issue. The planner drafts the contract, Domain freezes it, and the implementer
+writes tests first for behavior changes. Domain opens a draft PR with the
+explainer first and runs the PR gate. Independent review against the frozen
+contract follows, with at most three rounds.
+
+Scoped checks must fail loudly on unmapped files and never skip silently.
+Results stay provisional until the full suite passes on `main`. Domain may
+merge a factory PR without asking once the gate passes and the independent
+reviewer reports no blockers. Escalate scope creep, math or trust policy
+changes, budget overruns or a fourth round to Matej. Only Matej authorizes
+release or publication. Domain archives settled T3 Code threads immediately
+or uses settle if archive is unavailable.
 
 ### Automatic cleanup
 

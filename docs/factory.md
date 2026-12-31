@@ -1,0 +1,60 @@
+# Factory quick reference
+
+**Domain (Grok Bot)** runs the outer loop of Domain Kernel's software factory.
+Domain acts only when Matej asks. No proactive checks or monitoring. Matej's
+[`ready-for-agent` label](agents/triage-labels.md) authorizes work on that issue.
+
+## From issue to merge
+
+1. Domain checks prerequisites and assigns a fresh T3 Code thread per role.
+   The read-only planner drafts a [contract](../.agents/skills/software-factory/assets/contract.md)
+   with 3–7 observable criteria and a command for each. Domain freezes it.
+2. For behavior changes, the implementer starts with a failing test.
+   The implementer commits the smallest change that meets the contract
+   and sends Domain the first commit SHA and a
+   [change explainer](../.agents/skills/software-factory/assets/change-explainer.md).
+   See the [filled example](factory-explainer-example.md).
+3. Domain runs the [pre-PR checks](../CONTRIBUTING.md#repository-wide-checks)
+   with `uv run --locked pre-commit run --all-files`, pushes and opens a draft.
+   Put the explainer first, then a new `##` section for the frozen contract,
+   status and checks. Keep the same PR and refresh the explainer after fixes.
+4. For the PR gate, Domain verifies each criterion, required checks and CI
+   on the PR head.
+   **Scoped results are provisional** until the full suite passes on `main`.
+   Fail loudly on unmapped files or unknown impact. List checked, reused and
+   skipped work with reasons. Never skip silently.
+5. The independent, read-only reviewer judges the diff and evidence only
+   against the frozen contract. A missing explainer or one that misrepresents
+   the diff is a **BLOCKER**. Flag silent-failure risks even if all criteria pass.
+   The implementer fixes only blockers. Domain reruns affected checks, requests
+   review of the new head and files follow-ups separately.
+6. Before marking ready, Domain runs the [checker](../development/change_explainer.py)
+   on the current description from a file or standard input. It checks the
+   opening, headings, labels and 600-word limit. Require all criteria, checks,
+   CI, independent acceptance and a clear review on the same head.
+
+   ```sh
+   uv run --locked python -m development.change_explainer < pr-body.md
+   ```
+
+7. With the PR gate passed and no independent review blockers, Domain may
+   [merge](../CONTRIBUTING.md#review-and-merge) without asking, subject to the
+   limits below. Only Matej authorizes release or publication.
+
+## Stop and escalate to Matej
+
+Stop for scope creep, any math or trust policy change, no draft within
+**60 minutes**, **4 hours** total including fixes and review, or a diff over
+**150%** of either file or line budget. Domain can assign one retry per issue.
+The retry must update the explainer. Stop if the retry fails.
+Allow **3 review rounds** total. If the third requires changes, escalate
+before any fix, retry or fourth round.
+Leave the draft open with the [escalation note](../.agents/skills/software-factory/SKILL.md#stop-and-escalate).
+
+## Close threads
+
+Domain immediately archives the planner thread at contract freeze, the
+implementer or retry thread at handoff and each reviewer thread at the end
+of its round. Use settle if archive is unavailable. After merge, close or
+escalation, archive every settled thread for the issue. Only threads waiting
+on something stay open.
