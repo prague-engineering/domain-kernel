@@ -1,6 +1,6 @@
 ---
 name: domain-kernel-testing
-description: "Use for Domain Kernel behavior changes, TDD and verification reviews. Select SDK, persistence, packaging, Jupyter and browser checks and interpret the evidence for each adapter."
+description: "Use for Domain Kernel behavior changes, TDD, verification reviews and cleanup of disposable environments and task worktrees. Select SDK, persistence, packaging, Jupyter and browser checks and interpret the evidence for each adapter."
 ---
 
 # Domain Kernel testing
@@ -41,3 +41,10 @@ commands and limits. Apply a specialist method when the claim calls for it.
 Report which adapter, input mode and revision each result covers. Separate
 scripted inference from live results and SQLite from PostgreSQL. Identify
 cached, skipped, failed or unavailable checks and the claims left open.
+
+## Release verification resources
+
+Apply the [cleanup procedure](references/cleanup.md) to each run, including
+independent reviews and failed or interrupted checks. Keep evidence outside the
+environment from the start. Release each environment after its last consumer
+and check the worktree separately when the assignment ends.

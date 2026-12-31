@@ -25,6 +25,14 @@ when deciding where to keep a design, decision or historical record.
   [notebook tour](../../../examples/notebooks/README.md) for a runnable journey.
   Public Python declarations supply the generated SDK reference.
 
+## Keep verification records usable
+
+Write records and handoffs where they will survive
+[cleanup](../domain-kernel-testing/references/cleanup.md). Link to the tested
+revision, retained artifacts and CI results. Check that the next reviewer can
+read the evidence without the temporary checkout or its installed packages.
+Keep restricted material in approved storage and use permitted references.
+
 ## Explain a change to a new contributor
 
 Use a concrete case from the architecture overview, such as a catalog entry
