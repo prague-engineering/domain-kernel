@@ -1,15 +1,17 @@
-# Contract for [issue link and reviewed revision]
+# Contract for [issue]
 
-- **Base** [commit SHA]
-- **Goal** [one observable outcome]
-- **Non-goals** [excluded work]
-- **Preserve** [affected guarantees, including correctness, security and compatibility]
-- **Budget** [file count] files and [additions + deletions] lines, including tests
+- **Goal** [one sentence describing the observable outcome]
+- **Base ref** [commit SHA]
 
-| Criterion | Source IDs | Observable pass condition | Runnable command |
+## Acceptance criteria
+
+| ID | Criterion | Check command | Source requirement ID |
 | --- | --- | --- | --- |
-| AC-01 | [REQ/AC] | [action and expected effect] | `[command]` |
+| AC-01 | [observable pass condition] | `[command]` | [REQ-01] |
 | AC-02 | | | |
 | AC-03 | | | |
 
-**Required verification** [other commands, CI checks, reviews and independent acceptance]
+- **Non-goals** [excluded work]
+- **Preserve** [what must not break]
+- **Budget** [S/M], [count] files, ~[count] LOC (additions + deletions, including tests)
+- **Verification required** [additional checks, CI, reviews and independent acceptance]
