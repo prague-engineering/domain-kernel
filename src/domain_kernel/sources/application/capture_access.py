@@ -125,6 +125,12 @@ class CaptureRecords:
 class CaptureRepository(Protocol):
     """Select and recheck the same stored processing outcome on each load."""
 
+    async def registered_capture(
+        self, *, revision: SourceRevision, fingerprint: str, identity: ContentHash | None
+    ) -> IngestedSource:
+        """Resolve one unambiguous registered processing within this revision."""
+        ...
+
     async def pin_capture(self, *, inspected: IngestedSource) -> CapturePin:
         """Check exact recorded selection, including its associated profile."""
         ...
