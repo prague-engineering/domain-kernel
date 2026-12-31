@@ -59,6 +59,13 @@ Use the existing architecture chapters for maintained contracts, `docs/evidence/
 for repository evidence and ignored `local/` for temporary work. Feedback capture
 is off by default. Installation grants no permission to record or share feedback.
 
+### Pull requests
+
+Start every PR with a [change explainer](CONTRIBUTING.md#change-explainer)
+of at most 600 words. A missing or misleading explainer blocks review approval.
+Only the [two temporary exceptions](CONTRIBUTING.md#temporary-explainer-exceptions)
+may omit it and skip its check.
+
 ### Software factory
 
 Start with the [factory quick reference](docs/factory.md). Domain (Grok Bot)

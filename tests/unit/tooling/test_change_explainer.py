@@ -1,4 +1,4 @@
-"""Verify the factory PR opening, including the templates contributors copy."""
+"""Verify the PR opening, including the templates contributors copy."""
 
 import sys
 from io import StringIO
@@ -18,7 +18,7 @@ def template() -> str:
     return _SKILL.read_text(encoding="utf-8")
 
 
-def test_factory_templates_open_with_the_same_explainer(template: str) -> None:
+def test_pr_templates_open_with_the_same_explainer(template: str) -> None:
     github = _GITHUB.read_text(encoding="utf-8")
 
     assert template.startswith("## Change explainer — <DK-ID> · PR #<n>")

@@ -410,6 +410,29 @@ Changes to required CI jobs or permitted actions may also require maintainer upd
 
 Open a pull request against `main` when your changes are ready for review.
 
+### Change explainer
+
+Start every PR description with the [change explainer](.github/pull_request_template.md)
+(600 words maximum). See the [worked example](docs/factory-explainer-example.md).
+Keep the explainer current after fixes. Put extra details under a new `##` heading.
+
+Run `uv run --locked python -m development.change_explainer < pr-body.md` on
+the current description to check its structure and length. Reviewers compare
+the explainer with the diff. A missing or misleading explainer blocks every PR
+under the existing review process, subject only to the exceptions below.
+
+#### Temporary explainer exceptions
+
+Only these two PRs may omit the explainer and skip its format check:
+
+- The minimatch dependency bump for [issue #167](https://github.com/prague-engineering/domain-kernel/issues/167).
+- The Pillow dependency bump for `GHSA-rr9w-vmjp-9cg9`.
+
+No other dependency bump qualifies. All other review requirements still apply.
+Remove each exception when its bump lands and delete this list after both land.
+
+### What to cover
+
 Your pull request description should explain:
 
 - **Problem.** What issue or requirement does this contribution address?

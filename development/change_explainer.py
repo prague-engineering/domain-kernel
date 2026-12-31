@@ -1,4 +1,4 @@
-"""Check the structure and length of a factory PR's opening change explainer."""
+"""Check the structure and length of a PR's opening change explainer."""
 
 import re
 import sys

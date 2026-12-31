@@ -13,6 +13,11 @@ Start with the [factory quick reference](../../../docs/factory.md).
 factory. Domain acts only when Matej asks. Do not check for work or monitor
 issues or PRs proactively.
 
+Every PR must open with a [change explainer](../../../CONTRIBUTING.md#change-explainer).
+A missing or misleading explainer is a **BLOCKER** on every PR. Only the
+[two temporary exceptions](../../../CONTRIBUTING.md#temporary-explainer-exceptions)
+may omit it and skip its check. This exception also applies to handoffs and retries.
+
 ## Assign one role per thread
 
 Domain launches a fresh Codex thread per assignment in T3 Code. Set
@@ -76,7 +81,7 @@ is unavailable. Only threads waiting on something stay open.
    on `main`.
 4. **`factory_reviewer`** — Independently judge the full diff and evidence
    only against the frozen contract. Compare the explainer with the diff.
-   A missing or misleading explainer is a **BLOCKER**. Flag silent-failure
+   Apply the repository-wide explainer rule above. Flag silent-failure
    risks even when all criteria pass. For other blockers, show the violated
    criterion, scope boundary or required guarantee. Return the head SHA and
    [findings](../general-engineering-standards/references/agent-workflow.md#ge-101--precedence-and-execution-mode).
@@ -96,10 +101,11 @@ is unavailable. Only threads waiting on something stay open.
 
 ## Ready, merge and close
 
-Before marking the PR ready, Domain checks the current description with
-`uv run --locked python -m development.change_explainer` on standard input.
-Require a passing explainer check, all criteria, required checks, independent
-acceptance, CI and a clear independent review on the same head.
+Before marking a PR ready, Domain runs
+`uv run --locked python -m development.change_explainer` on the current
+description via standard input. Require a passing result unless the PR is
+exempt. Every factory PR still requires all criteria, required checks,
+independent acceptance, CI and a clear independent review on the same head.
 
 Under Matej's standing grant, Domain may merge a factory PR without asking
 once the PR gate passes and the independent reviewer reports no blockers.

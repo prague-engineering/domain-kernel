@@ -4,6 +4,14 @@
 Domain acts only when Matej asks. No proactive checks or monitoring. Matej's
 [`ready-for-agent` label](agents/triage-labels.md) authorizes work on that issue.
 
+## Change explainer for every PR
+
+Every PR, including ordinary contributions, must open with a
+[change explainer](../CONTRIBUTING.md#change-explainer) of at most 600 words.
+Reviewers block any PR with a missing or misleading explainer. Only the
+[two temporary exceptions](../CONTRIBUTING.md#temporary-explainer-exceptions)
+may omit it and skip the explainer steps below.
+
 ## From issue to merge
 
 1. Domain checks prerequisites and assigns a fresh T3 Code thread per role.
@@ -24,8 +32,8 @@ Domain acts only when Matej asks. No proactive checks or monitoring. Matej's
    Fail loudly on unmapped files or unknown impact. List checked, reused and
    skipped work with reasons. Never skip silently.
 5. The independent, read-only reviewer judges the diff and evidence only
-   against the frozen contract. A missing explainer or one that misrepresents
-   the diff is a **BLOCKER**. Flag silent-failure risks even if all criteria pass.
+   against the frozen contract. Compare the explainer with the diff.
+   Flag silent-failure risks even if all criteria pass.
    The implementer fixes only blockers. Domain reruns affected checks, requests
    review of the new head and files follow-ups separately.
 6. Before marking ready, Domain runs the [checker](../development/change_explainer.py)

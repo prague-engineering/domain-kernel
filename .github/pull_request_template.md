@@ -53,4 +53,4 @@
 
 **Follow-ups:** <Link each issue with a short description, or write "None".>
 
-<!-- Factory PRs open with this explainer (600 words maximum). Start a new ## section below for the frozen contract, status and checks. -->
+<!-- Every PR must open with this explainer (600 words maximum). A missing or misleading explainer blocks approval. Only the two bumps in CONTRIBUTING.md#temporary-explainer-exceptions may omit it. Start a new ## section for additional details, including the frozen contract, status and checks for factory PRs. -->
