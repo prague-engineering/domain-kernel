@@ -12,5 +12,5 @@ class DiscoveryStageLimits(Protocol, metaclass=ABCMeta):
 
     @property
     @abstractmethod
-    def discovery_stage_attempts(self) -> int:
+    def discovery_stage_attempts(self) -> int | None:
         """The host's maximum number of attempts per discovery stage."""

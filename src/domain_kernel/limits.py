@@ -55,6 +55,8 @@ class LimitRecord:
     configured: int | float | None
     origin: LimitOrigin
     constraints: tuple[LimitConstraint, ...]
+    used: int | float | None = None
+    remaining: int | float | None = None
 
     @property
     def effective(self) -> int | float | None:
@@ -64,6 +66,8 @@ class LimitRecord:
     @property
     def state(self) -> LimitState:
         """Avoid treating undisclosed limits as infinite."""
+        if self.remaining == 0:
+            return LimitState.EXHAUSTED
         if self.effective is None:
             if any(c.state is LimitState.UNKNOWN for c in self.constraints):
                 return LimitState.UNKNOWN
@@ -84,8 +88,16 @@ class LimitRecord:
         """Return a safe response without implying a host allowance."""
         if self.state is LimitState.INAPPLICABLE:
             return "This operation does not enforce that deadline."
+        if self.state is LimitState.EXHAUSTED:
+            return "Start fresh authorized work. This allowance is exhausted."
+        if any(name.startswith("gateway.") for name in self.controlling):
+            return "Check the controlling gateway limit with its operator."
         if self.state is LimitState.DISABLED:
-            return "No separate cap is set here. Check the other limits for this operation."
+            return (
+                "No call limit. Check time and retry limits before proceeding."
+                if self.path.endswith("max_calls_per_run")
+                else "No separate cap is set here. Check the other limits for this operation."
+            )
         if self.state in {LimitState.UNKNOWN, LimitState.UPPER_BOUND}:
             return "Confirm the gateway or host ceiling before increasing the SDK setting."
         return self._known_remedy()
@@ -138,10 +150,13 @@ class LimitRecord:
             else f"{self.state.value} (unit {self.unit})"
         )
         verb = "reports" if self.state is LimitState.INAPPLICABLE else "uses"
+        progress = "" if self.used is None else f" Used {self.used}."
+        if self.remaining is not None:
+            progress += f" Remaining {self.remaining}."
         return (
             f"{self.operation} {verb} {self.path} "
             f"({self.origin.value}, configured {self.configured}). "
-            f"Effective {effective}. Constraints {facts}. "
+            f"Effective {effective}. Constraints {facts}.{progress} "
             f"Controlled by {', '.join(self.controlling)}. {self.next_action}"
         )
 
@@ -166,22 +181,17 @@ class LimitReport:
     @property
     def call_timeout(self) -> LimitRecord:
         """Standalone model handoff."""
-        return self["inference.timeout_seconds"]
-
-    @property
-    def consolidation_timeout(self) -> LimitRecord:
-        """One compact discovery consolidation."""
-        return self["discovery.consolidation_timeout"]
+        return self["inference.call_timeout_seconds"]
 
     @property
     def stage_timeout(self) -> LimitRecord:
         """Coordinated stage deadline, if present."""
-        return self["discovery.stage_timeout"]
+        return self["inference.stage_timeout_seconds"]
 
     @property
     def run_timeout(self) -> LimitRecord:
         """Total discovery deadline, if present."""
-        return self["discovery.run_timeout"]
+        return self["inference.run_timeout_seconds"]
 
     @property
     def page_size(self) -> LimitRecord:

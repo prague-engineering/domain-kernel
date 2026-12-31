@@ -223,7 +223,7 @@ The SDK package release, relational revision, workspace generation, record-famil
 
 ### Discovery attempts in WS-1
 
-[Discovery run revision 5](../../src/domain_kernel/shared/infrastructure/persistence/workspace_format.py)
+[Discovery run revision 6](../../src/domain_kernel/shared/infrastructure/persistence/workspace_format.py)
 owns the execution history within the existing run checkpoint. SQLite keeps
 schema 16. PostgreSQL uses schema 19. The portable bundle remains at wire
 version 2.0. Preserve earlier or unrecognized workspace generations and
@@ -233,11 +233,25 @@ execution header. Historical draft or invocation links remain evidence of
 that local work. No attempt count or exact replay follows from a missing
 header.
 
+Revision 6 stores the effective execution policy, time observations and
+attributable host choices with the same invocation and reservation index.
+The run starts at registration and stage preparation starts its own clock.
+At authorization and checkpoints the owner saves the greatest trusted UTC,
+original expiries and tightest remaining durations. It spends the greater of
+local monotonic and UTC elapsed time. After restart it takes the smaller of
+the saved remainder less trusted UTC elapsed and time to the original expiry.
+An unavailable, backward or inconsistent active clock blocks dispatch.
+Clock changes between observations can escape detection.
+
 The [writer](../../src/domain_kernel/discovery/application/services/execution_writer.py)
 checks the run version and both the advancement and extraction grants.
 After locking both grants, it binds the attempt to the current pair of
 lease tokens through a protected fingerprint. It saves the possible
-attempt and the pending dispatch in one transaction. It confirms
+attempt, pending dispatch, slot and consumption of any matched repeat
+decision in one transaction. Each reservation counts once, including a
+proven refusal at the final ownership, route, cancellation or deadline check.
+Hold the slot until adapter completion or observed local stop. An unresolved
+slot survives a crash and needs a matching host disposition. It confirms
 commitment and releases the transaction
 before the adapter can send. A failed or unconfirmed commit stops delivery.
 A new transaction then checks for the exact proposed checkpoint. A surviving
@@ -289,7 +303,7 @@ decision input, endpoint or guard. Earlier digests cannot establish those
 bindings. SQLite schema 16 persists a minimum authorization policy,
 versioned grant fingerprints and a content hash for version paging.
 `definition`, `extraction_intent`, `extraction_result`, `review_receipt`
-and `validation_report` use revision 2. `discovery_run` uses revision 5.
+and `validation_report` use revision 2. `discovery_run` uses revision 6.
 `review_case`, `decision`, `candidate`, `candidate_review`, `publication`
 and `bundle` use revision 4.
 These families can carry terminal outcome history, case judgments,

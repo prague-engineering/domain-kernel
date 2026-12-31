@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 from pydantic import ValidationError
 
 from domain_kernel.discovery.application.errors.inference_error import InferenceError
+from domain_kernel.discovery.application.errors.inference_timeout_error import InferenceTimeoutError
 from domain_kernel.discovery.application.policies.endpoints import (
     endpoint_decisions_policy as endpoint_decisions,
 )
@@ -47,7 +48,7 @@ class Gate:
     journal: LocalReplayGateway
     slots: asyncio.Semaphore
     max_request_bytes: int
-    stage_timeout_seconds: float
+    stage_timeout_seconds: float | None
 
     async def route(
         self,
@@ -58,9 +59,24 @@ class Gate:
         started: float,
     ) -> set[str]:
         """Return IDs with sufficient Decisions support and retain the reason for every route."""
-        remaining = request.timeout_seconds - (monotonic() - started)
-        budget = min(_MAX_SECONDS, self.stage_timeout_seconds, request.timeout_seconds / 10)
-        deadline = monotonic() + min(budget, remaining / 4)
+        timeout = request.timeout_seconds
+        remaining = None if timeout is None else timeout - (monotonic() - started)
+        budget = min(
+            (
+                t
+                for t in (
+                    self.stage_timeout_seconds,
+                    None if timeout is None else min(_MAX_SECONDS, timeout / 10),
+                )
+                if t is not None
+            ),
+            default=None,
+        )
+        deadline = (
+            None
+            if budget is None
+            else monotonic() + (budget if remaining is None else min(budget, remaining / 4))
+        )
         outcomes: dict[str, tuple[str, float | None]] = {}
         for group in OpenAIDecisions.same_revision(candidates=candidates):
             ids = tuple(c.claim.claim_id for c in group)
@@ -71,7 +87,7 @@ class Gate:
                 outcomes.update(dict.fromkeys(ids, ("packet_limit", None)))
                 continue
 
-            if deadline <= monotonic():
+            if deadline is not None and deadline <= monotonic():
                 outcomes.update(dict.fromkeys(ids, ("gate_deadline", None)))
                 continue
 
@@ -113,25 +129,36 @@ class Gate:
         pending: ModelRequest,
         ids: tuple[str, ...],
         digest: str,
-        deadline: float,
+        deadline: float | None,
     ) -> dict[str, tuple[str, float | None]]:
         """Request and validate decisions for a bounded batch of exact endpoint occurrences."""
         response = None
-
+        setting = (
+            "gateway.stage_timeout_seconds"
+            if pending.timeout_seconds == self.stage_timeout_seconds
+            else "gateway.classifier_deadline"
+        )
         try:
             async with asyncio.timeout_at(
-                asyncio.get_running_loop().time() + deadline - monotonic()
+                None
+                if deadline is None
+                else asyncio.get_running_loop().time() + deadline - monotonic()
             ):
                 async with self.slots:
                     # Elapsed time constrains dispatch, never the identity of a saved decision.
                     journal = self.journal
                     if isinstance(provider := journal.gateway, Gateway):
-                        journal = replace(journal, gateway=replace(provider, deadline=deadline))
+                        journal = replace(
+                            journal, gateway=replace(provider, deadline=deadline, setting=setting)
+                        )
                     response = await journal.generate(request=pending)
 
             reply = Reply.model_validate_json(response.output_json)
         except TimeoutError:
-            raise
+            # The classifier timer can cancel the inner transport before its own handler.
+            raise InferenceTimeoutError(
+                timeout_seconds=pending.timeout_seconds, setting=setting
+            ) from None
         except ValidationError:
             reply = Reply(status="malformed", seconds=0)
         except (InferenceError, OSError):

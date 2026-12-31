@@ -77,6 +77,22 @@ class AttemptPolicy:
         return value
 
     @staticmethod
+    def returned_bytes(response: ModelResponse | TruncatedResponse) -> int:
+        """Include every returned model payload, before parsing or retaining any of them."""
+        if not isinstance(response, ModelResponse):
+            return len((response.fragment or "").encode())
+        return sum(
+            len(body.encode())
+            for body in (
+                response.output_json,
+                response.discovery_binding_json,
+                response.discovery_held_json,
+                response.discovery_coverage_json,
+            )
+            if body is not None
+        )
+
+    @staticmethod
     def output(
         *, attempt: DispatchAttempt, key: ExecutionKey, body: bytes, complete: bool
     ) -> DispatchAttempt:
@@ -87,6 +103,9 @@ class AttemptPolicy:
             response_bytes=len(body),
             size="exact" if complete else "at_least",
             response=key.body("output", body) if complete else None,
+            diagnostic=f"Exceeded the {attempt.ceiling_bytes} byte output budget. Inspect delivery."
+            if oversized
+            else attempt.diagnostic,
             outcome="oversize" if oversized else "received" if complete else attempt.outcome,
         )
 
@@ -101,8 +120,23 @@ class AttemptPolicy:
         """Record complete normalized output separately from a measured HTTP envelope."""
         content = response.output_json if isinstance(response, ModelResponse) else response.fragment
         observed = attempt
-        if content is not None:
-            observed = cls.output(attempt=observed, key=key, body=content.encode(), complete=True)
+        size = cls.returned_bytes(response)
+        if size > observed.ceiling_bytes:
+            observed = replace(
+                observed,
+                response_bytes=size,
+                size="exact",
+                response=key.body("output", content.encode()) if content is not None else None,
+                diagnostic=(
+                    f"Exceeded the {observed.ceiling_bytes} byte output budget. Inspect delivery."
+                ),
+                outcome="oversize",
+            )
+        elif content is not None:
+            observed = replace(
+                cls.output(attempt=observed, key=key, body=content.encode(), complete=True),
+                response_bytes=size,
+            )
         if attempt.report.source == "unknown":
             observed = replace(
                 observed,
@@ -116,6 +150,16 @@ class AttemptPolicy:
         if not isinstance(response, ModelResponse) and observed.outcome != "oversize":
             return replace(observed, outcome="truncated")
         return observed
+
+    @staticmethod
+    def invalid_diagnostic(attempt: DispatchAttempt) -> str:
+        """Use only the original byte ceiling, even when validation follows a restart."""
+        return f"Check the response schema and the {attempt.ceiling_bytes} byte limit."
+
+    @classmethod
+    def invalid(cls, attempt: DispatchAttempt) -> DispatchAttempt:
+        """Retain measured facts and bounded guidance without any model text."""
+        return replace(attempt, outcome="invalid", diagnostic=cls.invalid_diagnostic(attempt))
 
     @staticmethod
     def failure(*, attempt: DispatchAttempt, error: BaseException) -> DispatchAttempt:

@@ -338,6 +338,7 @@ class AdmissionService:
             sealed=sealed,
             execution=(*run.execution, ExecutionAuthority.initial(frame=frame)),
         )
+        updated = owner.clock.checkpoint(updated)
         await tx.discovery_runs.save(run=updated, expected_version=run.snapshot.version)
         await AdmissionService.fence(transaction=transaction, owner=owner)
         return updated
@@ -401,6 +402,8 @@ class AdmissionService:
         """Join the extraction completion transaction with the exact owning run fence."""
         tx = await AdmissionService.current(transaction=transaction, owner=owner)
         run = owner.run
+        owner.clock.require_run(run)
+        ExecutionAuthority.require_current(run)
         if run.sealed is None or AdmissionService.recover(run=run, invocation=invocation) != draft:
             raise AdmissionService.refusal()
         await AdmissionService.pins(transaction=tx, draft=draft, frame=run.sealed.frame)
@@ -410,6 +413,7 @@ class AdmissionService:
             sealed=None,
             admissions=(*run.admissions, admission),
         )
+        updated = owner.clock.checkpoint(updated)
         await tx.discovery_runs.save(run=updated, expected_version=run.snapshot.version)
         return updated, draft
 

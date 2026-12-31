@@ -88,10 +88,11 @@ class HeldEndpointStage:
         if not admitted:
             return state
 
-        remaining = self._state.request.timeout_seconds - (monotonic() - self._state.started) - 0.5
+        timeout = self._state.request.timeout_seconds
+        remaining = None if timeout is None else timeout - (monotonic() - self._state.started) - 0.5
 
         try:
-            async with asyncio.timeout(min(180.0, remaining)):
+            async with asyncio.timeout(None if remaining is None else min(180.0, remaining)):
                 repair_input = (
                     [
                         item.model_copy(

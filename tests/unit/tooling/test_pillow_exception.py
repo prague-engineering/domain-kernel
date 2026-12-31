@@ -1,4 +1,4 @@
-"""Exercise the PR #175 locked audit and the independent installation decision."""
+"""Exercise the Issue #85 locked audit and the independent installation decision."""
 
 from __future__ import annotations
 
@@ -20,9 +20,9 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 _ADVISORY = "GHSA-rr9w-vmjp-9cg9"
-_BASE = "8e1410a98868a88e6ba4a32cf1ffa3b7b3fe9807"
+_BASE = "7937ee335d153ce79ab7dc7a066d6d1d1f0f22e3"
 _REPO = "prague-engineering/domain-kernel"
-_BRANCH = "docs/verification-cleanup"
+_BRANCH = "feat/85-discovery-execution-limits"
 _SHA = "c" * 40
 
 
@@ -68,13 +68,14 @@ def test_pillow_disposition(monkeypatch: pytest.MonkeyPatch, case: str) -> None:
     monkeypatch.setattr(pillow, "fetch_metadata", fetch)
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
     monkeypatch.setenv("GITHUB_SHA", _SHA)
-    monkeypatch.setenv("DK_PR175_PILLOW", _ADVISORY)
+    monkeypatch.setenv("DK_PR173_PILLOW", _ADVISORY)
     revision = "a" * 40 if case == "other-base" else _SHA
     if case == "local":
         monkeypatch.delenv("GITHUB_ACTIONS")
     if case == "no-permission":
-        monkeypatch.delenv("DK_PR175_PILLOW")
+        monkeypatch.delenv("DK_PR173_PILLOW")
         monkeypatch.setenv("DK_171_PILLOW", _ADVISORY)
+        monkeypatch.setenv("DK_PR170_PILLOW", _ADVISORY)
         monkeypatch.setenv("DK_PR166_PILLOW", _ADVISORY)
         monkeypatch.setenv("DK_PR165_PILLOW", _ADVISORY)
         monkeypatch.setenv("DK_PR164_PILLOW", _ADVISORY)
@@ -149,24 +150,27 @@ uv() {
     ("change", "accepted"),
     [
         pytest.param({}, True, id="pr"),
-        pytest.param({"GITHUB_REF": "refs/pull/172/merge"}, False, id="other-pr"),
+        pytest.param({"GITHUB_REF": "refs/pull/165/merge"}, False, id="other-pr"),
         pytest.param({"HEAD_REPOSITORY": "other/repo"}, False, id="fork"),
         pytest.param({"GITHUB_REPOSITORY": "other/repo"}, False, id="other-repository"),
         pytest.param({"GITHUB_BASE_REF": "other"}, False, id="other-target"),
         pytest.param({"GITHUB_ACTIONS": "false"}, False, id="local"),
         pytest.param({"GITHUB_HEAD_REF": "other"}, False, id="other-branch"),
         pytest.param(
-            {"BASE_SHA": "d31793e4174d25b5003ad9f31f87545df1c38eaf"}, False, id="other-base"
+            {"BASE_SHA": "8e1410a98868a88e6ba4a32cf1ffa3b7b3fe9807"}, False, id="other-base"
         ),
         pytest.param({"GITHUB_EVENT_NAME": "schedule"}, False, id="schedule"),
         pytest.param({"GITHUB_EVENT_NAME": "workflow_dispatch"}, False, id="manual"),
         pytest.param({**_MERGE, "GITHUB_REF": "refs/tags/v0.1.0a1"}, False, id="tag"),
         pytest.param(_MERGE, True, id="merge"),
-        pytest.param({**_MERGE, "SCOPE": "172"}, False, id="other-merge"),
-        pytest.param({"SCOPE": "172"}, False, id="other-issue"),
+        pytest.param({**_MERGE, "ISSUE": "166"}, False, id="other-merge"),
+        pytest.param({"ISSUE": "166"}, False, id="other-issue"),
         pytest.param({"HEAD_SHA": "b" * 40}, False, id="other-head"),
         pytest.param({"CHANGED": "1"}, False, id="changed-inputs"),
         pytest.param({"TREE": "a" * 40}, False, id="other-tree"),
+        pytest.param(
+            {"TREE": "d93fc48f43919057d20984c05d6980afcaf29dc8"}, False, id="previous-tree"
+        ),
         pytest.param({**_MERGE, "MERGED_SHA": "d" * 40}, False, id="unconfirmed"),
         pytest.param({**_MERGE, "GITHUB_RUN_ATTEMPT": "2"}, False, id="rerun"),
         pytest.param({"TODAY": "2027-01-07"}, False, id="expired"),
@@ -186,7 +190,7 @@ def test_locked_pillow_scope(tmp_path: Path, change: dict[str, str], *, accepted
         "GITHUB_ACTIONS": "true",
         "GITHUB_REPOSITORY": _REPO,
         "GITHUB_EVENT_NAME": "pull_request",
-        "GITHUB_REF": "refs/pull/175/merge",
+        "GITHUB_REF": "refs/pull/173/merge",
         "GITHUB_BASE_REF": "main",
         "GITHUB_HEAD_REF": _BRANCH,
         "GITHUB_RUN_ATTEMPT": "1",
@@ -195,8 +199,8 @@ def test_locked_pillow_scope(tmp_path: Path, change: dict[str, str], *, accepted
         "HEAD_REPOSITORY": _REPO,
         "BASE_SHA": _BASE,
         "HEAD_SHA": _SHA,
-        "SCOPE": "175",
-        "TREE": "d93fc48f43919057d20984c05d6980afcaf29dc8",
+        "ISSUE": "85",
+        "TREE": "b09224fbde88ca7b066c135d33ed923a39cc65ab",
         "CHANGED": "0",
         "MERGED_SHA": _SHA,
         "TODAY": "2027-01-06",
@@ -217,9 +221,9 @@ def test_locked_pillow_scope(tmp_path: Path, change: dict[str, str], *, accepted
     env["PULLS"] = json.dumps(
         [
             {
-                "number": 175,
+                "number": 173,
                 "user": {"login": "matejpalenik"},
-                "body": f"## Audit scope for PR #{env['SCOPE']}\n",
+                "body": f"Closes #{env['ISSUE']}\nRefs #84",
                 "state": "closed" if push else "open",
                 "merged_at": "today" if push else None,
                 "merge_commit_sha": env["MERGED_SHA"],

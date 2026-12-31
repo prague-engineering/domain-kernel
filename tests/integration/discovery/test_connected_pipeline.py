@@ -26,9 +26,13 @@ from domain_kernel.discovery.application.services.extract_proposals_service impo
 )
 from domain_kernel.discovery.application.services.proposal_service import ProposalService
 from domain_kernel.discovery.application.services.read_evidence_service import ReadEvidenceService
+from domain_kernel.discovery.application.services.reader_recorder import ReaderRecorder
 from domain_kernel.discovery.application.services.submission_service import SubmissionService
 from domain_kernel.discovery.application.state.evidence_lease import EvidenceLease
 from domain_kernel.discovery.application.value_objects.capture_selection import CaptureSelection
+from domain_kernel.discovery.infrastructure.persistence.repositories import (
+    sqlalchemy_discovery_runs as runs,
+)
 from domain_kernel.modeling.domain.identifiers.definition_id import DefinitionId
 from domain_kernel.shared.domain.codecs.record_codec import RecordCodec
 from domain_kernel.shared.errors.unsupported_capability_error import UnsupportedCapabilityError
@@ -37,6 +41,7 @@ from tests.support.discovery.admission import snapshot_rows, stored_run
 from tests.support.discovery.pipeline import conformance
 from tests.support.discovery.pipeline.fixtures import QUALIFICATION, batch, propose
 from tests.support.discovery.reader_scenario import ReaderScenario
+from tests.support.discovery.restoration import restored
 from tests.support.discovery.transaction_observation import calibrate, observe_transactions
 from tests.support.discovery.v23_gateway import V23Gateway
 from tests.support.evidence_reader import LIMITS, OfflineResolver, ingest, prose
@@ -51,11 +56,11 @@ if TYPE_CHECKING:
     )
     from domain_kernel.discovery.application.requests.extraction_request import ExtractionRequest
     from domain_kernel.discovery.application.requests.inference_input import InferenceInput
-    from domain_kernel.discovery.application.services.reader_recorder import ReaderRecorder
     from domain_kernel.discovery.application.state.worker import _Worker
     from domain_kernel.discovery.domain.snapshots.extraction_intent import ExtractionIntent
     from domain_kernel.discovery.domain.value_objects.proposal_scope import ProposalScope
     from domain_kernel.discovery.domain.value_objects.proposal_submission import ProposalSubmission
+    from domain_kernel.maintenance.contracts import RestoredHold
     from tests.support.persistence.database_backend import DatabaseBackend
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
@@ -660,6 +665,16 @@ async def test_custom_reader_declaration_alone_never_reinvokes(
         assert state.status is dk.RunStatus.FAILED
         (pending,) = history.outstanding_steps
         assert pending.dispatch == "opaque"
+        (item,) = history.recovery
+        assert item.duplicate_risk is dk.DuplicateRisk.POSSIBLE
+        assert item.next_action is (
+            dk.RecoveryAction.CHECK_PREVIOUS_ATTEMPT
+            if reader.declares_safe
+            else dk.RecoveryAction.STOP_RUN
+        )
+        assert item.repeat_plan
+        assert item.repeat_plan.previous_attempt_id == reader.id.value
+        assert item.repeat_plan.planned_attempt_id != reader.id.value
         assert pending.invocation_id == reader.id
         assert not pending.attempt_ids
 
@@ -702,3 +717,51 @@ async def test_custom_report_belongs_to_one_sealed_issuance(tmp_path: Path, mode
         assert not entry.requests
     reopened = await _reopen(tmp_path)
     assert await reopened.get_discovery_history(run_id=state.id) == history
+
+
+@pytest.mark.parametrize("disposition", ["absent", "wrong", "stale", "unknown", "current"])
+async def test_restored_custom_entry_uses_host_reconciliation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, disposition: str
+) -> None:
+    custom = ReaderRecorder.custom
+    hold: RestoredHold | None = None
+
+    async def restore(_self: runs.SqlAlchemyDiscoveryRuns) -> RestoredHold | None:
+        return hold
+
+    async def select(self: ReaderRecorder, *, owner: ProposalService) -> None:
+        nonlocal hold
+        ledger = self.writer.ledger
+        match = restored(actor="reviewer", intent=ledger.intent, policy=ledger.profile.identity)
+        receipt = match.receipt
+        assert receipt
+        hold = {
+            "current": match,
+            "absent": replace(match, receipt=None),
+            "wrong": replace(match, origin="other"),
+            "stale": replace(match, version=match.version + 1),
+            "unknown": replace(
+                match,
+                receipt=replace(receipt, decision=replace(receipt.decision, unknown="unresolved")),
+            ),
+        }[disposition]
+        await custom(self, owner=owner)
+
+    monkeypatch.setattr(runs.SqlAlchemyDiscoveryRuns, "restoration", restore)
+    monkeypatch.setattr(ReaderRecorder, "custom", select)
+    with observe_transactions() as active:
+        scene = ReaderScenario(declaration=dk.ReinvocationSafety.SAFE, report=None, active=active)
+        model, state = await _connected(tmp_path, scenario=scene)
+    initial = len(scene.entries)
+    history = await model.get_discovery_history(run_id=state.id)
+    snapshot = await model.get_discovery_run(run_id=state.id)
+    assert not scene.provider.requests
+    assert len(scene.entries) == initial == int(disposition == "current")
+    if disposition == "current":
+        assert state.discovery_id
+        assert history.invocations[0].declares_safe
+    else:
+        assert not state.discovery_id
+        assert not history.invocations
+        assert snapshot.recovery[0].next_action is dk.RecoveryAction.STOP_RUN
+        assert "Restored" in snapshot.recovery[0].explanation

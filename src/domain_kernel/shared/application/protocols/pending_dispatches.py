@@ -21,6 +21,10 @@ class PendingDispatches(Protocol):
         """Return the public attempt ID of each surviving dispatch in the selected scope."""
         ...
 
+    async def replace_dispatch(self, *, attempt: Invocation, previous: str) -> None:
+        """Exchange an exact outstanding marker for its authorized successor atomically."""
+        ...
+
     async def resolve_dispatch(self, *, attempt: Invocation) -> None:
         """Clear only the exact attempt that acquired the marker."""
         ...

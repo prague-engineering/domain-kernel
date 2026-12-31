@@ -15,6 +15,7 @@ from domain_kernel import (
     StaleStateError,
 )
 from domain_kernel.discovery.application.services.execution_writer import ExecutionWriter
+from domain_kernel.discovery.application.services.request_recorder import RequestRecorder
 from domain_kernel.discovery.application.services.run_discovery_service import RunDiscoveryService
 from domain_kernel.shared.application.idempotency.lease_renewal import LeaseRenewal
 from tests.support.discovery.create_discovery_workspace import (
@@ -41,8 +42,13 @@ if TYPE_CHECKING:
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
 
+@pytest.mark.parametrize("before", [True, False])
 async def test_expired_discovery_worker_cannot_commit_after_takeover(
-    tmp_path: Path, database_backend: DatabaseBackend
+    tmp_path: Path,
+    database_backend: DatabaseBackend,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    before: bool,
 ) -> None:
     _, revision = await create_discovery_workspace(
         path=tmp_path, gateway=None, config=database_backend.config
@@ -50,10 +56,22 @@ async def test_expired_discovery_worker_cannot_commit_after_takeover(
     now = datetime.now(tz=UTC)
     started, finish = asyncio.Event(), asyncio.Event()
 
+    sends: list[str] = []
+    if before:
+        handoff = RequestRecorder.handoff
+
+        async def hold(self: RequestRecorder, *, request: ModelRequest) -> ModelRequest:
+            started.set()
+            _ = await finish.wait()
+            return await handoff(self, request=request)
+
+        monkeypatch.setattr(RequestRecorder, "handoff", hold)
+
     class SlowGateway:
         supports_schema_discovery: bool = True
 
         async def generate(self, *, request: ModelRequest) -> ModelResponse:
+            sends.append(request.request_id)
             started.set()
             _ = await finish.wait()
             return await V23Gateway().generate(request=request)
@@ -73,8 +91,8 @@ async def test_expired_discovery_worker_cannot_commit_after_takeover(
         # The injected clock determines lease expiry. Allow cold database setup before the gate.
         _ = await asyncio.wait_for(started.wait(), timeout=60)
         (interrupted,) = (await worker_model.list_discovery_runs()).items
-        before = await worker_model.get_discovery_history(run_id=interrupted.id)
-        (original,) = before.invocations
+        observed = await worker_model.get_discovery_history(run_id=interrupted.id)
+        (original,) = observed.invocations
         (attempt,) = original.requests[0].attempts
         assert attempt.outcome == "possible"
         assert original.ended_at is None
@@ -95,6 +113,9 @@ async def test_expired_discovery_worker_cannot_commit_after_takeover(
         with pytest.raises(StaleStateError):
             _ = await asyncio.wait_for(stale, timeout=5)
         assert current.invocations == (original,)
+        assert len(sends) == int(not before)
+        assert current.limits
+        assert current.limits["inference.max_calls_per_run"].used == 1
         assert not provider.requests
         assert await reopened.get_discovery_history(run_id=interrupted.id) == current
         assert recovered.status is RunStatus.FAILED

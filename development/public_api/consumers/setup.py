@@ -31,7 +31,7 @@ def inspect_handling() -> None:
     policy = dk.DataRetentionPolicy.confidential().with_changes(evidence_excerpts=True)
     config = dk.ClientConfiguration(
         retention=policy,
-        inference=dk.InferencePolicy(offline=True, timeout_seconds=950.0),
+        inference=dk.InferencePolicy(offline=True, call_timeout_seconds=950.0),
     )
     client = dk.Client(actor="warehouse:owner", config=config)
     snapshot = assert_type(client.inspect_configuration(), dk.ConfigurationReport)

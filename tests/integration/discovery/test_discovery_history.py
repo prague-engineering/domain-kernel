@@ -204,7 +204,11 @@ async def test_history_diagnostics_and_journal_are_independently_authorized(
     (request,) = history.invocations[0].requests
     first, failure = request.attempts
     assert first.outcome == "invalid"
-    assert first.replay.available == retained
+    assert not first.replay.available
+    assert first.replay.response == ("removed" if retained else "omitted")
+    assert first.replay.request == ("available" if retained else "omitted")
+    assert first.diagnostic is not None
+    assert str(first.ceiling_bytes) in first.diagnostic
     assert failure.outcome == "failed"
     assert not failure.replay.available
     assert len(set(sent)) == 1
@@ -225,7 +229,8 @@ async def test_history_diagnostics_and_journal_are_independently_authorized(
             strict=True,
         )
     assert all((body is not None) == retained for body, _ in records)
-    assert (raw.encode() in (records[0][1] or b"")) == retained
+    assert records[0][1] is None
+    assert raw.encode() not in journal.read_bytes()
     assert records[1][1] is None
     private = workspace / "inference" / "receipt-key.sqlite3"
     assert private.stat().st_mode & 0o077 == 0
@@ -252,7 +257,10 @@ async def test_history_diagnostics_and_journal_are_independently_authorized(
     assert len(sent) == len(request.attempts)
 
 
-async def test_rejected_response_is_never_retained_even_with_capture(tmp_path: Path) -> None:
+@pytest.mark.parametrize("sidecar", [False, True])
+async def test_rejected_response_is_never_retained_even_with_capture(
+    tmp_path: Path, *, sidecar: bool
+) -> None:
     marker = "benign-rejected-body"
     limit = 512 * 1024
     attempts: list[str] = []
@@ -263,7 +271,10 @@ async def test_rejected_response_is_never_retained_even_with_capture(tmp_path: P
         async def generate(self, *, request: dk.ModelRequest) -> dk.ModelResponse:
             attempts.append(request.request_id)
             return dk.ModelResponse(
-                output_json=marker.ljust(limit + 1, "x"), model_id="normal", output_tokens=1
+                output_json=marker if sidecar else marker.ljust(limit + 1, "x"),
+                discovery_coverage_json="x" * (limit + 1 - len(marker)) if sidecar else None,
+                model_id="normal",
+                output_tokens=1,
             )
 
     journal = tmp_path / "private" / "replay.sqlite3"
@@ -450,7 +461,8 @@ async def test_cached_failure_is_a_local_read_not_a_second_dispatch(
     (request,) = original.invocations[0].requests
     (send,) = request.attempts
     assert send.outcome == outcome
-    assert send.replay.available == (outcome == "truncated")
+    assert not send.replay.available
+    assert send.replay.response == "omitted"
     project = await dk.Client(actor="editor", config=config).get_project(name="recruitment")
     reopened = await project.get_model(name="locators")
     _ = await reopened.resume_discovery(run_id=result.id)

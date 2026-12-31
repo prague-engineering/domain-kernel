@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
+from domain_kernel.discovery.application.errors.dispatch_denied_error import DispatchDeniedError
 from domain_kernel.discovery.application.errors.dispatch_uncertain_error import (
     DispatchUncertainError,
 )
+from domain_kernel.discovery.application.policies.dispatch_policy import DispatchPolicy
+from domain_kernel.discovery.application.policies.recovery_policy import RecoveryPolicy
 from domain_kernel.discovery.application.protocols.discovery_transaction import DiscoveryTransaction
 from domain_kernel.discovery.application.services.admission_service import AdmissionService
+from domain_kernel.discovery.application.services.execution_authority import ExecutionAuthority
 from domain_kernel.shared.application.idempotency.dispatch_identity import dispatch_identity
 from domain_kernel.shared.application.protocols.lease_inspection import LeaseInspection
 from domain_kernel.shared.application.protocols.pending_dispatches import PendingDispatches
@@ -18,6 +23,7 @@ from domain_kernel.shared.application.protocols.pending_dispatches import Pendin
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
 
+    from domain_kernel.discovery.application.guidance_access import GuidanceAccess
     from domain_kernel.discovery.application.protocols.extraction_transaction import (
         ExtractionTransaction,
     )
@@ -28,6 +34,7 @@ if TYPE_CHECKING:
     from domain_kernel.discovery.domain.value_objects.execution_ledger import ExecutionLedger
     from domain_kernel.discovery.domain.value_objects.execution_profile import ExecutionProfile
     from domain_kernel.discovery.domain.value_objects.invocation_record import InvocationRecord
+    from domain_kernel.discovery.domain.value_objects.recovery_receipt import RecoveryReceipt
     from domain_kernel.shared.application.idempotency.invocation import Invocation
     from domain_kernel.shared.application.protocols.unit_of_work_factory import UnitOfWorkFactory
 
@@ -41,6 +48,7 @@ class ExecutionWriter:
     resources: UnitOfWorkFactory[ExtractionTransaction]
     key: ExecutionKey
     profile: ExecutionProfile
+    guidance: GuidanceAccess
 
     @property
     def ledger(self) -> ExecutionLedger:
@@ -64,12 +72,96 @@ class ExecutionWriter:
         """Identify this grant without exporting either live lease."""
         return self.key.fingerprint("lease", (self.owner.lease.token, self.extraction.lease.token))
 
+    async def begin_stage(self, *, name: str) -> None:
+        """Checkpoint a stage before it can consume time preparing evidence or retrying."""
+        ledger = self.ledger
+        limits = DispatchPolicy.limits(ledger)
+        budget = ledger.budget
+        key = self.extraction.invocation.idempotency_key
+        if budget is None:
+            raise AdmissionService.refusal()
+        if any(
+            f"{row.key}/{DispatchPolicy.stage_name(req)}"
+            not in {stage.name for stage in budget.stages}
+            for row in ledger.invocations
+            for req in row.header.requests
+        ):
+            raise DispatchDeniedError(
+                message="Stage time unavailable. Start fresh authorized linked work."
+            )
+        if budget.begin(key=key, name=name, limits=limits) is budget:
+            return
+        run = self.owner.run
+        async with self._fenced(resolving=None) as tx:
+            current = self.owner.clock.observe(ledger, advance=True)
+            if current.budget is None:
+                raise AdmissionService.refusal()
+            updated = replace(
+                run,
+                snapshot=replace(run.snapshot, version=run.snapshot.version + 1),
+                ledger=replace(
+                    current, budget=current.budget.begin(key=key, name=name, limits=limits)
+                ),
+            )
+            await tx.discovery_runs.save(run=updated, expected_version=run.snapshot.version)
+        self.owner.run = updated
+
+    async def check_entry(self, *, custom: bool = False) -> None:
+        """Recheck current grants and restored-work authority just before external entry."""
+        if custom:
+            self.guidance.require_processing(self.owner.run.snapshot.id.value)
+        async with self._fenced(resolving=None) as tx:
+            await self._restored(tx=tx, custom=custom)
+        if custom:
+            self.owner.clock.require_run(self.owner.run)
+        task = asyncio.current_task()
+        if task is not None and task.cancelling():
+            raise asyncio.CancelledError
+
+    async def _restored(self, *, tx: DiscoveryTransaction, custom: bool = False) -> None:
+        """Require both the live grant and applicable restoration clearance."""
+        ExecutionAuthority.require_current(self.owner.run)
+        hold = await tx.discovery_runs.restoration()
+        if hold is None:
+            return
+        if not RecoveryPolicy.cleared(run=self.owner.run, hold=hold, custom=custom):
+            raise DispatchDeniedError(
+                message="Resolve the restored workspace hold for this exact run and authority."
+            )
+
+    async def _charge(
+        self, *, tx: DiscoveryTransaction, pending: Invocation, ledger: ExecutionLedger
+    ) -> ExecutionLedger:
+        """Serialize marker replacement and grant consumption with the reservation."""
+        await self._restored(tx=tx)
+        request = next(
+            item for item in self.current.header.requests if item.id == pending.idempotency_key
+        )
+        _ = DispatchPolicy.timeout(
+            ledger=ledger, stage=f"{self.current.key}/{DispatchPolicy.stage_name(request)}"
+        )
+        charged = DispatchPolicy.reserve(
+            ledger=ledger,
+            request=request,
+            planned_id=dispatch_identity(request_key=request.id, marker=pending.request_hash.value),
+        )
+        if not isinstance(tx.operations, PendingDispatches):
+            raise AdmissionService.refusal()
+        if request.attempts and request.attempts[-1].uncertain:
+            await tx.operations.replace_dispatch(attempt=pending, previous=request.attempts[-1].id)
+        elif not await tx.operations.reserve_dispatch(attempt=pending):
+            raise DispatchUncertainError(
+                message="A provider attempt is unresolved. Reconcile it before retrying."
+            )
+        return charged
+
     async def save(
         self,
         *,
         record: InvocationRecord,
         pending: Invocation | None = None,
         resolving: Invocation | None = None,
+        verified: RecoveryReceipt | None = None,
     ) -> None:
         """Commit a checkpoint and its dispatch transition under both operation fences."""
         run = self.owner.run
@@ -85,8 +177,12 @@ class ExecutionWriter:
             rows = rows[:-1]
         updated = run
         try:
-            async with self._fenced(pending=pending, resolving=resolving) as tx:
+            async with self._fenced(resolving=resolving) as tx:
+                ledger = self.owner.clock.observe(ledger, advance=True)
+                if verified is not None:
+                    ledger = ledger.consume(verified)
                 if pending is not None:
+                    ledger = await self._charge(tx=tx, pending=pending, ledger=ledger)
                     record = self._bind_grant(record=record, pending=pending)
                 updated = replace(
                     run,
@@ -101,7 +197,9 @@ class ExecutionWriter:
             # transaction before any failure checkpoint and stop this call in either case.
             await self._reconcile(proposed=updated)
             # A rejected duplicate has an existing unresolved marker, not a lost COMMIT.
-            if not isinstance(error, Exception) or isinstance(error, DispatchUncertainError):
+            if not isinstance(error, Exception) or isinstance(
+                error, (DispatchUncertainError, DispatchDeniedError)
+            ):
                 raise
             transition = "resolution" if resolving is not None else "reservation"
             raise DispatchUncertainError(
@@ -131,7 +229,7 @@ class ExecutionWriter:
 
     @asynccontextmanager
     async def _fenced(
-        self, *, pending: Invocation | None, resolving: Invocation | None
+        self, *, resolving: Invocation | None
     ) -> AsyncGenerator[DiscoveryTransaction]:
         """Reserve or resolve inside both fences. Keep adapter calls outside the transaction."""
         async with self.resources() as transaction, transaction.begin():
@@ -140,13 +238,6 @@ class ExecutionWriter:
                 invocation=self.extraction.invocation, lease=self.extraction.lease, lock=True
             ):
                 raise AdmissionService.refusal()
-            if pending is not None and (
-                not isinstance(tx.operations, PendingDispatches)
-                or not await tx.operations.reserve_dispatch(attempt=pending)
-            ):
-                raise DispatchUncertainError(
-                    message="A provider attempt is unresolved. Reconcile it before retrying."
-                )
             yield tx
             if resolving is not None:
                 if not isinstance(tx.operations, PendingDispatches):

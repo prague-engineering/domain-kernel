@@ -73,7 +73,7 @@ def configured_client(
             readers=[FilesystemReader(name="inputs", root=originals.resolve())],
             retention=Retention(extracted_text=True).with_changes(model_responses=True),
             inference=InferencePolicy(
-                timeout_seconds=1200.0,
+                run_timeout_seconds=1200.0,
                 max_input_bytes=8_000_000,
             ),
             model_gateway=graph,

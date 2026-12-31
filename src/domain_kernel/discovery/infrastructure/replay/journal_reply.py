@@ -37,7 +37,14 @@ class JournalReply:
     @staticmethod
     def digest(*, key: ExecutionKey, entry: str, payload: bytes) -> str:
         """A valid body from a different request cannot authorize this one."""
-        return key.fingerprint("response-entry", (entry, key.body("journal-response", payload)))
+        return JournalReply.binding(
+            key=key, entry=entry, response=key.body("journal-response", payload)
+        )
+
+    @staticmethod
+    def binding(*, key: ExecutionKey, entry: str, response: str) -> str:
+        """Compare a saved receipt without reading the body back into memory."""
+        return key.fingerprint("response-entry", (entry, response))
 
     @classmethod
     def checked(
@@ -81,5 +88,7 @@ class JournalReply:
         if isinstance(stored, TruncatedResponse):
             raise TruncatedResponseError(response=stored)
         if isinstance(stored, _TimedOutResponse):
-            raise InferenceTimeoutError(timeout_seconds=stored.timeout_seconds)
+            raise InferenceTimeoutError(
+                timeout_seconds=stored.timeout_seconds, setting=stored.setting
+            )
         return stored

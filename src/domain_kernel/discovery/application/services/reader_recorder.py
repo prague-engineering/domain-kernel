@@ -9,10 +9,13 @@ from time import monotonic
 from typing import TYPE_CHECKING, Literal
 
 from domain_kernel.discovery.application.policies.attempt_policy import AttemptPolicy
+from domain_kernel.discovery.application.policies.dispatch_policy import DispatchPolicy
 from domain_kernel.discovery.application.policies.logical_request_policy import LogicalRequestPolicy
+from domain_kernel.discovery.application.policies.recovery_policy import RecoveryPolicy
 from domain_kernel.discovery.application.services.admission_service import AdmissionService
 from domain_kernel.discovery.application.services.request_recorder import RequestRecorder
 from domain_kernel.discovery.application.services.submission_service import SubmissionService
+from domain_kernel.discovery.domain.enums.recovery_disposition import RecoveryDisposition
 from domain_kernel.discovery.domain.identifiers.strategy_invocation_id import StrategyInvocationId
 from domain_kernel.discovery.domain.value_objects.invocation_record import InvocationRecord
 from domain_kernel.discovery.domain.value_objects.reader_invocation import ReaderInvocation
@@ -28,6 +31,7 @@ if TYPE_CHECKING:
     from domain_kernel.discovery.application.services.proposal_service import ProposalService
     from domain_kernel.discovery.domain.snapshots.extraction_intent import ExtractionIntent
     from domain_kernel.discovery.domain.value_objects.proposal_submission import ProposalSubmission
+    from domain_kernel.discovery.domain.value_objects.recovery_receipt import RecoveryReceipt
     from domain_kernel.discovery.domain.value_objects.reported_usage import ReportedUsage
 
 
@@ -56,13 +60,14 @@ class ReaderRecorder:
             if (
                 record.header.boundary != "compact"
                 or record.header.policy != writer.profile.identity
-                or len(issued) != len(record.issued)
-                or any(
-                    replace(item, witness_id=old.witness_id, capture_id=old.capture_id) != old
-                    for item, old in zip(issued, record.issued, strict=True)
+                or issued != record.issued
+                or record.header.issuance
+                != writer.key.fingerprint(
+                    "issuance", RecordCodec.to_value(value=(record.header.id, issued))
                 )
             ):
                 raise AdmissionService.refusal()
+            _ = DispatchPolicy.limits(writer.ledger)
             writer.extraction.issued = record.issued
             # Only attempts already present on entry belong to a prior execution.
             # Renewing either live lease rotates its token without restarting the reader.
@@ -103,9 +108,41 @@ class ReaderRecorder:
             )
         )
 
+    def _custom_grant(self, *, owner: ProposalService) -> RecoveryReceipt | None:
+        """Check both declarations, the exact new invocation and one independent decision."""
+        ledger = self.writer.ledger
+        for row in reversed(ledger.invocations):
+            prior = row.header
+            if prior.boundary != "custom" or prior.outcome == "returned":
+                continue
+            receipt = ledger.decision(previous=prior.id.value)
+            if receipt and receipt.consumed:
+                continue
+            plan = RecoveryPolicy.custom_plan(
+                run=self.writer.owner.run, reader=prior, ledger=ledger
+            )
+            if (
+                not prior.declares_safe
+                or owner.scope.descriptor != prior.descriptor
+                or prior.policy != self.writer.profile.identity
+                or owner.scope.manifest.invocation_id.value != plan.planned_attempt_id
+                or receipt is None
+                or receipt.disposition
+                not in (
+                    RecoveryDisposition.ACCEPT_DUPLICATE_RISK,
+                    RecoveryDisposition.VERIFIED_NO_EFFECT,
+                )
+                or replace(receipt.plan, version=plan.version) != plan
+            ):
+                raise AdmissionService.refusal()
+            self.writer.guidance.require_processing(prior.id.value)
+            return receipt
+        return None
+
     async def custom(self, *, owner: ProposalService) -> None:
         """Observe the selected descriptor before granting control to independent code."""
         writer = self.writer
+        await writer.check_entry(custom=True)
         scope = owner.scope
         manifest = scope.manifest
         descriptor = scope.descriptor
@@ -121,6 +158,7 @@ class ReaderRecorder:
         rows = writer.ledger.invocations
         self.started = monotonic()
         await writer.save(
+            verified=self._custom_grant(owner=owner),
             record=InvocationRecord(
                 key=writer.extraction.invocation.idempotency_key,
                 issued=(),
@@ -149,8 +187,10 @@ class ReaderRecorder:
                     ),
                     started_at=datetime.now(UTC),
                 ),
-            )
+            ),
         )
+
+        await writer.check_entry(custom=True)
 
     async def returned(self, *, submission: ProposalSubmission) -> None:
         """Bind one validated SDK return without copying its self-report to requests."""
@@ -228,4 +268,7 @@ class ReaderRecorder:
     async def validated(self, *, valid: bool) -> None:
         """Finish the latest call after the stage contract has been checked."""
         if self.stage is not None:
+            if not valid and (captures := self.stage.rejected_captures()):
+                await self.writer.check_entry()
+                await self.access.discard_rejected(key=self.writer.key, captures=captures)
             await self.stage.validated(valid=valid)

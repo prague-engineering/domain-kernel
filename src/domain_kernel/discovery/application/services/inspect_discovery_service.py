@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from typing import TYPE_CHECKING, final, override
 
 from domain_kernel.discovery.application.dispatch_evidence import DispatchEvidence
 from domain_kernel.discovery.application.policies.discovery_history_policy import (
     DiscoveryHistoryPolicy,
 )
+from domain_kernel.discovery.application.policies.recovery_policy import RecoveryPolicy
 from domain_kernel.discovery.application.protocols.extraction_transaction import (
     ExtractionTransaction,
 )
@@ -73,12 +75,13 @@ class InspectDiscoveryService(InspectDiscovery):
             value=run_id, expected=DiscoveryRunId, field="Discovery run ID"
         )
 
-        async with self._transaction() as transaction:
-            result = (
-                await transaction.discovery_runs.get(scope=self._scope, run_id=run_id)
-            ).snapshot
-        self._guidance.require_read(prompt=result.prompt, run_id=result.id)
-        return result
+        result, history = await self._read(run_id=run_id)
+        return replace(
+            result,
+            limits=history.limits,
+            recovery=history.recovery,
+            recovery_decisions=history.recovery_decisions,
+        )
 
     @override
     async def history(self, *, run_id: DiscoveryRunId) -> DiscoveryHistory:
@@ -86,10 +89,15 @@ class InspectDiscoveryService(InspectDiscovery):
         RuntimeTypeValidation.require_exact(
             value=run_id, expected=DiscoveryRunId, field="Discovery run ID"
         )
+        return (await self._read(run_id=run_id))[1]
+
+    async def _read(self, *, run_id: DiscoveryRunId) -> tuple[DiscoveryResult, DiscoveryHistory]:
+        """Project recovery from the same authorized snapshot as the run result."""
         deferred: set[DiscoveryDraftId] = set()
         checks = {}
         async with self._transaction() as transaction:
             run = await transaction.discovery_runs.get(scope=self._scope, run_id=run_id)
+            hold = await transaction.discovery_runs.restoration()
             unmatched = await DispatchEvidence.unmatched(transaction=transaction, run=run)
             if run.ledger and isinstance(transaction, ExtractionTransaction):
                 for task in run.tasks:
@@ -109,19 +117,25 @@ class InspectDiscoveryService(InspectDiscovery):
                         identifier=current, scope=self._scope
                     )
                     checks = DiscoveryHistoryPolicy.checks(result)
+        self._guidance.require_read(prompt=run.snapshot.prompt, run_id=run_id)
         availability = {}
         if run.ledger and self._captures:
             availability = await self._captures.availability(
                 version=run.ledger.key_version,
                 captures=tuple(c for item in run.ledger.invocations for c in item.captures),
             )
-        return DiscoveryHistoryPolicy.project(
+        history = DiscoveryHistoryPolicy.project(
             run=run,
             availability=availability,
             deferred=frozenset(deferred),
             checks=checks,
             unmatched=unmatched,
         )
+        authorized = self._guidance.may_process(run_id.value)
+        held = hold is not None and not RecoveryPolicy.cleared(run=run, hold=hold)
+        return run.snapshot, RecoveryPolicy(
+            run=run, history=history, held=held, authorized=authorized
+        ).project()
 
     @override
     async def bindings(

@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from domain_kernel.discovery.application.state.execution_clock import ExecutionClock
+
 if TYPE_CHECKING:
+    from domain_kernel.discovery.application.commands.verified_response import VerifiedResponse
     from domain_kernel.discovery.domain.snapshots.discovery_run import DiscoveryRun
     from domain_kernel.discovery.domain.types.progress_callback import ProgressCallback
     from domain_kernel.shared.application.idempotency.invocation import Invocation
@@ -22,3 +25,5 @@ class _Worker:
     lease: Lease
     run: DiscoveryRun
     progress: ProgressCallback | None
+    verified_response: VerifiedResponse | None = None
+    clock: ExecutionClock = field(default_factory=ExecutionClock)

@@ -35,8 +35,8 @@ def wire(value: object) -> Value:
     """Independently project the public values used by the controlled statement corpus."""
     if isinstance(value, StrEnum):
         return {"enum": type(value).__name__, "value": value.value}
-    if value is None or isinstance(value, (str, int)):
-        return value
+    if value is None or isinstance(value, (str, int, float)):
+        return {"float": value.hex()} if isinstance(value, float) else value
     if isinstance(value, datetime):
         return {"time": value.isoformat()}
     if isinstance(value, date):

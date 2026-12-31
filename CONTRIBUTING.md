@@ -176,8 +176,9 @@ Verify changed SDK behaviour through its public entry points wherever applicable
 
 Distinguish deterministic fixture-based verification from live provider evidence. Passing a test against controlled model responses does not establish the quality of live discovery.
 
-CI runs eight [SDK test groups](development/sdk_checks.py) on each Python version.
-Four groups cover discovery. The others cover review, workspace and reconciliation,
+CI runs nine [SDK test groups](development/sdk_checks.py) on each Python version.
+Five groups cover discovery. The `execution` group runs the attempt recovery and
+execution limit tests. The others cover review, workspace and reconciliation,
 other integration tests, and the complete pre-commit unit selection. Local hooks still
 run the unit suite. CI runs that selection once with coverage while the locked package
 jobs run the remaining Python hooks and verify distributions.

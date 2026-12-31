@@ -27,8 +27,14 @@ class Release:
 
     handoff: PreparedHandoff
     access: InferenceAccess
+    output_bytes: int | None = None
     released: bool = False
     connected: bool = False
+
+    @property
+    def maximum_response_bytes(self) -> int:
+        """Honor the effective request policy even when the SDK controls no journal."""
+        return self.output_bytes or self.access.policy.max_output_bytes
 
     @property
     def recorder(self) -> RequestRecorder | None:
@@ -71,10 +77,12 @@ class Release:
             self.access.authorize(
                 destination=self.handoff.destination, content=self.handoff.content
             )
+            if self.recorder is not None:
+                _ = await self.recorder.release()
             self.released = True
 
     async def post(
-        self, *, api_key: str, timeout_seconds: float, request_id: str
+        self, *, api_key: str, timeout_seconds: float | None, request_id: str
     ) -> tuple[object, str | None]:
         """Create a fresh, proxy-free connection and release exactly the approved bytes."""
         self.access.authorize(destination=self.handoff.destination, content=self.handoff.content)

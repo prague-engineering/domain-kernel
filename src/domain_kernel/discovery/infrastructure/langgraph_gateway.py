@@ -130,9 +130,12 @@ class LangGraphDiscoveryGateway(LangGraphConfiguration, ModelGateway):
             request=replace(
                 request,
                 timeout_seconds=min(
-                    request.timeout_seconds,
-                    self.stage_timeout_seconds
-                    or SchemaDiscoveryPolicy.DISCOVERY_STAGE_TIMEOUT_SECONDS,
+                    (
+                        t
+                        for t in (request.timeout_seconds, self.stage_timeout_seconds)
+                        if t is not None
+                    ),
+                    default=None,
                 ),
             )
         )

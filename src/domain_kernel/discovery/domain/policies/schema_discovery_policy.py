@@ -16,11 +16,10 @@ class SchemaDiscoveryPolicy:
 
     @classmethod
     def consolidation_limits(
-        cls, *, explicit: frozenset[str], timeout: float, output: int, proposals: int
-    ) -> tuple[float, int, int]:
+        cls, *, explicit: frozenset[str], output: int, proposals: int
+    ) -> tuple[int, int]:
         """Resolve only defaults that differ from standalone extraction."""
         return (
-            timeout if "timeout_seconds" in explicit else cls.DISCOVERY_TIMEOUT_SECONDS,
             output if "max_output_bytes" in explicit else cls.DISCOVERY_MAX_OUTPUT_BYTES,
             proposals if "max_proposals" in explicit else cls.DISCOVERY_MAX_PROPOSALS,
         )

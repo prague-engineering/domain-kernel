@@ -34,11 +34,17 @@ def _settings(
     for name in type(group).model_fields:
         value: object = values.get(name)
         parser_clock = prefix == "processing" and name == "parse_timeout_seconds"
-        if (
-            type(value) is not int
-            and type(value) is not float
-            and not (parser_clock and value is None)
-        ):
+        nullable = parser_clock or (
+            prefix == "inference"
+            and name
+            in {
+                "call_timeout_seconds",
+                "stage_timeout_seconds",
+                "run_timeout_seconds",
+                "max_calls_per_run",
+            }
+        )
+        if type(value) is not int and type(value) is not float and not (nullable and value is None):
             continue
         path = f"{prefix}.{name}"
         constraints = (
@@ -49,10 +55,17 @@ def _settings(
             ),
         )
         operation = "ingest_document" if parser_clock else "ingest_sources"
-        if prefix == "inference":
+        if prefix == "inference" and name in {
+            "stage_timeout_seconds",
+            "run_timeout_seconds",
+            "max_calls_per_run",
+            "max_concurrent_calls",
+        }:
+            operation = "discover"
+        elif prefix == "inference":
             operation = "extract_proposals"
             constraints += (_HOST,)
-            if name == "timeout_seconds":
+            if name == "call_timeout_seconds":
                 constraints += tuple(
                     c
                     for entry in gateway_limits
@@ -96,41 +109,45 @@ def configuration_limits(
     ]
     policy = config.inference
     explicit = frozenset(policy.model_fields_set)
-    budget, output, proposals = SchemaDiscoveryPolicy.consolidation_limits(
-        explicit=explicit,
-        timeout=policy.timeout_seconds,
-        output=policy.max_output_bytes,
-        proposals=policy.max_proposals,
+    output, proposals = SchemaDiscoveryPolicy.consolidation_limits(
+        explicit=explicit, output=policy.max_output_bytes, proposals=policy.max_proposals
     )
-    for name, setting, value in (
-        ("consolidation_timeout", "timeout_seconds", budget),
-        ("max_output_bytes", "max_output_bytes", output),
-        ("max_proposals", "max_proposals", proposals),
-        ("max_attempts", "max_attempts", SchemaDiscoveryPolicy.DISCOVERY_STAGE_ATTEMPTS),
+    report = LimitReport(records=tuple(records))
+    for name, value, gateway_path in (
+        ("max_output_bytes", output, None),
+        ("max_request_bytes", policy.max_request_bytes, "gateway.max_request_bytes"),
+        ("max_output_tokens", policy.max_output_tokens, "gateway.max_output_tokens"),
+        ("max_proposals", proposals, None),
+        (
+            "max_attempts",
+            policy.max_attempts
+            if "max_attempts" in explicit
+            else SchemaDiscoveryPolicy.DISCOVERY_STAGE_ATTEMPTS,
+            "gateway.stage_max_attempts",
+        ),
     ):
-        original = next(item for item in records if item.path == f"inference.{setting}")
+        original = report[f"inference.{name}"]
         path = f"discovery.{name}"
-        constraints = (LimitConstraint(path=path, value=value),)
-        if name == "max_attempts":
-            if setting in explicit:
-                constraints += original.constraints[:1]
-            constraints += tuple(
+        constraints = (
+            LimitConstraint(path=path, value=value),
+            *(
                 c
                 for entry in gateway_limits
-                if entry.path == "gateway.stage_max_attempts"
+                if entry.path == gateway_path
                 for c in entry.constraints
-            )
+            ),
+        )
         records.append(
             LimitRecord(
                 path=path,
                 operation="discover",
                 unit=original.unit,
-                configured=original.configured,
+                configured=value,
                 origin=original.origin,
                 constraints=constraints,
             )
         )
-    clock = next(item for item in records if item.path == "inference.timeout_seconds")
+    clock = report.call_timeout
     records.append(
         LimitRecord(
             path="discovery.call_timeout",
@@ -139,15 +156,9 @@ def configuration_limits(
             configured=clock.configured,
             origin=clock.origin,
             constraints=(
-                LimitConstraint(
-                    path="discovery.remaining_consolidation",
-                    value=budget,
-                    state=LimitState.UPPER_BOUND,
-                ),
-                LimitConstraint(
-                    path="discovery.handoff",
-                    value=SchemaDiscoveryPolicy.DISCOVERY_STAGE_TIMEOUT_SECONDS,
-                ),
+                clock.constraints[0],
+                report.stage_timeout.constraints[0],
+                report.run_timeout.constraints[0],
                 *(
                     c
                     for entry in gateway_limits
@@ -157,16 +168,5 @@ def configuration_limits(
                 _HOST,
             ),
         )
-    )
-    records.extend(
-        LimitRecord(
-            path=path,
-            operation="discover",
-            unit="seconds",
-            configured=None,
-            origin=LimitOrigin.DEFAULT,
-            constraints=(LimitConstraint(path=path, value=None, state=LimitState.INAPPLICABLE),),
-        )
-        for path in ("discovery.stage_timeout", "discovery.run_timeout")
     )
     return LimitReport(records=tuple(records))

@@ -10,6 +10,7 @@ from domain_kernel.data_handling import DataAction, DataCategory
 from domain_kernel.discovery.application.errors.replay_unavailable_error import (
     ReplayUnavailableError,
 )
+from domain_kernel.discovery.application.results.model_response import ModelResponse
 from domain_kernel.discovery.domain.value_objects.replay_availability import ReplayAvailability
 from domain_kernel.discovery.infrastructure.replay.journal_reply import JournalReply
 from domain_kernel.discovery.infrastructure.replay.private_database import PrivateDatabase
@@ -63,30 +64,31 @@ def _check(
     if row is None or row[0] is None:
         return "removed"
     payload = row[0]
-    intact = (
-        _intact_reply(
+    return (
+        _reply_status(
             key=key, entry=capture.entry, payload=payload, digest=row[1], expected=expected
         )
         if reply
-        else key.body("journal-request", payload) == expected
+        else "available"
+        if key.body("journal-request", payload) == expected
+        else "unknown"
     )
-    return "available" if intact else "unknown"
 
 
-def _intact_reply(
+def _reply_status(
     *, key: ExecutionKey, entry: str, payload: bytes, digest: str | None, expected: str
-) -> bool:
+) -> _Status:
     """Require the same integrity and metadata checks as an actual response read."""
     if (
         JournalReply.digest(key=key, entry=entry, payload=payload) != digest
         or key.body("journal-response", payload) != expected
     ):
-        return False
+        return "unknown"
     try:
-        _ = JournalReply.checked(payload=payload, coordinated=True)
+        stored = JournalReply.checked(payload=payload, coordinated=True)
     except ReplayUnavailableError:
-        return False
-    return True
+        return "unknown"
+    return "available" if isinstance(stored, ModelResponse) else "omitted"
 
 
 def availability(

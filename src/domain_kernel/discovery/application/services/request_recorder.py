@@ -2,20 +2,29 @@
 
 from __future__ import annotations
 
+import json
+import logging
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from time import monotonic
 from typing import TYPE_CHECKING, Literal
 
+from domain_kernel.discovery.application.errors.dispatch_denied_error import DispatchDeniedError
 from domain_kernel.discovery.application.errors.dispatch_uncertain_error import (
     DispatchUncertainError,
+)
+from domain_kernel.discovery.application.errors.inference_timeout_error import InferenceTimeoutError
+from domain_kernel.discovery.application.errors.replay_unavailable_error import (
+    ReplayUnavailableError,
 )
 from domain_kernel.discovery.application.errors.truncated_response_error import (
     TruncatedResponseError,
 )
 from domain_kernel.discovery.application.policies.attempt_policy import AttemptPolicy
+from domain_kernel.discovery.application.policies.dispatch_policy import DispatchPolicy
 from domain_kernel.discovery.application.policies.logical_request_policy import LogicalRequestPolicy
+from domain_kernel.discovery.domain.enums.recovery_disposition import RecoveryDisposition
 from domain_kernel.discovery.domain.value_objects.capture_reference import CaptureReference
 from domain_kernel.discovery.domain.value_objects.dispatch_attempt import DispatchAttempt
 from domain_kernel.discovery.domain.value_objects.journal_read import JournalRead
@@ -25,6 +34,8 @@ from domain_kernel.shared.application.idempotency.dispatch_identity import dispa
 from domain_kernel.shared.application.idempotency.idempotency_conflict_error import (
     IdempotencyConflictError,
 )
+from domain_kernel.shared.domain.codecs.record_codec import RecordCodec
+from domain_kernel.shared.errors.stale_state_error import StaleStateError
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Generator
@@ -49,6 +60,11 @@ class RequestRecorder:
     stage_pass: str
     recovered_attempts: frozenset[str] | None
     fresh: bool
+    handed: bool = False
+    _timing: tuple[float | None, str | None] | None = None
+    _late: bool = False
+    _stage_key: str = ""
+    _request_bytes: int = 0
     _request_id: str | None = None
     _attempt_id: str | None = None
     _read: JournalRead | None = None
@@ -106,6 +122,140 @@ class RequestRecorder:
             content=content,
         )
 
+    async def begin(self, *, request: ModelRequest) -> None:
+        """Bind stage preparation to the same clock across retries and restarts."""
+        name = DispatchPolicy.stage_name(self._identity(request=request, content=None))
+        self._stage_key = f"{self.writer.current.key}/{name}"
+        await self.writer.begin_stage(name=name)
+
+    async def verified(self, *, request: ModelRequest) -> ModelResponse | None:
+        """Replay a host-verified result only against its original semantic request."""
+        frame = self._identity(request=request, content=None)
+        for saved in self.writer.current.header.requests:
+            if (
+                not saved.attempts
+                or replace(
+                    saved,
+                    id=frame.id,
+                    assembled=None,
+                    attempts=(),
+                    reservation_ids=(),
+                    journal_reads=(),
+                )
+                != frame
+            ):
+                continue
+            attempt = saved.attempts[-1]
+            choice = self.writer.ledger.decision(previous=attempt.id)
+            if choice is None or choice.disposition is not RecoveryDisposition.VERIFIED_RESPONSE:
+                continue
+            supplied = self.writer.owner.verified_response
+            if (
+                supplied is None
+                or choice.response_digest != supplied.digest
+                or replace(choice.plan, version=self.writer.owner.run.snapshot.version)
+                != DispatchPolicy.plan(run=self.writer.owner.run, request=saved)
+            ):
+                raise ReplayUnavailableError(
+                    message="Supply the previously verified reply for this request."
+                )
+            self.writer.guidance.require_processing(attempt.id)
+            supplied.verify(plan=choice.plan, ceiling=attempt.ceiling_bytes)
+            self._request_id = saved.id
+            self._read = JournalRead(
+                attempt_id=attempt.id, read_at=datetime.now(UTC), outcome="received"
+            )
+            updated = replace(
+                saved,
+                journal_reads=(*saved.journal_reads, self._read),
+                attempts=(*saved.attempts[:-1], replace(attempt, slot_active=False)),
+            )
+            await self.writer.save(record=self._record(updated), verified=choice)
+            return supplied.response
+        return None
+
+    def marker(self, *, default: Invocation) -> Invocation:
+        """Replace random allocation only for a valid previously planned repeat."""
+        grant = DispatchPolicy.grant(ledger=self.writer.ledger, request=self.logical)
+        if grant is None:
+            return default
+        return DispatchPolicy.planned(run=self.writer.owner.run, request=self.logical)
+
+    def timeout(self) -> tuple[float | None, str | None]:
+        """Resolve the live time bound without extending the last observed remainder."""
+        return DispatchPolicy.timeout(
+            ledger=self.writer.owner.clock.observe(self.writer.ledger), stage=self._stage_key
+        )
+
+    async def handoff(self, *, request: ModelRequest) -> ModelRequest:
+        """Check the committed marker, both current leases, stop signal and clocks."""
+        self.handed = False
+        attempt = self.attempt
+        if attempt is None:
+            raise IdempotencyConflictError
+        await self.writer.check_entry()
+        self._timing = self.timeout()
+        self._started = monotonic()
+        authorized = any(
+            item.consumed and item.plan.planned_attempt_id == attempt.id
+            for item in self.writer.ledger.decisions
+        )
+        return replace(
+            request,
+            timeout_seconds=self._timing[0],
+            request_id=attempt.id if authorized else request.request_id,
+        )
+
+    async def release(self) -> float | None:
+        """Recheck after the final host callback, right before irrevocable entry."""
+        await self.writer.check_entry()
+        timing = self.timeout()
+        if self._started is None or self._timing is None:
+            raise IdempotencyConflictError
+        original, setting = self._timing
+        if original is not None and monotonic() - self._started >= original:
+            raise DispatchDeniedError(
+                message=f"{setting} expired before dispatch. Start new authorized work."
+            )
+        self._timing = timing
+        self.handed = True
+        return timing[0]
+
+    def measure(self, *, request: ModelRequest, content: bytes | None) -> int:
+        """Measure wire bytes or the complete canonical structured adapter input."""
+        limits = DispatchPolicy.limits(self.writer.ledger)
+        if request.max_output_tokens is None or request.max_output_tokens > (
+            limits["discovery.max_output_tokens"].effective or 0
+        ):
+            raise DispatchDeniedError(
+                message="Request a finite output token count within the configured maximum."
+            )
+        if content is None:
+            fields = {
+                "instructions": request.instructions,
+                "schema": request.response_schema_json,
+                "context": request.context_json,
+                "inputs": RecordCodec.to_value(
+                    value=tuple((p.text, p.evidence, p.is_table) for p in request.inputs)
+                ),
+                "stage": request.provider_stage,
+                "profile": self.profile,
+                "output_tokens": request.max_output_tokens,
+                "provider_limit": request.use_provider_output_limit,
+                "continuation": request.discovery_continuation,
+                "pending": request.discovery_pending_concepts,
+                "pins": request.approved_concept_pins,
+                "aliases": request.approved_concept_aliases,
+            }
+            content = json.dumps(
+                fields, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+            ).encode()
+        if len(content) > (limits["discovery.max_request_bytes"].effective or 0):
+            raise DispatchDeniedError(
+                message="The complete request exceeds the configured input budget. Reduce its size."
+            )
+        return len(content)
+
     def correlated(self, *, request: ModelRequest) -> ModelRequest:
         """Expose a protected SDK frame correlation without an unkeyed input digest."""
         logical = self._identity(request=request, content=None)
@@ -113,6 +263,9 @@ class RequestRecorder:
 
     async def prepare(self, *, request: ModelRequest, content: bytes | None) -> None:
         """Commit a prepared operation independently of its first reservation."""
+        if not self._stage_key:
+            await self.begin(request=request)
+        self._request_bytes = self.measure(request=request, content=content)
         prepared = self._identity(request=request, content=content)
         logical = LogicalRequestPolicy.bind(
             owner=self.writer.current.header, prepared=prepared, expected_id=self._request_id
@@ -121,6 +274,8 @@ class RequestRecorder:
             await self.writer.save(record=self._record(logical))
         self._request_id = logical.id
         self._attempt_id = None
+        self._timing = None
+        self.handed = False
 
     def _trigger(
         self, logical: LogicalRequest
@@ -168,7 +323,16 @@ class RequestRecorder:
             key=self.writer.key, logical=logical, content=content
         )
         self._started = monotonic()
+        timeout, setting = self.timeout()
+        grant = DispatchPolicy.grant(ledger=self.writer.ledger, request=logical)
+        if grant is not None and client_request_id is not None:
+            client_request_id = grant.plan.planned_attempt_id
         attempt = DispatchAttempt(
+            request_bytes=self._request_bytes,
+            request_measurement="structured_json" if content is None else "encoded_body",
+            requested_tokens=request.max_output_tokens,
+            timeout_seconds=timeout,
+            controlling_timeout=setting,
             id=dispatch_identity(request_key=logical.id, marker=pending.request_hash.value),
             run_id=logical.run_id,
             invocation_id=logical.invocation_id,
@@ -191,7 +355,13 @@ class RequestRecorder:
             replace(
                 logical,
                 reservation_ids=(*logical.reservation_ids, attempt.id),
-                attempts=(*logical.attempts, attempt),
+                attempts=(
+                    *(
+                        replace(item, slot_active=False) if item.slot_active else item
+                        for item in logical.attempts
+                    ),
+                    attempt,
+                ),
             )
         )
         captures = tuple(replace(item, attempt_id=attempt.id) for item in self._journals)
@@ -224,7 +394,7 @@ class RequestRecorder:
             != dispatch_identity(request_key=logical.id, marker=pending.request_hash.value)
         ):
             raise IdempotencyConflictError
-        settled = replace(attempt, uncertain=False)
+        settled = replace(attempt, uncertain=False, slot_active=False)
         record = self._record(replace(logical, attempts=(*logical.attempts[:-1], settled)))
         try:
             await self.writer.save(record=record, resolving=pending)
@@ -244,14 +414,40 @@ class RequestRecorder:
         ):
             raise IdempotencyConflictError
         if finish and previous.ended_at is None:
+            if self._timing:
+                attempt = replace(
+                    attempt, timeout_seconds=self._timing[0], controlling_timeout=self._timing[1]
+                )
             attempt = replace(
-                attempt, ended_at=datetime.now(UTC), elapsed_seconds=monotonic() - self._started
+                attempt,
+                ended_at=datetime.now(UTC),
+                elapsed_seconds=monotonic() - self._started,
+                slot_active=attempt.slot_active and attempt.transport is not None,
+                cleanup="host_owned" if attempt.transport is None else "released",
+                handoff="not_sent"
+                if attempt.outcome == "denied"
+                else "observed"
+                if self.handed
+                else "unknown",
             )
         if attempt != previous:
             logical = self.logical
-            await self.writer.save(
-                record=self._record(replace(logical, attempts=(*logical.attempts[:-1], attempt)))
-            )
+            try:
+                await self.writer.save(
+                    record=self._record(
+                        replace(logical, attempts=(*logical.attempts[:-1], attempt))
+                    )
+                )
+            except StaleStateError:
+                if not self._late:
+                    self._late = True
+                    logging.getLogger(__name__).info(
+                        "Discarded late %s for attempt %s under generation %s.",
+                        attempt.outcome,
+                        attempt.id,
+                        attempt.lease_generation,
+                    )
+                raise
 
     async def received(self, *, response: ModelResponse) -> None:
         """Stop the SDK interval before downstream decoding and validation."""
@@ -275,7 +471,18 @@ class RequestRecorder:
             attempt = AttemptPolicy.received(
                 attempt=attempt, key=self.writer.key, response=error.response
             )
-        stopped = AttemptPolicy.failure(attempt=attempt, error=error)
+        stopped = replace(AttemptPolicy.failure(attempt=attempt, error=error), slot_active=False)
+        if isinstance(error, InferenceTimeoutError):
+            stopped = replace(stopped, diagnostic=str(error))
+        elif isinstance(error, DispatchDeniedError):
+            stopped = replace(stopped, diagnostic=str(error)[:256])
+        elif stopped.outcome == "timeout" and not stopped.diagnostic:
+            stopped = replace(stopped, diagnostic=str(InferenceTimeoutError(timeout_seconds=None)))
+        elif stopped.outcome in ("truncated", "invalid") and not stopped.diagnostic:
+            stopped = replace(
+                stopped,
+                diagnostic=f"Rejected response. Check the {stopped.ceiling_bytes} byte limit.",
+            )
         await self.observe(stopped, finish=True)
         if stopped.outcome == "denied" and attempt.outcome != "denied":
             # A delegate can retry a proven refusal before any enclosing journal returns.
@@ -286,16 +493,38 @@ class RequestRecorder:
     async def validated(self, *, valid: bool) -> None:
         """A reply becomes successful only after the actual stage validator accepts it."""
         attempt = self.attempt
-        if self._read is not None:
+        if (read := self._read) is not None:
             request = self.logical
-            if request.journal_reads[-1] != self._read:
+            original = next((item for item in request.attempts if item.id == read.attempt_id), None)
+            if original is None or request.journal_reads[-1:] != (read,):
                 raise IdempotencyConflictError
-            latest = replace(self._read, outcome="success" if valid else "invalid")
+            latest = replace(
+                read,
+                outcome="success" if valid else "invalid",
+                diagnostic=None if valid else AttemptPolicy.invalid_diagnostic(original),
+            )
             updated = replace(request, journal_reads=(*request.journal_reads[:-1], latest))
             await self.writer.save(record=self._record(updated))
             self._read = latest
         elif attempt is not None and attempt.outcome == "received":
-            await self.observe(replace(attempt, outcome="success" if valid else "invalid"))
+            await self.observe(
+                replace(attempt, outcome="success") if valid else AttemptPolicy.invalid(attempt)
+            )
+
+    def rejected_captures(self) -> tuple[CaptureReference, ...]:
+        """An interrupted reply can fail validation on first use after a restart."""
+        attempt = self.attempt
+        if self._read is not None and self._read.outcome == "received":
+            identifier = self._read.attempt_id
+        elif attempt is not None and attempt.outcome == "received":
+            identifier = attempt.id
+        else:
+            return ()
+        return tuple(
+            ref
+            for ref in self.writer.current.captures
+            if ref.attempt_id == identifier and ref.response is not None
+        )
 
     def journal(
         self, *, location: str, profile: str, fields: JsonValue, body: bytes | None
@@ -335,7 +564,18 @@ class RequestRecorder:
             for item in record.captures
             if item.journal == journal and item.identity == identity and item.attempt_id in rejected
         )
-        entry = key.fingerprint("model-response-v3", (identity, invalid))
+        repeats = tuple(
+            d.plan.planned_attempt_id
+            for d in self.writer.ledger.decisions
+            if d.disposition.value in ("accept_duplicate_risk", "verified_no_effect")
+            and any(
+                ref.identity == identity and ref.attempt_id == d.plan.previous_attempt_id
+                for ref in record.captures
+            )
+        )
+        entry = key.fingerprint(
+            "model-response-v3", (identity, invalid, repeats) if repeats else (identity, invalid)
+        )
         return CaptureReference(
             journal=journal,
             entry=entry,

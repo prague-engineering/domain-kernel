@@ -89,13 +89,20 @@ class Client:
             state_directory=self._settings.base_dir / ".domain-kernel" / "inference",
         )
         bound = None if gateway is None else bind_gateway(gateway=gateway, access=access)
+        self._configuration_report = configuration_report(
+            settings=self._settings,
+            runtime=self._source_runtime,
+            gateway=bound,
+            artifact_stores=tuple(self._artifact_destinations),
+        )
         self._extraction_settings = (
             None
             if bound is None
             else ExtractionSettings(
                 gateway=bound,
                 history=WorkspaceHistoryAccess(gateway=bound, access=access),
-                timeout_seconds=policy.timeout_seconds,
+                timeout_seconds=policy.call_timeout_seconds,
+                limits=self._configuration_report.limits,
                 max_attempts=policy.max_attempts,
                 max_input_bytes=policy.max_input_bytes,
                 max_output_bytes=policy.max_output_bytes,
@@ -105,15 +112,6 @@ class Client:
                 authority=self._integrations.data_authority,
                 explicit_limits=frozenset(policy.model_fields_set),
             )
-        )
-
-        self._configuration_report = configuration_report(
-            settings=self._settings,
-            runtime=self._source_runtime,
-            gateway=None
-            if self._extraction_settings is None
-            else self._extraction_settings.gateway,
-            artifact_stores=tuple(self._artifact_destinations),
         )
 
     @property
@@ -162,6 +160,7 @@ class Client:
             principal=self._principal,
             source_runtime=self._source_runtime,
             source_limits=self._source_runtime.source_limits,
+            inference_limits=self._configuration_report.limits,
             extraction_settings=self._extraction_settings,
             similarity_scorer=self._integrations.similarity_scorer,
             artifact_destinations=self._artifact_destinations,
@@ -179,6 +178,7 @@ class Client:
             principal=self._principal,
             source_runtime=self._source_runtime,
             source_limits=self._source_runtime.source_limits,
+            inference_limits=self._configuration_report.limits,
             extraction_settings=self._extraction_settings,
             similarity_scorer=self._integrations.similarity_scorer,
             artifact_destinations=self._artifact_destinations,

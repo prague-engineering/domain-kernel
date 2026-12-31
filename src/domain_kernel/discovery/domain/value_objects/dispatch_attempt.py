@@ -58,10 +58,21 @@ class DispatchAttempt:
     response_bytes: int | None = None
     size: Literal["exact", "at_least", "unknown"] = "unknown"
     measurement: Literal["output_utf8"] = "output_utf8"
+    received_bytes: int | None = None
+    received_complete: bool = False
     envelope: str | None = None
     envelope_bytes: int | None = None
     envelope_size: Literal["exact", "at_least", "unknown"] = "unknown"
     provider_transformation: None = None
+    request_bytes: int | None = None
+    request_measurement: Literal["encoded_body", "structured_json"] | None = None
+    requested_tokens: int | None = None
+    timeout_seconds: float | None = None
+    controlling_timeout: str | None = None
+    handoff: Literal["unknown", "not_sent", "observed"] = "unknown"
+    cleanup: Literal["unknown", "released", "host_owned"] = "unknown"
+    diagnostic: str | None = None
+    slot_active: bool = True
 
     def __post_init__(self) -> None:
         """Keep exact, partial and unobserved lengths and intervals disjoint."""

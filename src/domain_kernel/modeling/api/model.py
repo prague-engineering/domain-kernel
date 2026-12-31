@@ -31,6 +31,7 @@ from domain_kernel.discovery.domain.value_objects.interpretation_context import 
     InterpretationContext,
 )
 from domain_kernel.interchange import rdf_projector, require_disclosure
+from domain_kernel.limits import LimitReport
 from domain_kernel.modeling.application.compilation_ports import CompilationTransaction
 from domain_kernel.modeling.application.compiler import ModelCompiler
 from domain_kernel.modeling.application.dependencies import DependencyTransaction
@@ -106,11 +107,14 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Mapping, Sequence
 
     from domain_kernel.data_handling import DataAuthority
+    from domain_kernel.discovery.application.commands.recovery_decision import RecoveryDecision
+    from domain_kernel.discovery.application.commands.verified_response import VerifiedResponse
     from domain_kernel.discovery.application.protocols.extract_proposals import (
         ExtractProposals as Extraction,
     )
     from domain_kernel.discovery.application.protocols.inspect_discovery import InspectDiscovery
     from domain_kernel.discovery.application.protocols.run_discovery import RunDiscovery
+    from domain_kernel.discovery.application.state.worker import _Worker
     from domain_kernel.discovery.domain.identifiers.discovery_draft_id import DiscoveryDraftId
     from domain_kernel.discovery.domain.snapshots.discovery_draft import DiscoveryDraft
     from domain_kernel.discovery.domain.snapshots.discovery_result import DiscoveryResult
@@ -118,9 +122,11 @@ if TYPE_CHECKING:
     from domain_kernel.discovery.domain.value_objects.discovery_coverage import DiscoveryCoverage
     from domain_kernel.discovery.domain.value_objects.discovery_history import DiscoveryHistory
     from domain_kernel.discovery.domain.value_objects.held_relationship import HeldRelationship
+    from domain_kernel.discovery.domain.value_objects.recovery_receipt import RecoveryReceipt
     from domain_kernel.discovery.domain.value_objects.relationship_binding import (
         RelationshipBinding,
     )
+    from domain_kernel.discovery.domain.value_objects.repeat_plan import RepeatPlan
     from domain_kernel.discovery.domain.value_objects.schema_discovery_options import (
         SchemaDiscoveryOptions,
     )
@@ -176,6 +182,7 @@ class Model:
         artifact_destinations: Mapping[str, ExportDestination] | None = None,
         validator: CompositeModelValidator | None = None,
         extraction: Extraction | None = None,
+        inference_limits: LimitReport | None = None,
         data_authority: DataAuthority | None = None,
         similarity_scorer: SimilarityScorer | None = None,
     ) -> None:
@@ -183,6 +190,7 @@ class Model:
         self._info = info
         self._principal = principal
         self._extraction = extraction
+        self._inference_limits = inference_limits
         self._guidance = GuidanceAccess(actor=principal.actor, authority=data_authority)
         self._matcher = EvidenceBasedConceptMatcher(similarity=similarity_scorer)
         self._resources = resources
@@ -699,6 +707,19 @@ class Model:
                 idempotency_key=idempotency_key,
             )
 
+    @property
+    def inference_limits(self) -> LimitReport:
+        """Read the client configuration snapshot without executing the selected gateway."""
+        if self._inference_limits is None:
+            raise MissingCapabilityError(message="Use a model bound to a configured client.")
+        return LimitReport(
+            records=tuple(
+                record
+                for record in self._inference_limits
+                if record.path.startswith(("discovery.", "inference.", "gateway."))
+            )
+        )
+
     async def extract_proposals(
         self,
         *,
@@ -776,16 +797,33 @@ class Model:
             ),
         )
 
+    async def record_recovery_decision(
+        self, *, plan: RepeatPlan, decision: RecoveryDecision, idempotency_key: str
+    ) -> RecoveryReceipt:
+        """Record one exact host choice without starting or repeating a provider call."""
+        from domain_kernel.discovery.application.services.recovery_service import (  # noqa: PLC0415 - Keep the recovery writer lazy with discovery writes.
+            RecoveryService,
+        )
+
+        return await RecoveryService(
+            scope=self.scope,
+            resources=DiscoveryResources(resources=self._resources).discovery,
+            guidance=self._guidance,
+            extraction=self._extraction,
+        ).record(plan=plan, decision=decision, idempotency_key=idempotency_key)
+
     async def resume_discovery(
         self,
         *,
         run_id: DiscoveryRunId,
         idempotency_key: str | None = None,
         on_progress: ProgressCallback | None = None,
+        verified_response: VerifiedResponse | None = None,
     ) -> DiscoveryResult:
         """Recover unfinished source work with the original run and prompt."""
         return await self._discovery_workflow().resume(
             command=ResumeDiscoveryCommand(
+                verified_response=verified_response,
                 actor=self._principal.actor,
                 run_id=run_id,
                 idempotency_key=idempotency_key,
@@ -888,6 +926,7 @@ class Model:
     async def _align(
         self,
         *,
+        owner: _Worker | None = None,
         actor: str,
         discovery_id: DiscoveryDraftId,
         idempotency_key: str | None,
@@ -902,6 +941,7 @@ class Model:
                 ontology_shortlist=ontology_shortlist,
             ).propose(
                 model=self.info,
+                owner=owner,
                 actor=actor,
                 discovery_id=discovery_id,
                 idempotency_key=idempotency_key,

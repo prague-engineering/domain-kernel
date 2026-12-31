@@ -615,10 +615,82 @@ if the worker stops before the adapter settles the dispatch. After settlement,
 await admission.
 Inspection performs no dispatch and grants no right to repeat the operation.
 When a resume reads the journal, `request.journal_reads` records the
-original attempt ID, UTC read time and local outcome. A cached truncation
-or timeout remains distinguishable from a new dispatch. A timeout marker
+original attempt ID, UTC read time and local outcome. If validation first
+rejects a reply after restart, `JournalRead.diagnostic` names the original
+attempt’s byte limit. The dispatch keeps its measured outcome and the SDK
+removes the rejected body. A cached truncation or timeout remains
+distinguishable from a new dispatch. A timeout marker
 alone contains no response body.
 Only the provider can confirm what it processed or billed.
+
+### Decide whether to repeat a request
+
+Open the saved run with the authorized client's model. Inspection uses
+durable facts and does not spend a call or consume a decision.
+
+```python
+run = await model.get_discovery_run(run_id=run_id)
+for item in run.recovery:
+    print(item.step_id, item.next_action, item.duplicate_risk, item.explanation)
+    if item.limits is not None:
+        print(item.limits["inference.max_calls_per_run"].explanation)
+```
+
+Follow the first applicable action for that step.
+
+1. `STOP_RUN` applies on cancellation, run expiry, a restoration hold,
+   refusal or unavailable authority. Inspect the reason and resolve it first.
+2. `RESUME_ADMITTED` continues committed work. `USE_SAVED_REPLY` revalidates
+   an eligible capture. Both reuse the original evidence without a send
+   for that step. Missing exact inputs prevent replay.
+3. `STOP_RUN` also applies when a new attempt exceeds the remaining
+   allowance or the original limits cannot be established.
+4. `CHECK_PREVIOUS_ATTEMPT` means a send may already have occurred. Confirm
+   the effect independently. A repeat can incur a second charge.
+5. `RETRY_WITHIN_POLICY` permits a safe attempt or the exact authorized
+   repeat, subject to all live checks at handoff.
+
+After the host selects a step and explicitly accepts the risk, record the
+choice under the deciding actor. Store the key with that decision.
+
+```python
+plan = selected_item.repeat_plan
+if plan is None:
+    raise ValueError("Inspect an unresolved attempt before deciding.")
+choice = dk.RecoveryDecision(disposition=dk.RecoveryDisposition.ACCEPT_DUPLICATE_RISK)
+receipt = await model.record_recovery_decision(
+    plan=plan,
+    decision=choice,
+    idempotency_key="depot-incident-417-repeat",
+)
+```
+
+This write sends nothing. Repeat an identical submission after a lost
+confirmation. Reopen `run.recovery_decisions` to see the receipt and its
+`consumed` flag even after completion. The plan binds the inspected version,
+original intent, issuance, policy, previous attempt and one proposed attempt.
+Only an eligible `await model.resume_discovery(run_id=run_id)` can use it.
+A charged repeat keeps the earlier uncertainty visible.
+
+Use `REFUSE` to stop or `VERIFIED_NO_EFFECT` after independently confirming
+no effect. For `VERIFIED_RESPONSE`, obtain an independently recorded
+`dk.VerifiedResponse.fingerprint(request_id=..., attempt_id=..., response=...)`
+from the trusted recipient. Supply the original IDs, response and that digest
+in `dk.VerifiedResponse`. Pass it as `verified_response` to both
+`dk.RecoveryDecision` and `resume_discovery`. The workspace records a
+commitment. A changed reply fails verification. The host establishes the
+trustworthiness of the original evidence.
+
+Cancellation reaches the waiting caller and ends SDK-owned local activity.
+The host retains its transports. A provider might continue processing.
+Reopening alone cannot admit a cancelled result. An explicit authorized
+resume must revalidate the original work. A withdrawn grant blocks writes
+through takeover until the current owner confirms the stop and the host
+authorizes continuation. Already committed proposals and maps survive.
+Restored copies also need current host reconciliation of origin, snapshot,
+destination, authority, intent and later or unknown effects. A declaration
+of custom reader safety alone grants no permission. The host controls its
+internal effects, spending, external deduplication and cross-run throttling.
 
 ### Identify the job and the delivery
 
@@ -684,10 +756,26 @@ provider transformations are unobserved on both paths.
 
 ### Read the measurements
 
+- `request_bytes` measures the complete SDK-controlled input. For HTTP,
+  `encoded_body` counts the final approved body including model options,
+  messages and schema. For a structured host handoff, `structured_json`
+  counts compact UTF-8 JSON with sorted keys, unescaped Unicode and no
+  optional whitespace. Credentials and transport headers are excluded.
+  `requested_tokens` is separate from reported usage.
+- `received_bytes` counts observed HTTP body chunks. `received_complete`
+  distinguishes a complete count from a lower bound. Stop at overflow and
+  bound gzip and deflate expansion before parsing. Unknown encodings and
+  incomplete entities fail closed. HTTP clients can buffer individual
+  chunks before delivery. A host gateway may already have buffered its
+  response before the SDK measures the returned UTF-8 output. Exclude
+  these profiles when earlier buffering or downstream wire limits must
+  be guaranteed. A rejected body cannot be recovered from diagnostics.
+
 - `started_at` and an observed `ended_at` are UTC. `elapsed_seconds` uses
   a local monotonic clock. A later process cannot reconstruct a lost
   interval by subtracting wall times.
-- `ceiling_bytes` applies to the UTF-8 output string. The limit is inclusive.
+- `ceiling_bytes` applies to the combined UTF-8 output, binding, held
+  relationships and coverage payloads. The limit is inclusive.
   One byte over yields `oversize` and a counted attempt without a retained
   rejected body. `size` qualifies `response_bytes`. The decoded HTTP entity
   has its own `envelope_size` and `envelope_bytes`. A partial entity gives
@@ -755,8 +843,8 @@ verification records and diagnostic output.
 Coordinated discovery uses `model-response-v3` inside the configured private
 journal. Entries bind the invocation, issuance, stage pass, policy, selected
 profile and request fields. A validated journal read links to the original
-attempt in `journal_reads`. It adds no dispatch. An invalid reply remains
-at its own entry when a later attempt gets a separate one. The new reader
+attempt in `journal_reads`. It adds no dispatch. The journal keeps the
+rejected entry’s digest and gives a later attempt a separate entry. The new reader
 cannot silently substitute an old ordinal-bearing frame. Only a matching
 request and reply under current permissions establish exact body availability.
 

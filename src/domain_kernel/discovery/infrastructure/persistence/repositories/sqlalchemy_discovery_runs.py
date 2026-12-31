@@ -5,7 +5,7 @@ from __future__ import annotations
 from base64 import urlsafe_b64decode, urlsafe_b64encode
 from typing import TYPE_CHECKING, final, override
 
-from sqlalchemy import select, update
+from sqlalchemy import inspect, select, update
 
 from domain_kernel.discovery.application.protocols.discovery_runs import DiscoveryRuns
 from domain_kernel.discovery.domain.snapshots.discovery_run import DiscoveryRun
@@ -20,6 +20,7 @@ from domain_kernel.shared.domain.codecs.record_codec import RecordCodec
 from domain_kernel.shared.errors.stale_state_error import StaleStateError
 from domain_kernel.shared.hashing import Hashing
 from domain_kernel.shared.infrastructure.persistence.mappers.operation_mapper import OperationMapper
+from domain_kernel.shared.infrastructure.persistence.restoration import History
 from domain_kernel.shared.infrastructure.persistence.rows.operation_row import OperationRow
 from domain_kernel.shared.infrastructure.persistence.stored_records import StoredRecords
 from domain_kernel.shared.validators.runtime_type_validation import RuntimeTypeValidation
@@ -30,6 +31,7 @@ if TYPE_CHECKING:
 
     from domain_kernel.discovery.domain.identifiers.discovery_run_id import DiscoveryRunId
     from domain_kernel.discovery.domain.snapshots.discovery_result import DiscoveryResult
+    from domain_kernel.maintenance.contracts import RestoredHold
     from domain_kernel.shared.domain.value_objects.model_scope import ModelScope
 
 
@@ -43,6 +45,16 @@ class SqlAlchemyDiscoveryRuns(DiscoveryRuns):
     def __init__(self, *, session: AsyncSession) -> None:
         """Use the session owned by the caller's operation."""
         self._session = session
+
+    @override
+    async def restoration(self) -> RestoredHold | None:
+        """Respect the optional SQLite restore family and the verified installation address."""
+        connection = await self._session.connection()
+        if connection.dialect.name != "sqlite" or not await connection.run_sync(
+            lambda sync: inspect(sync).has_table("dk_restore")
+        ):
+            return None
+        return (await History.read(connection=connection, check_location=True)).hold
 
     @override
     async def add(self, *, run: DiscoveryRun) -> None:

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, override
 
 from domain_kernel.data_handling import DataAction, DataCategory
@@ -33,7 +33,6 @@ from domain_kernel.discovery.application.protocols.schema_discovery_gateway impo
     SchemaDiscoveryGateway,
 )
 from domain_kernel.discovery.application.results.model_response import ModelResponse
-from domain_kernel.discovery.domain.policies.schema_discovery_policy import SchemaDiscoveryPolicy
 from domain_kernel.discovery.infrastructure.inference_access import InferenceAccess
 from domain_kernel.discovery.infrastructure.replay.effect_guard import EffectGuard
 from domain_kernel.discovery.infrastructure.workspace_inference_access import (
@@ -63,12 +62,12 @@ class HostManagedGateway(ModelGateway):
         return isinstance(self.gateway, BatchedProposalGateway) and self.gateway.batch_proposals
 
     @property
-    def discovery_stage_attempts(self) -> int:
+    def discovery_stage_attempts(self) -> int | None:
         """Keep a tighter host stage allowance in force."""
         return (
             self.gateway.discovery_stage_attempts
             if isinstance(self.gateway, DiscoveryStageLimits)
-            else SchemaDiscoveryPolicy.DISCOVERY_STAGE_ATTEMPTS
+            else None
         )
 
     @property
@@ -116,15 +115,28 @@ class HostManagedGateway(ModelGateway):
             raise DispatchDeniedError(
                 message="Authorize the selected host processor before handoff."
             )
-        async with EffectGuard.effect_guard(access=self.access, request=request):
+        async with EffectGuard.effect_guard(access=self.access, request=request) as frozen:
+            if not self.access.allows(
+                action=DataAction.PROCESS,
+                category=DataCategory.MODEL_REQUEST,
+                reference=self.integration_id,
+            ):
+                raise DispatchDeniedError(
+                    message="Authorize the selected host processor before handoff."
+                )
             if (
                 not isinstance(self.access, WorkspaceInferenceAccess)
                 or self.access.recorder is None
             ):
-                return await self.gateway.generate(request=request)
+                # Standalone SDK expiry cancels this await. A host timeout originates inside it.
+                try:
+                    return await self.gateway.generate(request=frozen)
+                except TimeoutError:
+                    raise InferenceTimeoutError(timeout_seconds=None) from None
             recorder = self.access.recorder
+            timeout = await recorder.release()
             try:
-                response = await self._coordinated(request=request)
+                response = await self._coordinated(request=replace(frozen, timeout_seconds=timeout))
             except TruncatedResponseError as error:
                 if not AttemptPolicy.restricted_metadata(error.response):
                     raise
@@ -145,7 +157,7 @@ class HostManagedGateway(ModelGateway):
                 retryable=error.retryable,
             ) from None
         except (InferenceTimeoutError, TimeoutError):
-            raise InferenceTimeoutError(timeout_seconds=request.timeout_seconds) from None
+            raise TimeoutError from None
         except TruncatedResponseError as error:
             raise TruncatedResponseError(response=error.response) from None
         except DispatchUncertainError:

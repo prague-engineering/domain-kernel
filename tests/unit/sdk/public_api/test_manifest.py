@@ -169,6 +169,14 @@ def test_retired_greeting_and_only_approved_inventory_change() -> None:
         "SourceSelectionLimits",
     }
     execution = {
+        "DuplicateRisk",
+        "RecoveryAction",
+        "RecoveryDecision",
+        "RecoveryDisposition",
+        "RecoveryItem",
+        "RecoveryReceipt",
+        "RepeatPlan",
+        "VerifiedResponse",
         "DiscoveryHistory",
         "DiscoveryStep",
         "DispatchAttempt",

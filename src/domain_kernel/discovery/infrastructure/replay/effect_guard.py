@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING
 
@@ -32,7 +33,9 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from domain_kernel.discovery.application.requests.model_request import ModelRequest
+    from domain_kernel.discovery.application.services.request_recorder import RequestRecorder
     from domain_kernel.discovery.infrastructure.inference_access import InferenceAccess
+    from domain_kernel.shared.application.idempotency.invocation import Invocation
 
 
 class EffectGuard:
@@ -90,30 +93,35 @@ class EffectGuard:
         request: ModelRequest,
         content: bytes | None = None,
         client_request_id: str | None = None,
-    ) -> AsyncGenerator[None]:
+    ) -> AsyncGenerator[ModelRequest]:
         """Commit both reservations before handoff. Hold no transaction across provider I/O."""
         if access.state_directory is None:
-            yield
+            yield request
             return
         path = access.state_directory / "dispatch.sqlite3"
         recorder = access.recorder if isinstance(access, WorkspaceInferenceAccess) else None
-        if recorder is not None:
-            await recorder.prepare(request=request, content=content)
-            key = recorder.logical.id
-        else:
-            key = EffectGuard._key(request=request)
-        attempt = None
-        if isinstance(access, WorkspaceInferenceAccess):
-            attempt = await access.reserve(
-                request=request, key=key, content=content, client_request_id=client_request_id
-            )
+        key, attempt = await EffectGuard._reserve(
+            access=access,
+            request=request,
+            content=content,
+            client_request_id=client_request_id,
+            recorder=recorder,
+        )
         resolved = False
         local = False
         try:
+            if recorder is not None and recorder.attempt is not None:
+                # The workspace serializes logical requests. Preserve private uncertainty
+                # from an older handoff under its own attempt identity.
+                key = recorder.attempt.id
             EffectGuard._reserve_local(path=path, key=key)
             local = True
-            yield
+            async with EffectGuard._handoff(request=request, recorder=recorder) as frozen:
+                yield frozen
             resolved = True
+        except asyncio.CancelledError:
+            resolved = await EffectGuard._cancel(recorder)
+            raise
         except (DispatchDeniedError, TruncatedResponseError) as error:
             if recorder is not None:
                 await recorder.failed(error=error)
@@ -136,3 +144,66 @@ class EffectGuard:
                     _ = db.execute("DELETE FROM uncertain WHERE key=?", (key,))
             if resolved and attempt is not None and isinstance(access, WorkspaceInferenceAccess):
                 await access.resolve(attempt=attempt)
+
+    @staticmethod
+    def client_id(*, access: InferenceAccess, default: str) -> str:
+        """Forward the committed repeat ID through the transport correlation header."""
+        if isinstance(access, WorkspaceInferenceAccess) and access.recorder is not None:
+            attempt = access.recorder.attempt
+            if attempt and attempt.client_request_id:
+                return attempt.client_request_id
+        return default
+
+    @staticmethod
+    async def _cancel(recorder: RequestRecorder | None) -> bool:
+        """Settle only when cancellation demonstrably preceded handoff."""
+        if recorder is None or recorder.handed:
+            return False
+        await recorder.failed(error=DispatchDeniedError(message="Cancelled before handoff."))
+        return True
+
+    @staticmethod
+    @asynccontextmanager
+    async def _handoff(
+        *, request: ModelRequest, recorder: RequestRecorder | None
+    ) -> AsyncGenerator[ModelRequest]:
+        """Start the effective call timer at the final adapter boundary."""
+        if recorder is None:
+            yield request
+            return
+        frozen = await recorder.handoff(request=request)
+        deadline = asyncio.timeout(frozen.timeout_seconds)
+        try:
+            async with deadline:
+                yield frozen
+        except TimeoutError:
+            # A nested transport may time out while the SDK still has time left.
+            if not deadline.expired():
+                raise InferenceTimeoutError(timeout_seconds=None) from None
+            current = recorder.attempt
+            raise InferenceTimeoutError(
+                timeout_seconds=frozen.timeout_seconds,
+                setting=(current.controlling_timeout if current else None) or "gateway",
+            ) from None
+
+    @staticmethod
+    async def _reserve(
+        *,
+        access: InferenceAccess,
+        request: ModelRequest,
+        content: bytes | None,
+        client_request_id: str | None,
+        recorder: RequestRecorder | None,
+    ) -> tuple[str, Invocation | None]:
+        """Record the effective request before reserving its unique attempt."""
+        if recorder is not None:
+            await recorder.prepare(request=request, content=content)
+            key = recorder.logical.id
+        else:
+            key = EffectGuard._key(request=request)
+        attempt = None
+        if isinstance(access, WorkspaceInferenceAccess):
+            attempt = await access.reserve(
+                request=request, key=key, content=content, client_request_id=client_request_id
+            )
+        return key, attempt

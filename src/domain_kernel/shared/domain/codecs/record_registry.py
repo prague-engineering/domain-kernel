@@ -5,7 +5,10 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from domain_kernel.discovery.domain.enums.answer_status import AnswerStatus
+from domain_kernel.discovery.domain.enums.duplicate_risk import DuplicateRisk
 from domain_kernel.discovery.domain.enums.proposal_outcome import ProposalOutcome
+from domain_kernel.discovery.domain.enums.recovery_action import RecoveryAction
+from domain_kernel.discovery.domain.enums.recovery_disposition import RecoveryDisposition
 from domain_kernel.discovery.domain.enums.reinvocation_safety import ReinvocationSafety
 from domain_kernel.discovery.domain.enums.run_status import RunStatus
 from domain_kernel.discovery.domain.identifiers.candidate_id import CandidateId
@@ -28,6 +31,7 @@ from domain_kernel.discovery.domain.value_objects.capture_reference import Captu
 from domain_kernel.discovery.domain.value_objects.cell_claim import CellClaim
 from domain_kernel.discovery.domain.value_objects.competency_question import CompetencyQuestion
 from domain_kernel.discovery.domain.value_objects.context_definition import ContextDefinition
+from domain_kernel.discovery.domain.value_objects.deadline import Deadline
 from domain_kernel.discovery.domain.value_objects.definition_proposal import DefinitionProposal
 from domain_kernel.discovery.domain.value_objects.discovery_answer import DiscoveryAnswer
 from domain_kernel.discovery.domain.value_objects.discovery_context import DiscoveryContext
@@ -47,6 +51,7 @@ from domain_kernel.discovery.domain.value_objects.evidence_context import Eviden
 from domain_kernel.discovery.domain.value_objects.evidence_manifest import EvidenceManifest
 from domain_kernel.discovery.domain.value_objects.evidence_read_limits import EvidenceReadLimits
 from domain_kernel.discovery.domain.value_objects.evidence_receipt import EvidenceReceipt
+from domain_kernel.discovery.domain.value_objects.execution_budget import ExecutionBudget
 from domain_kernel.discovery.domain.value_objects.execution_decision import ExecutionDecision
 from domain_kernel.discovery.domain.value_objects.execution_ledger import ExecutionLedger
 from domain_kernel.discovery.domain.value_objects.execution_profile import ExecutionProfile
@@ -74,7 +79,10 @@ from domain_kernel.discovery.domain.value_objects.proposal_submission import Pro
 from domain_kernel.discovery.domain.value_objects.provider_report import ProviderReport
 from domain_kernel.discovery.domain.value_objects.reader_invocation import ReaderInvocation
 from domain_kernel.discovery.domain.value_objects.record_claim import RecordClaim
+from domain_kernel.discovery.domain.value_objects.recovery_item import RecoveryItem
+from domain_kernel.discovery.domain.value_objects.recovery_receipt import RecoveryReceipt
 from domain_kernel.discovery.domain.value_objects.relationship_binding import RelationshipBinding
+from domain_kernel.discovery.domain.value_objects.repeat_plan import RepeatPlan
 from domain_kernel.discovery.domain.value_objects.replay_availability import ReplayAvailability
 from domain_kernel.discovery.domain.value_objects.reported_usage import ReportedUsage
 from domain_kernel.discovery.domain.value_objects.request_slot import RequestSlot
@@ -545,6 +553,14 @@ _RECORDS: tuple[type[object], ...] = (
     CaptureReference,
     ExecutionLedger,
     ExecutionProfile,
+    ExecutionBudget,
+    RepeatPlan,
+    RecoveryItem,
+    RecoveryReceipt,
+    Deadline,
+    LimitConstraint,
+    LimitRecord,
+    LimitReport,
     ProposalAdmission,
     ProposalIdentity,
     ProposalMember,
@@ -814,6 +830,11 @@ ENUM_TYPES: dict[str, type[StrEnum]] = {
         AlignmentLayer,
         AlignmentStatus,
         RunStatus,
+        LimitState,
+        DuplicateRisk,
+        RecoveryAction,
+        RecoveryDisposition,
+        LimitOrigin,
         ConfirmationMethod,
         QuestionDisposition,
         RequirementKind,
@@ -914,7 +935,9 @@ OMIT_EMPTY_GROUP_FIELDS = {
     "DiscoveryPrompt": frozenset({"schema_options"}),
     "RuleDefinition": frozenset({"cardinality"}),
     "Proposal": frozenset({"schema_review"}),
-    "DiscoveryResult": frozenset({"parent_run_id", "experiment_from_id"}),
+    "DiscoveryResult": frozenset(
+        {"parent_run_id", "experiment_from_id", "limits", "recovery", "recovery_decisions"}
+    ),
     "HeldRelationship": frozenset({"dependency_ids", "relation_type"}),
     "DiscoveryRun": frozenset(
         {"workflow_profile", "previous_outcomes", "sealed", "admissions", "execution", "ledger"}

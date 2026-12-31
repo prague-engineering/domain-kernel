@@ -11,4 +11,5 @@ __all__ = ["_TimedOutResponse"]
 class _TimedOutResponse:
     """The local deadline elapsed and provider usage remains unknown."""
 
-    timeout_seconds: float
+    timeout_seconds: float | None
+    setting: str = "inference.call_timeout_seconds"

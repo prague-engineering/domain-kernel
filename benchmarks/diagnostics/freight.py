@@ -56,14 +56,14 @@ PARSER = "fcf0d085a812bb3263d27fe3ad1d077ba71ded0de91be951421fc16d89649a51"
 PARSED = "d6fad806e4b57a41b8314d503a698db123110a8bc9f1b5029a1c337c1a2d7d01"
 ISSUED = "ba22c603549168ea88be62f113170dc61ba6937037f1183d82e07a4b1c810874"
 DRAFT = Specification(
-    template="356a44a318485675f4dd151bba10409fa25fa842e320bf8605d4e8c73e9cd8d8",
+    template="3f47381b3c3aa48bd478f1861247ac6422a589d3a191b3541d7179120c29352c",
     stage="schema-compact-draft",
     instructions="76084995115cade0b05ae7eccefd5b8bf57e182a064e6eccb642f2233a689990",
     response_schema="0d7a6eea814034dabbcaf8b6f050784ba0113a6c94cca82d1be53f1a1f68ba51",
     groups=(ISSUED,),
 )
 REVIEW = Specification(
-    template="6f77db0349d1089ee07851287e59508cfeadeb3d0689d214c889e26ed36f8bff",
+    template="b4472a755ae9a7d7b64c29ca5f60178b9e16b4cf381472907276ee1070c005a8",
     stage="schema-compact-repair",
     instructions="ffc4bdd5c6006b663a583a384531922fc6e9e67b1896f83292c3fae91ed07f6b",
     response_schema="95f58c55c816707db4e465e72e7acca2fdb7c458c2509b00f982da1b08ba6645",
@@ -71,7 +71,7 @@ REVIEW = Specification(
 )
 TARGETED = Specification(
     stage=REVIEW.stage,
-    template="866d64843564d1650714ab6dc190741461ca4c70763d8aca013a85381c778365",
+    template="0317f90695acef3ffd92d853ffeb596a9250f2876fa326c6f4142f24cdba8b6c",
     instructions="b08355465372b203b8dfe87c16b000bcd701a2ecb79e64ba418febfa4aecdda4",
     response_schema=REVIEW.response_schema,
     groups=(ISSUED,),

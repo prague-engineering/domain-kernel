@@ -77,7 +77,7 @@ class OpenAIDecisions:
         *,
         body: JsonValue,
         api_key: str,
-        timeout_seconds: float,
+        timeout_seconds: float | None,
         client_request_id: str,
         access: InferenceAccess | None = None,
     ) -> tuple[object, str | None]:

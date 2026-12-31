@@ -29,6 +29,7 @@ from domain_kernel import (
 )
 from domain_kernel._database import SQLiteSettings, SQLiteUnitOfWorkFactory
 from domain_kernel._journal_payloads import Journal
+from domain_kernel.discovery.application.errors.inference_timeout_error import InferenceTimeoutError
 from domain_kernel.discovery.domain.snapshots.extraction_intent import ExtractionIntent
 from domain_kernel.discovery.infrastructure.persistence.proposal_batch import _ProposalBatch
 from domain_kernel.shared.domain.codecs.record_codec import RecordCodec
@@ -41,7 +42,7 @@ from tests.support.discovery.create_discovery_workspace import (
     create_discovery_workspace,
 )
 from tests.support.discovery.v23_gateway import V23Gateway
-from tests.support.inference import fixture_gateway
+from tests.support.inference import CAPTURE_RESPONSES, fixture_gateway
 from tests.support.modeling.attribution import AUTHOR
 from tests.support.removal_restart import verify_in_fresh_process
 
@@ -529,6 +530,65 @@ async def test_raw_response_replay_preserves_the_failed_field_without_inference(
     assert response.output_json == provider.result
     assert path.stat().st_mode & 0o077 == 0
     assert len(provider.requests) == 1
+
+
+@pytest.mark.parametrize("seconds", [None, 950])
+async def test_standalone_handoff_has_only_its_call_timer(
+    tmp_path: Path, seconds: int | None
+) -> None:
+    provider = _Gateway()
+    model, source = await create_discovery_workspace(
+        path=tmp_path,
+        gateway=provider,
+        config=ClientConfiguration(
+            base_dir=tmp_path,
+            inference=dk.InferencePolicy(
+                call_timeout_seconds=seconds, stage_timeout_seconds=1, run_timeout_seconds=1
+            ),
+        ),
+    )
+    assert (await model.extract_proposals(source_revisions=[source])).proposals
+    (request,) = provider.requests
+    assert request.timeout_seconds == seconds
+
+
+@pytest.mark.parametrize("seconds", [None, 300])
+async def test_external_timeout_survives_journal_reopen(
+    tmp_path: Path, seconds: int | None
+) -> None:
+    entries: list[ModelRequest] = []
+
+    class Timeout:
+        async def generate(self, *, request: ModelRequest) -> ModelResponse:
+            entries.append(request)
+            raise TimeoutError
+
+    path = tmp_path / "response.db"
+    recorder = LocalReplayGateway(
+        path=path, profile="external", retain_responses=True, gateway=fixture_gateway(Timeout())
+    )
+    model, source = await create_discovery_workspace(
+        path=tmp_path,
+        gateway=recorder,
+        config=ClientConfiguration(
+            base_dir=tmp_path,
+            retention=CAPTURE_RESPONSES,
+            inference=dk.InferencePolicy(call_timeout_seconds=seconds),
+        ),
+    )
+    with pytest.raises(InferenceTimeoutError) as failure:
+        _ = await model.extract_proposals(source_revisions=[source])
+    (request,) = entries
+    assert request.timeout_seconds == seconds
+    offline = LocalReplayGateway(path=path, profile="external", retain_responses=True)
+    with pytest.raises(InferenceTimeoutError) as replay:
+        _ = await offline.generate(request=request)
+    for error in (failure.value, replay.value):
+        assert error.timeout_seconds is None
+        assert error.setting == "gateway"
+        assert "gateway timeout" in str(error)
+        assert "seconds" not in str(error)
+    assert entries == [request]
 
 
 async def test_journal_does_not_redispatch_an_uncertain_or_unretained_call(tmp_path: Path) -> None:

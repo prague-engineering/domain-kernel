@@ -18,9 +18,11 @@ from domain_kernel.shared.domain.codecs.record_codec import RecordCodec
 from tests.support.discovery.admission import confirm_after_takeover, snapshot_rows, stored_run
 from tests.support.discovery.create_discovery_workspace import create_discovery_workspace
 from tests.support.discovery.v23_gateway import V23Gateway
+from tests.support.inference import fixture_gateway
 
 if TYPE_CHECKING:
     from pathlib import Path
+    from typing import Never
 
     from domain_kernel.discovery.application.state.worker import _Worker
     from domain_kernel.discovery.domain.snapshots.discovery_run import DiscoveryRun
@@ -103,6 +105,9 @@ async def test_withdrawal_survives_takeover_and_lost_stop_reply(tmp_path: Path) 
             transaction=tx, run=run, frame=frame, grant=initial
         )
     assert ExecutionAuthority.inspect(run=withdrawal, frame=frame).state == "withdrawn"
+    pending = (await model.get_discovery_run(run_id=result.id)).recovery
+    assert pending[0].next_action is dk.RecoveryAction.STOP_RUN
+    assert "unconfirmed" in pending[0].explanation
     before = snapshot_rows(path)
     with pytest.raises(dk.StaleStateError, match="unconfirmed"):
         _ = await model.propose_alignment(discovery_id=result.discovery_id, idempotency_key="new")
@@ -113,6 +118,9 @@ async def test_withdrawal_survives_takeover_and_lost_stop_reply(tmp_path: Path) 
     assert stopped.admissions == run.admissions
     stop = ExecutionAuthority.inspect(run=stopped, frame=frame)
     assert stop.state == "stopped"
+    confirmed = (await model.get_discovery_history(run_id=result.id)).recovery
+    assert confirmed[0].next_action is dk.RecoveryAction.STOP_RUN
+    assert "continuation" in confirmed[0].explanation
     before = snapshot_rows(path)
     async with resources() as tx, tx.begin():
         assert (
@@ -205,3 +213,54 @@ async def test_seal_survives_cancelled_commit(tmp_path: Path, *, withdraw: bool)
         "schema-compact-repair",
     ]
     assert len((await model.list_review_cases()).items) == 1
+
+
+@pytest.mark.parametrize("admitted", [False, True])
+async def test_repeated_discovery_respects_revoked_processing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, admitted: bool
+) -> None:
+    gateway = V23Gateway()
+    model, source = await create_discovery_workspace(path=tmp_path, gateway=gateway)
+
+    async def interrupt(*_args: object, **_kwargs: object) -> Never:
+        raise OSError("worker interrupted")
+
+    with monkeypatch.context() as patch:
+        if admitted:
+            patch.setattr(dk.Model, "_align", interrupt)
+        else:
+            patch.setattr(AdmissionService, "admit", staticmethod(interrupt))
+        with pytest.raises(OSError, match="worker interrupted"):
+            _ = await model.discover(sources=[source], idempotency_key="single")
+
+    (run,) = (await model.list_discovery_runs()).items
+    path = tmp_path / ".domain-kernel/state.sqlite3"
+    saved = stored_run(path, run)
+    assert bool(saved.admissions) == admitted
+    assert (saved.sealed is not None) != admitted
+    sends = len(gateway.requests)
+
+    class DenyProcessing:
+        def allows(self, *, access: dk.DataAccess) -> bool:
+            return not (
+                access.action is dk.DataAction.PROCESS
+                and access.category is dk.DataCategory.MODEL_REQUEST
+            )
+
+    client = dk.Client(
+        actor="editor",
+        config=dk.ClientConfiguration(base_dir=tmp_path, model_gateway=fixture_gateway(gateway)),
+        integrations=dk.ClientIntegrations(data_authority=DenyProcessing()),
+    )
+    other = await (await client.get_project(name="recruitment")).get_model(name="locators")
+    (step,) = (await other.get_discovery_history(run_id=run.id)).recovery
+    assert step.next_action is dk.RecoveryAction.STOP_RUN
+    with pytest.raises(dk.DispatchDeniedError, match="processing permission"):
+        _ = await other.discover(sources=[source], idempotency_key="single")
+    with pytest.raises(dk.DispatchDeniedError, match="processing permission"):
+        _ = await other.resume_discovery(run_id=run.id)
+    assert stored_run(path, run) == saved
+    assert not (await model.list_review_cases(run_id=run.id)).items
+    finished = await model.discover(sources=[source], idempotency_key="single")
+    assert finished.reconciliation_id is not None
+    assert len(gateway.requests) == sends

@@ -19,6 +19,7 @@ from domain_kernel.discovery.infrastructure.langgraph_gateway import LangGraphDi
 from domain_kernel.discovery.infrastructure.litellm_gateway import LiteLLMGateway
 from domain_kernel.discovery.infrastructure.local_replay_gateway import LocalReplayGateway
 from domain_kernel.discovery.infrastructure.managed_gateway import ManagedInferenceGateway
+from domain_kernel.discovery.infrastructure.replay.journal_reply import JournalReply
 from domain_kernel.discovery.infrastructure.replay.receipt_keys import ReceiptKeys
 from domain_kernel.shared.errors.stale_state_error import StaleStateError
 
@@ -66,6 +67,25 @@ class WorkspaceHistoryAccess(HistoryAccess):
             key=key,
             captures=captures,
         )
+
+    @override
+    async def discard_rejected(
+        self, *, key: ExecutionKey, captures: tuple[CaptureReference, ...]
+    ) -> None:
+        stores = {
+            key.fingerprint("journal", str(j.path.absolute())): j
+            for j in journals(gateway=self.gateway)
+        }
+        for capture in captures:
+            journal = stores.get(capture.journal)
+            if journal is not None and capture.response is not None:
+                await asyncio.to_thread(
+                    journal.discard_rejected,
+                    entry=capture.entry,
+                    digest=JournalReply.binding(
+                        key=key, entry=capture.entry, response=capture.response
+                    ),
+                )
 
     @override
     def bind(self, *, recorder: RequestRecorder) -> ModelGateway:

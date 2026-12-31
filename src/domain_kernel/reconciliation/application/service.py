@@ -49,6 +49,7 @@ if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
     from domain_kernel.discovery.application.guidance_access import GuidanceAccess
+    from domain_kernel.discovery.application.state.worker import _Worker
     from domain_kernel.discovery.domain.snapshots.discovery_draft import DiscoveryDraft
     from domain_kernel.discovery.domain.snapshots.proposal import Proposal
     from domain_kernel.discovery.domain.value_objects.proposal_admission import ProposalAdmission
@@ -126,6 +127,7 @@ class Reconciliation:
         self,
         *,
         model: ModelInfo,
+        owner: _Worker | None = None,
         actor: str,
         discovery_id: DiscoveryDraftId,
         idempotency_key: str | None,
@@ -147,6 +149,9 @@ class Reconciliation:
             else discovery_id.value,
         )
         async with transaction.begin():
+            if owner is not None:
+                _ = await AdmissionService.current(transaction=transaction, owner=owner)
+                owner.clock.require_run(owner.run)
             draft = await transaction.extraction.draft(identifier=discovery_id, scope=scope)
             self._guidance.require_read(prompt=draft.prompt, run_id=draft.run_id)
             _ = await AdmissionService.require(transaction=transaction, draft=draft)
@@ -180,6 +185,9 @@ class Reconciliation:
                 lease=claim,
                 outcome=OperationOutcome(resource_kind="alignment", resource_id=alignment.id.value),
             )
+            if owner is not None:
+                owner.clock.require_run(owner.run)
+                await AdmissionService.fence(transaction=transaction, owner=owner)
             return alignment
 
     async def _prepare(

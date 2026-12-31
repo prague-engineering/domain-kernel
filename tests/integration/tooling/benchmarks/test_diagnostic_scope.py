@@ -353,6 +353,8 @@ async def test_failed_edit_rebuild_keeps_the_actual_incomplete_handoff(
     work = Work.model_validate_json(observed.model_dump_json())
     first, last = work.attempts
     assert [r.provider_stage for r in script.arrivals] == [first.spec.stage, last.spec.stage]
+    limits = [(r.timeout_seconds, r.max_output_tokens) for r in script.arrivals]
+    assert limits == [(300.0, 2048), (300.0, 2048)]
     assert last.stage == "whole-graph"
     assert last.raw == fragment
     assert not last.structured()

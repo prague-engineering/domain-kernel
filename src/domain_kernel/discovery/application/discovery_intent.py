@@ -6,7 +6,10 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, final
 
 from domain_kernel.discovery.application.codecs.execution_framing import ExecutionFraming
+from domain_kernel.discovery.application.errors.dispatch_denied_error import DispatchDeniedError
 from domain_kernel.discovery.application.requests.extraction_request import ExtractionRequest
+from domain_kernel.discovery.application.state.execution_clock import ExecutionClock
+from domain_kernel.discovery.domain.value_objects.execution_budget import ExecutionBudget
 from domain_kernel.discovery.domain.value_objects.execution_ledger import ExecutionLedger
 from domain_kernel.shared.domain.codecs.record_codec import RecordCodec
 from domain_kernel.shared.errors.missing_capability_error import MissingCapabilityError
@@ -189,9 +192,15 @@ class DiscoveryIntent:
                 inventory.append(selected)
             selections = tuple(inventory)
         fields = DiscoveryIntent.fields(run=run, policy=policy.identity, processings=selections)
+        now = ExecutionClock.utc_now()
+        if now is None or policy.limits is None:
+            raise DispatchDeniedError(
+                message="Restore trusted UTC and the execution policy before registration."
+            )
         return replace(
             run,
             ledger=ExecutionLedger(
+                budget=ExecutionBudget.start(limits=policy.limits, now=now),
                 index=(),
                 intent=key.fingerprint("intent", fields),
                 profile=policy,

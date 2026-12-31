@@ -91,6 +91,7 @@ class Project:
         principal: Principal = DEFAULT_PRINCIPAL,
         source_runtime: SourceRuntime | None = None,
         source_limits: LimitReport | None = None,
+        inference_limits: LimitReport | None = None,
         extraction_settings: ExtractionSettings | None = None,
         similarity_scorer: SimilarityScorer | None = None,
         artifact_destinations: Mapping[str, ExportDestination] | None = None,
@@ -103,6 +104,7 @@ class Project:
         self._publication_rules = publication_rules
         self._source_runtime = source_runtime
         self._source_limits = source_limits
+        self._inference_limits = inference_limits
         self._extraction_settings = extraction_settings
         self._similarity_scorer = similarity_scorer
         self._artifact_destinations = artifact_destinations
@@ -156,6 +158,7 @@ class Project:
             artifact_destinations=self._artifact_destinations,
             validator=self._validator,
             extraction=self._extraction(),
+            inference_limits=self._inference_limits,
             data_authority=self._source_runtime.data_authority if self._source_runtime else None,
             similarity_scorer=self._similarity_scorer,
         )
@@ -172,6 +175,7 @@ class Project:
             artifact_destinations=self._artifact_destinations,
             validator=self._validator,
             extraction=self._extraction(),
+            inference_limits=self._inference_limits,
             data_authority=self._source_runtime.data_authority if self._source_runtime else None,
             similarity_scorer=self._similarity_scorer,
         )

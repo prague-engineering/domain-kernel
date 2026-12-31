@@ -8,12 +8,14 @@ import json
 import sqlite3
 from contextlib import closing
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
 import pytest
 from pydantic import TypeAdapter
 
 import domain_kernel as dk
+from domain_kernel.discovery.application.state import execution_clock
 from domain_kernel.discovery.infrastructure.mappers.lite_llm_request_mapper import (
     LiteLLMRequestMapper,
 )
@@ -21,9 +23,11 @@ from domain_kernel.discovery.infrastructure.prepared_handoff import PreparedHand
 from domain_kernel.shared.application.protocols.pending_dispatches import PendingDispatches
 from tests.support.discovery.create_discovery_workspace import create_discovery_workspace
 from tests.support.discovery.receipt_oracle import Oracle, Value
+from tests.support.discovery.receipt_oracle import wire as encode_value
 from tests.support.discovery.transaction_observation import calibrate, observe_transactions
 from tests.support.discovery.v23_gateway import V23Gateway
 from tests.support.inference import SyntheticAuthority
+from tests.support.persistence.client import client_with_transactions
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -93,6 +97,8 @@ class _Receiver:
             _ = await self.release.wait()
         count = len(self.bodies)
         output = '{"bad":"é"}'
+        if self.mode == "malformed":
+            output = "not-json"
         if self.mode == "echo":
             output = f'{{"echo":"{_CREDENTIAL}"}}'
         metadata: dict[str, object] = {
@@ -393,7 +399,7 @@ def _check_settings(
     profile: Value,
     target: dk.InferenceDestination,
     history: dk.DiscoveryHistory,
-    limit: int,
+    limits: dk.LimitReport,
 ) -> None:
     """Frame the declared policy directly from the two controlled deployments."""
     (invocation,) = history.invocations
@@ -403,9 +409,17 @@ def _check_settings(
             "schema-discovery-v23",
             profile,
             (True, True, ((target.url, target.deployment),), ()),
-            limit,
-            2400.0,
-            600.0,
+            limits["discovery.max_attempts"].configured,
+            encode_value(
+                dk.LimitReport(
+                    records=tuple(
+                        r
+                        for r in limits
+                        if r.path.startswith(("discovery.", "inference.", "gateway."))
+                        and r.path != "inference.max_input_bytes"
+                    )
+                )
+            ),
             524288,
             128,
         ),
@@ -529,7 +543,13 @@ async def test_actual_stage_and_final_bytes(
     retry = variation in ("none", "serialization")
     attempts = _attempts(invocation=invocation, receiver=receiver, variation=variation, retry=retry)
     oracle = Oracle(tmp_path)
-    _check_settings(oracle=oracle, profile=profile, target=target, history=history, limit=limit)
+    _check_settings(
+        oracle=oracle,
+        profile=profile,
+        target=target,
+        history=history,
+        limits=client.inspect_configuration().limits,
+    )
     if variation == "field":
         for _ in range(2):
             saved = await dk.Client(actor="editor", config=config).get_project(name="recruitment")
@@ -724,8 +744,16 @@ async def test_vendor_measurement_survives_interrupted_validation(
     )
     first = initial.invocations[0].requests[0].attempts[0]
     assert first.outcome == "received"
-    assert after.invocations[0].requests[0].attempts == (
-        replace(first, outcome="cancelled" if cancel else "invalid"),
+    assert first.slot_active
+    (stopped,) = after.invocations[0].requests[0].attempts
+    assert not stopped.slot_active
+    assert stopped == replace(
+        first,
+        outcome="cancelled" if cancel else "invalid",
+        slot_active=False,
+        diagnostic=None
+        if cancel
+        else f"Rejected response. Check the {first.ceiling_bytes} byte limit.",
     )
     assert len(receiver.bodies) == 1
 
@@ -878,3 +906,231 @@ async def test_refused_provider_metadata_cannot_be_admitted_or_replayed(
     for database in [tmp_path / ".domain-kernel" / "state.sqlite3", journal]:
         if database.exists():
             assert _RESTRICTED.encode() not in await asyncio.to_thread(database.read_bytes)
+
+
+async def _limited_delivery(
+    *, root: Path, receiver: _Receiver, request_max: int, reply_max: int, token_max: int
+) -> dk.DiscoveryHistory:
+    server = await asyncio.start_server(receiver.accept, host="127.0.0.1", port=0)
+    async with server:
+        _, port = TypeAdapter(tuple[str, int]).validate_python(
+            server.sockets[0].getsockname(), strict=True
+        )
+        target, route = _adapter(base=f"http://127.0.0.1:{port}/v1", vendor=False)
+        policy = dk.InferencePolicy(
+            authorized_local_destinations=(target,),
+            offline=True,
+            allow_loopback_http=True,
+            max_attempts=1,
+            max_request_bytes=request_max,
+            max_output_bytes=reply_max,
+            max_output_tokens=token_max,
+        )
+        config = dk.ClientConfiguration(base_dir=root, inference=policy)
+        _, source = await create_discovery_workspace(path=root, gateway=None, config=config)
+        client = dk.Client(
+            actor="editor",
+            config=config.model_copy(update={"model_gateway": route}),
+            integrations=dk.ClientIntegrations(data_authority=SyntheticAuthority()),
+        )
+        model = await (await client.get_project(name="recruitment")).get_model(name="locators")
+        result = await model.discover(sources=[source])
+    return await model.get_discovery_history(run_id=result.id)
+
+
+def _change_token_request(change: pytest.MonkeyPatch, smaller: str) -> None:
+    generate = dk.ManagedInferenceGateway.generate
+
+    async def excessive(
+        self: dk.ManagedInferenceGateway, *, request: dk.ModelRequest
+    ) -> dk.ModelResponse:
+        altered = replace(request, max_output_tokens=74 if smaller == "tokens" else None)
+        return await generate(self, request=altered)
+
+    change.setattr(dk.ManagedInferenceGateway, "generate", excessive)
+
+
+async def test_exact_body_limits_before_decode_and_after_framing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    receiver = _Receiver(mode="invalid")
+    tokens = 73
+    control = await _limited_delivery(
+        root=tmp_path / "control",
+        receiver=receiver,
+        request_max=2**21,
+        reply_max=2**19,
+        token_max=tokens,
+    )
+    (request,) = receiver.bodies
+    (reply,) = receiver.replies
+    assert control.invocations[0].requests[0].attempts[0].outcome == "invalid"
+    assert b'"max_completion_tokens":73' in request
+    for smaller in ("neither", "request", "response", "tokens", "omitted"):
+        target = _Receiver(mode="invalid")
+        with monkeypatch.context() as change:
+            if smaller in ("tokens", "omitted"):
+                _change_token_request(change, smaller)
+            history = await _limited_delivery(
+                root=tmp_path / smaller,
+                receiver=target,
+                request_max=len(request) - int(smaller == "request"),
+                reply_max=len(reply) - int(smaller == "response"),
+                token_max=tokens,
+            )
+        assert history.limits
+        used = history.limits["inference.max_calls_per_run"].used
+        if smaller in ("request", "tokens", "omitted"):
+            assert used == 0
+            assert not target.bodies
+            continue
+        assert used == len(target.bodies) == 1
+        (attempt,) = history.invocations[0].requests[0].attempts
+        assert attempt.request_bytes == len(target.bodies[0]) == len(request)
+        assert attempt.request_measurement == "encoded_body"
+        assert attempt.received_bytes == len(reply)
+        assert attempt.requested_tokens == tokens
+        assert attempt.cleanup == "released"
+        if smaller == "response":
+            assert attempt.outcome == "oversize"
+            assert attempt.diagnostic
+            assert str(len(reply) - 1) in attempt.diagnostic
+            assert not attempt.received_complete
+            assert attempt.report.input_tokens is None
+            assert not attempt.replay.available
+            assert attempt.response is None
+        else:
+            assert attempt.received_complete
+            assert attempt.outcome == "invalid"
+            assert attempt.report == _REPORT
+
+
+@pytest.mark.parametrize("reason", ["expired", "stale"])
+async def test_permission_callback_cannot_outlast_http_release(
+    database_backend: DatabaseBackend, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reason: str
+) -> None:
+    now = datetime.now(UTC)
+    tick = 0.0
+    posted: list[bytes] = []
+    closed = asyncio.Event()
+    calls = 0
+
+    async def accept(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            if data := await reader.read(1):
+                posted.append(data)
+        finally:
+            writer.close()
+            await writer.wait_closed()
+            closed.set()
+
+    class Permission:
+        def allows(self, *, access: dk.DataAccess) -> bool:
+            nonlocal calls, now, tick
+            if access.action is dk.DataAction.TRANSMIT:
+                calls += 1
+                if calls == final_check:
+                    if reason == "expired":
+                        tick = 60.0
+                    else:
+                        now += timedelta(minutes=2)
+            return True
+
+    # Preparation, connection setup, then header release on the connected socket.
+    final_check = 3
+    monkeypatch.setattr(execution_clock, "monotonic", lambda: tick)
+    _, source = await create_discovery_workspace(
+        path=tmp_path, gateway=None, config=database_backend.config
+    )
+    server = await asyncio.start_server(accept, host="127.0.0.1", port=0)
+    async with server:
+        _, port = TypeAdapter(tuple[str, int]).validate_python(
+            server.sockets[0].getsockname(), strict=True
+        )
+        target, route = _adapter(base=f"http://127.0.0.1:{port}/v1", vendor=False)
+        policy = dk.InferencePolicy(
+            authorized_local_destinations=(target,),
+            offline=True,
+            allow_loopback_http=True,
+            run_timeout_seconds=60,
+            max_attempts=1,
+        )
+        client = client_with_transactions(
+            config=database_backend.config.model_copy(
+                update={"model_gateway": route, "inference": policy}
+            ),
+            transactions=database_backend.factory(clock=lambda: now),
+            integrations=dk.ClientIntegrations(data_authority=Permission()),
+        )
+        model = await (await client.get_project(name="recruitment")).get_model(name="locators")
+        if reason == "stale":
+            with pytest.raises(dk.StaleStateError):
+                _ = await model.discover(sources=[source])
+        else:
+            _ = await model.discover(sources=[source])
+        _ = await asyncio.wait_for(closed.wait(), timeout=10)
+    assert calls == final_check
+    assert not posted
+    (saved,) = (await model.list_discovery_runs()).items
+    history = await model.get_discovery_history(run_id=saved.id)
+    (send,) = history.invocations[0].requests[0].attempts
+    assert history.limits
+    assert history.limits["inference.max_calls_per_run"].used == 1
+    if reason == "stale":
+        assert send.uncertain
+        assert send.outcome == "possible"
+    else:
+        assert send.handoff == "not_sent"
+        assert not send.uncertain
+        assert send.diagnostic
+        assert "run_timeout_seconds" in send.diagnostic
+
+
+@pytest.mark.parametrize("mode", ["invalid", "malformed", "length"])
+async def test_rejected_output_never_becomes_a_replay_body(tmp_path: Path, mode: str) -> None:
+    receiver = _Receiver(mode=mode)
+    server = await asyncio.start_server(receiver.accept, host="127.0.0.1", port=0)
+    journal = tmp_path / "receipts/replay.sqlite3"
+    ceiling = 512
+    async with server:
+        _, port = TypeAdapter(tuple[str, int]).validate_python(
+            server.sockets[0].getsockname(), strict=True
+        )
+        target, route = _adapter(base=f"http://127.0.0.1:{port}/v1", vendor=False)
+        config = dk.ClientConfiguration(
+            base_dir=tmp_path,
+            inference=dk.InferencePolicy(
+                authorized_local_destinations=(target,),
+                offline=True,
+                allow_loopback_http=True,
+                max_output_bytes=ceiling,
+                max_attempts=1,
+            ),
+            retention=dk.DataRetentionPolicy(model_requests=True, model_responses=True),
+            model_gateway=dk.LocalReplayGateway(
+                path=journal, profile="delivery", gateway=route, retain_responses=True
+            ),
+        )
+        _, source = await create_discovery_workspace(path=tmp_path, gateway=None, config=config)
+        client = dk.Client(
+            actor="editor",
+            config=config,
+            integrations=dk.ClientIntegrations(data_authority=SyntheticAuthority()),
+        )
+        model = await (await client.get_project(name="recruitment")).get_model(name="locators")
+        result = await model.discover(sources=[source])
+    other = await dk.Client(actor="editor", config=config).get_project(name="recruitment")
+    reopened = await other.get_model(name="locators")
+    history = await reopened.get_discovery_history(run_id=result.id)
+    assert len(receiver.bodies) == 1
+    (send,) = history.invocations[0].requests[0].attempts
+    assert send.outcome == ("truncated" if mode == "length" else "invalid")
+    assert send.report == _REPORT
+    assert send.diagnostic
+    assert str(ceiling) in send.diagnostic
+    assert not send.replay.available
+    with closing(sqlite3.connect(journal)) as db:
+        ((payload,),) = TypeAdapter(tuple[tuple[bytes | None]]).validate_python(
+            db.execute("SELECT payload FROM responses").fetchall()
+        )
+    assert payload is None or (mode == "length" and b"bad" not in payload)

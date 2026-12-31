@@ -11,6 +11,7 @@ from domain_kernel.limits import (
     LimitOrigin,
     LimitRecord,
     LimitReport,
+    LimitState,
     document_limits,
     limit_unit,
 )
@@ -117,7 +118,59 @@ def inspect_limits(*, operation: object, **options: int | OntologyLimits | None)
         return _source_limits(name=name, maxima=owner.source_limits, numeric=numeric)
     if function is DomainModelBundle.deserialize.__func__ and owner is DomainModelBundle:
         return _bundle_limits(name=name, options=numeric)
+    return _bound_operation(function=function, owner=owner, name=name, numeric=numeric)
+
+
+def _bound_operation(
+    *, function: FunctionType, owner: object, name: str, numeric: dict[str, int | None]
+) -> LimitReport:
+    from domain_kernel.modeling.api.model import Model  # noqa: PLC0415
+
+    if type(owner) is Model and any(
+        function is f
+        for f in (
+            Model.discover,
+            Model.resume_discovery,
+            Model.continue_discovery,
+            Model.extract_proposals,
+        )
+    ):
+        if numeric:
+            raise TypeError("Configure execution limits on the client before starting work.")
+        return _inference(
+            limits=owner.inference_limits, standalone=function is Model.extract_proposals
+        )
     return _page(function=function, owner=owner, name=name, numeric=numeric)
+
+
+def _inference(*, limits: LimitReport, standalone: bool) -> LimitReport:
+    """Select the operation's captured constraints without reading any workspace state."""
+    if standalone:
+        return LimitReport(
+            records=tuple(
+                replace(
+                    item,
+                    operation="extract_proposals",
+                    constraints=(
+                        LimitConstraint(path=item.path, value=None, state=LimitState.INAPPLICABLE),
+                    ),
+                )
+                if item.operation == "discover"
+                else item
+                for item in limits
+                if not item.path.startswith("discovery.")
+            )
+        )
+    return LimitReport(
+        records=tuple(
+            replace(
+                item, operation="discover", constraints=limits["discovery.call_timeout"].constraints
+            )
+            if item.path == "inference.call_timeout_seconds"
+            else item
+            for item in limits
+        )
+    )
 
 
 def _ontology_limits(*, name: str, options: dict[str, int | OntologyLimits | None]) -> LimitReport:

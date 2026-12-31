@@ -77,7 +77,15 @@ class StageInference:
             if output_tokens is not None
             else self._state.request.max_output_tokens,
             timeout_seconds=min(
-                self._state.request.timeout_seconds, self._state.config.standalone_timeout
+                (
+                    t
+                    for t in (
+                        self._state.request.timeout_seconds,
+                        self._state.config.standalone_timeout,
+                    )
+                    if t is not None
+                ),
+                default=None,
             ),
         )
         envelope = RecordCodec.to_value(
