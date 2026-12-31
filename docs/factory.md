@@ -1,7 +1,8 @@
 # Factory quick reference
 
 **Domain (Grok Bot)** runs the outer loop of Domain Kernel's software factory.
-Domain acts only when Matej asks. No proactive checks or monitoring. Matej's
+Domain acts only when a maintainer asks. No proactive checks or monitoring.
+A maintainer's
 [`ready-for-agent` label](agents/triage-labels.md) authorizes work on that issue.
 
 ## Change explainer for every PR
@@ -47,9 +48,9 @@ may omit it and skip the explainer steps below.
 
 7. With the PR gate passed and no independent review blockers, Domain may
    [merge](../CONTRIBUTING.md#review-and-merge) without asking, subject to the
-   limits below. Only Matej authorizes release or publication.
+   limits below. Only a maintainer can authorize release or publication.
 
-## Stop and escalate to Matej
+## Stop and escalate to a maintainer
 
 Stop for scope creep, any math or trust policy change, no draft within
 **60 minutes**, **4 hours** total including fixes and review, or a diff over

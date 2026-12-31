@@ -33,7 +33,7 @@ We welcome good-faith security research and responsible vulnerability disclosure
 
 Report suspected vulnerabilities privately using **Report a vulnerability** on the [GitHub Security Advisories page](https://github.com/matejpalenik/domain-kernel/security/advisories).
 
-If private vulnerability reporting is unavailable, contact the maintainer, [Matej Palenik](mailto:matejpale@gmail.com).
+If private vulnerability reporting is unavailable, contact [a maintainer](mailto:matejpale@gmail.com).
 
 Please do not disclose an unpatched vulnerability through a public GitHub issue, pull request or discussion.
 

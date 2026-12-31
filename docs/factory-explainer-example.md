@@ -70,7 +70,7 @@ It does not run a model, select an interpretation or set a passing threshold.
 | Grading | Use one approved interpretation per answer | Combine the best matches from several interpretations | Mixing interpretations could reward an answer that satisfies none of them. |
 | Corrections | Keep linked grades | Overwrite the old grade | A reviewer needs to reproduce the original decision after a correction. |
 
-### Decision needed from you
+### Decision needed from a maintainer
 
 None. The change has merged.
 

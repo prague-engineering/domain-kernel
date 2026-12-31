@@ -414,6 +414,7 @@ Open a pull request against `main` when your changes are ready for review.
 
 Start every PR description with the [change explainer](.github/pull_request_template.md)
 (600 words maximum). See the [worked example](docs/factory-explainer-example.md).
+Use `### Decision needed from a maintainer` even when no decision is pending.
 Keep the explainer current after fixes. Put extra details under a new `##` heading.
 
 Run `uv run --locked python -m development.change_explainer < pr-body.md` on

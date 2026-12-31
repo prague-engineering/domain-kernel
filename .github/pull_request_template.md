@@ -47,7 +47,7 @@
 | --- | --- | --- | --- |
 | <Decision> | <Choice> | <Alternative> | <Give a full-sentence reason and explain any change of plan.> |
 
-### Decision needed from you
+### Decision needed from a maintainer
 
 <Give options, tradeoffs and a recommendation for each question. Write "None" if nothing is open.>
 

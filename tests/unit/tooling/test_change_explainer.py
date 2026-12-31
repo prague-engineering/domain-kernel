@@ -27,6 +27,12 @@ def test_pr_templates_open_with_the_same_explainer(template: str) -> None:
     assert check(github) == []
 
 
+def test_decision_heading_must_identify_a_maintainer(template: str) -> None:
+    body = template.replace("### Decision needed from a maintainer", "### Decision needed")
+
+    assert check(body) == ["Missing heading: Decision needed from a maintainer"]
+
+
 def test_example_labels_the_copyable_section() -> None:
     document = _EXAMPLE.read_text(encoding="utf-8")
     start = document.index("## Change explainer")

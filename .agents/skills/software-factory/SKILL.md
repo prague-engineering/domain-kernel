@@ -1,7 +1,7 @@
 ---
 name: software-factory
 description: >-
-  Deliver a Domain Kernel issue labeled ready-for-agent by Matej through Domain,
+  Deliver a Domain Kernel issue labeled ready-for-agent by a maintainer through Domain,
   or perform one assigned factory role. Skip standalone issue drafting, design
   and PR review.
 ---
@@ -10,7 +10,7 @@ description: >-
 
 Start with the [factory quick reference](../../../docs/factory.md).
 **Domain (Grok Bot)** controls the outer loop of Domain Kernel's software
-factory. Domain acts only when Matej asks. Do not check for work or monitor
+factory. Domain acts only when a maintainer asks. Do not check for work or monitor
 issues or PRs proactively.
 
 Every PR must open with a [change explainer](../../../CONTRIBUTING.md#change-explainer).
@@ -40,10 +40,10 @@ is unavailable. Only threads waiting on something stay open.
 
 ## Admit and plan
 
-1. **Domain** — Select an open issue that Matej, the sole maintainer, labeled
-   [ready-for-agent](../../../docs/agents/triage-labels.md). Under his standing
-   grant, that label authorizes implementation, local commits, issue branch
-   pushes and opening or updating draft or ready PRs. This satisfies
+1. **Domain** — Select an open issue that a maintainer labeled
+   [ready-for-agent](../../../docs/agents/triage-labels.md). The label grants
+   standing authorization for implementation, local commits, pushes to the
+   issue branch and opening or updating draft or ready PRs. This satisfies
    [AGENTS.md](../../../AGENTS.md) and replaces separate per-issue grants.
 2. Skip issues with open PRs unless resuming that PR. Verify that blockers
    are closed and prerequisites integrated. For OwlStruct, require a published
@@ -57,7 +57,7 @@ is unavailable. Only threads waiting on something stay open.
    requirements to children, order dependencies and name the combined check.
    Each child needs its own admission and contract.
 5. **Domain** — Approve splits and contracts. Freeze the approved contract
-   before coding. Escalate changed requirements to Matej without editing it.
+   before coding. Escalate changed requirements to a maintainer without editing it.
 
 ## Deliver the PR
 
@@ -107,10 +107,10 @@ description via standard input. Require a passing result unless the PR is
 exempt. Every factory PR still requires all criteria, required checks,
 independent acceptance, CI and a clear independent review on the same head.
 
-Under Matej's standing grant, Domain may merge a factory PR without asking
+Under the maintainer's standing grant, Domain may merge a factory PR without asking
 once the PR gate passes and the independent reviewer reports no blockers.
 Follow the [merge requirements](../../../CONTRIBUTING.md#review-and-merge)
-and the stop rules below. Only Matej authorizes release or publication.
+and the stop rules below. Only a maintainer can authorize release or publication.
 Never release, publish or deploy as part of factory delivery.
 
 After merge, close or escalation, Domain immediately archives every settled
@@ -120,7 +120,7 @@ Use settle if archive is unavailable. Verify that only waiting threads remain op
 ## Stop and escalate
 
 Escalate scope creep, any change to math or trust policy, a budget overrun
-or the need for a fourth review round to Matej. Keep the original
+or the need for a fourth review round to a maintainer. Keep the original
 implementation start time and counts across restarts. Stop if there is no
 draft after **60 minutes**, **4 hours** elapse including reviews and fixes,
 or the diff from the frozen base exceeds **150%** of either the file or
@@ -128,6 +128,6 @@ line budget. Allow **3 reviews total**, including the initial review.
 If the third needs changes, stop before another fix or retry.
 
 Domain preserves the work and leaves a draft PR with an escalation note for
-Matej. Include the reason, head, unmet criteria, time, rounds, retry use,
+a maintainer. Include the reason, head, unmet criteria, time, rounds, retry use,
 diff against budget and decision needed. If posting is impossible, give
-Matej the note directly.
+a maintainer the note directly.

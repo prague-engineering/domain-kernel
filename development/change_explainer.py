@@ -15,7 +15,7 @@ _REQUIRED: Final = (
     "What you can now rely on",
     "How it was checked",
     "Decisions made during the issue",
-    "Decision needed from you",
+    "Decision needed from a maintainer",
 )
 _LABELS: Final = ("In one sentence", "Follow-ups")
 _SYMBOLS: Final = re.compile(r"[#*_`|\[\](){}<>~\\/-]+")

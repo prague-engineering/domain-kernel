@@ -69,8 +69,8 @@ may omit it and skip its check.
 ### Software factory
 
 Start with the [factory quick reference](docs/factory.md). Domain (Grok Bot)
-controls the factory and acts only when Matej asks. No proactive checks or
-monitoring. Matej's `ready-for-agent` label is the standing grant for that
+controls the factory and acts only when a maintainer asks. No proactive checks or
+monitoring. A maintainer's `ready-for-agent` label is the standing grant for that
 issue. The planner drafts the contract, Domain freezes it, and the implementer
 writes tests first for behavior changes. Domain opens a draft PR with the
 explainer first and runs the PR gate. Independent review against the frozen
@@ -80,8 +80,8 @@ Scoped checks must fail loudly on unmapped files and never skip silently.
 Results stay provisional until the full suite passes on `main`. Domain may
 merge a factory PR without asking once the gate passes and the independent
 reviewer reports no blockers. Escalate scope creep, math or trust policy
-changes, budget overruns or a fourth round to Matej. Only Matej authorizes
-release or publication. Domain archives settled T3 Code threads immediately
+changes, budget overruns or a fourth round to a maintainer. Only a maintainer
+can authorize release or publication. Domain archives settled T3 Code threads immediately
 or uses settle if archive is unavailable.
 
 ### Automatic cleanup
