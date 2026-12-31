@@ -1057,3 +1057,23 @@ async def test_exact_selection_parent(tmp_path: Path, database_backend: Database
     assert content != RecordCodec.encode(value=run)
     with pytest.raises(ValueError, match="experiment"):
         _ = RecordCodec.decode(content=content, expected=type(run))
+
+
+async def test_exact_selection_zero_units(
+    tmp_path: Path, database_backend: DatabaseBackend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model, project, _, fourth = await _exact_inputs(tmp_path, database_backend, V23Gateway())
+
+    def empty_parse(_self: _SinglePage, **_kwargs: object) -> Iterator[dk.CoverageUnit]:
+        return iter(())
+
+    monkeypatch.setattr(_SinglePage, "parse", empty_parse)
+    capture = await project.ingest_source_revision(
+        source_id=fourth.source_id, source=dk.PDF(path="guide.pdf", pages=[3])
+    )
+    original = await _register_exact(model, capture)
+    factory = database_backend.factory()
+    async with factory() as tx, tx.begin(read_only=True):
+        reopened = await tx.discovery_runs.get(scope=original.scope, run_id=original.id)
+    assert reopened.tasks[0].exact_coverage == ()
+    assert await _register_exact(model, capture) == original
