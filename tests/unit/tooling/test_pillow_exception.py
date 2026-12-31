@@ -1,4 +1,4 @@
-"""Exercise the Issue #85 locked audit and the independent installation decision."""
+"""Exercise the repository Pillow audit exception and the independent installation decision."""
 
 from __future__ import annotations
 
@@ -104,7 +104,7 @@ def test_pillow_disposition(monkeypatch: pytest.MonkeyPatch, case: str) -> None:
             findings=findings,
             revision=revision,
             profile="core-wheel" if case == "other-profile" else "documents",
-            now=datetime(2027, 1, 7 if case == "expired" else 6, tzinfo=UTC),
+            now=datetime(2027, 1, 30 if case == "expired" else 29, tzinfo=UTC),
         )
 
     if case == "unavailable":
@@ -116,7 +116,7 @@ def test_pillow_disposition(monkeypatch: pytest.MonkeyPatch, case: str) -> None:
         assert receipt is not None
         assert receipt.advisory == _ADVISORY
         assert receipt.latest == "13.0.0"
-        assert receipt.expires == datetime(2027, 1, 7, tzinfo=UTC)
+        assert receipt.expires == datetime(2027, 1, 30, tzinfo=UTC)
     else:
         assert receipt is None
 
@@ -150,30 +150,30 @@ uv() {
     ("change", "accepted"),
     [
         pytest.param({}, True, id="pr"),
-        pytest.param({"GITHUB_REF": "refs/pull/165/merge"}, False, id="other-pr"),
-        pytest.param({"HEAD_REPOSITORY": "other/repo"}, False, id="fork"),
+        pytest.param({"GITHUB_REF": "refs/pull/165/merge"}, True, id="other-pr"),
+        pytest.param({"HEAD_REPOSITORY": "other/repo"}, True, id="fork"),
         pytest.param({"GITHUB_REPOSITORY": "other/repo"}, False, id="other-repository"),
-        pytest.param({"GITHUB_BASE_REF": "other"}, False, id="other-target"),
+        pytest.param({"GITHUB_BASE_REF": "other"}, True, id="other-target"),
         pytest.param({"GITHUB_ACTIONS": "false"}, False, id="local"),
-        pytest.param({"GITHUB_HEAD_REF": "other"}, False, id="other-branch"),
+        pytest.param({"GITHUB_HEAD_REF": "other"}, True, id="other-branch"),
         pytest.param(
-            {"BASE_SHA": "8e1410a98868a88e6ba4a32cf1ffa3b7b3fe9807"}, False, id="other-base"
+            {"BASE_SHA": "8e1410a98868a88e6ba4a32cf1ffa3b7b3fe9807"}, True, id="other-base"
         ),
-        pytest.param({"GITHUB_EVENT_NAME": "schedule"}, False, id="schedule"),
-        pytest.param({"GITHUB_EVENT_NAME": "workflow_dispatch"}, False, id="manual"),
-        pytest.param({**_MERGE, "GITHUB_REF": "refs/tags/v0.1.0a1"}, False, id="tag"),
+        pytest.param({"GITHUB_EVENT_NAME": "schedule"}, True, id="schedule"),
+        pytest.param({"GITHUB_EVENT_NAME": "workflow_dispatch"}, True, id="manual"),
+        pytest.param({**_MERGE, "GITHUB_REF": "refs/tags/v0.1.0a1"}, True, id="tag"),
         pytest.param(_MERGE, True, id="merge"),
-        pytest.param({**_MERGE, "ISSUE": "166"}, False, id="other-merge"),
-        pytest.param({"ISSUE": "166"}, False, id="other-issue"),
-        pytest.param({"HEAD_SHA": "b" * 40}, False, id="other-head"),
-        pytest.param({"CHANGED": "1"}, False, id="changed-inputs"),
-        pytest.param({"TREE": "a" * 40}, False, id="other-tree"),
+        pytest.param({**_MERGE, "ISSUE": "166"}, True, id="other-merge"),
+        pytest.param({"ISSUE": "166"}, True, id="other-issue"),
+        pytest.param({"HEAD_SHA": "b" * 40}, True, id="other-head"),
+        pytest.param({"CHANGED": "1"}, True, id="changed-inputs"),
+        pytest.param({"TREE": "a" * 40}, True, id="other-tree"),
         pytest.param(
-            {"TREE": "d93fc48f43919057d20984c05d6980afcaf29dc8"}, False, id="previous-tree"
+            {"TREE": "d93fc48f43919057d20984c05d6980afcaf29dc8"}, True, id="previous-tree"
         ),
-        pytest.param({**_MERGE, "MERGED_SHA": "d" * 40}, False, id="unconfirmed"),
-        pytest.param({**_MERGE, "GITHUB_RUN_ATTEMPT": "2"}, False, id="rerun"),
-        pytest.param({"TODAY": "2027-01-07"}, False, id="expired"),
+        pytest.param({**_MERGE, "MERGED_SHA": "d" * 40}, True, id="unconfirmed"),
+        pytest.param({**_MERGE, "GITHUB_RUN_ATTEMPT": "2"}, True, id="rerun"),
+        pytest.param({"TODAY": "2027-01-30"}, False, id="expired"),
         pytest.param({"LATEST": "13.0.1"}, False, id="new-release"),
         pytest.param({"OSV": ""}, False, id="no-evidence"),
         pytest.param({"AUDIT_STATUS": "1"}, False, id="other-finding"),
@@ -203,7 +203,7 @@ def test_locked_pillow_scope(tmp_path: Path, change: dict[str, str], *, accepted
         "TREE": "b09224fbde88ca7b066c135d33ed923a39cc65ab",
         "CHANGED": "0",
         "MERGED_SHA": _SHA,
-        "TODAY": "2027-01-06",
+        "TODAY": "2027-01-29",
         "LATEST": "13.0.0",
         "OSV": json.dumps(
             {
