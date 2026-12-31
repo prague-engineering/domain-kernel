@@ -168,9 +168,9 @@ def test_minimatch_disposition(tmp_path: Path, case: str) -> None:
         "GITHUB_RUN_ATTEMPT": "2" if case == "rerun" else "1",
         "GITHUB_SHA": _SHA,
         "HEAD_REPOSITORY": "other/repo" if case == "fork" else _REPO,
-        "BASE_SHA": "d" * 40
+        "BASE_SHA": "8e1410a98868a88e6ba4a32cf1ffa3b7b3fe9807"
         if case == "other-base"
-        else "8e1410a98868a88e6ba4a32cf1ffa3b7b3fe9807",
+        else "7937ee335d153ce79ab7dc7a066d6d1d1f0f22e3",
         "NOW": {"expired": "1798838953", "missing-time": ""}.get(case, "1798838952"),
         "HEAD_SHA": "a" * 40 if case == "wrong-head" else _SHA,
         "TREE": "a" * 40 if case == "wrong-tree" else "b09224fbde88ca7b066c135d33ed923a39cc65ab",

@@ -58,6 +58,16 @@ Use the existing architecture chapters for maintained contracts, `docs/evidence/
 for repository evidence and ignored `local/` for temporary work. Feedback capture
 is off by default. Installation grants no permission to record or share feedback.
 
+### Automatic cleanup
+
+Each agent cleans up the disposable environments and linked worktrees it creates.
+Follow the [cleanup procedure](.agents/skills/domain-kernel-testing/references/cleanup.md)
+when setting up the task, after the last check or review that needs each resource,
+and before handoff. Preserve and verify evidence outside disposable paths first.
+Remove completed task worktrees from a retained checkout. Keep active, shared,
+dirty or uncertain resources and report what remains and why. Never weaken a
+check or its isolation to save space.
+
 ### Supporting guidance
 
 - Use [issue tracker guidance](docs/agents/issue-tracker.md) for issues, specs, tickets, and blockers.

@@ -20,7 +20,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 _ADVISORY = "GHSA-rr9w-vmjp-9cg9"
-_BASE = "8e1410a98868a88e6ba4a32cf1ffa3b7b3fe9807"
+_BASE = "7937ee335d153ce79ab7dc7a066d6d1d1f0f22e3"
 _REPO = "prague-engineering/domain-kernel"
 _BRANCH = "feat/85-discovery-execution-limits"
 _SHA = "c" * 40
@@ -157,7 +157,7 @@ uv() {
         pytest.param({"GITHUB_ACTIONS": "false"}, False, id="local"),
         pytest.param({"GITHUB_HEAD_REF": "other"}, False, id="other-branch"),
         pytest.param(
-            {"BASE_SHA": "d31793e4174d25b5003ad9f31f87545df1c38eaf"}, False, id="other-base"
+            {"BASE_SHA": "8e1410a98868a88e6ba4a32cf1ffa3b7b3fe9807"}, False, id="other-base"
         ),
         pytest.param({"GITHUB_EVENT_NAME": "schedule"}, False, id="schedule"),
         pytest.param({"GITHUB_EVENT_NAME": "workflow_dispatch"}, False, id="manual"),
