@@ -1,0 +1,5 @@
+name = "factory_implementer"
+description = "Implement a frozen Domain Kernel factory contract or fix its blockers."
+model = "gpt-6.3-astra"
+model_reasoning_effort = "medium"
+developer_instructions = "Follow $software-factory as the implementer. Commit locally and return the commit SHA and check evidence to Atlas. Leave GitHub writes to Atlas."

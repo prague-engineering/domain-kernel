@@ -44,6 +44,7 @@ Select additional skills by task. Routine changes need only the applicable ones.
 | Task | Shared method or project extension |
 |---|---|
 | Draft, refine or review an implementation or dependency maintenance issue | [GitHub Issue Engineering Standard](.agents/skills/github-issue-engineering-standards/SKILL.md) |
+| Deliver an admitted `ready-for-agent` issue as a reviewed draft PR | [Software factory](.agents/skills/software-factory/SKILL.md) |
 | Resolve a design decision, migration or interface change | [Technical design](.agents/skills/technical-design/SKILL.md) |
 | Investigate a defect with an uncertain cause | [Debugging](.agents/skills/debugging/SKILL.md) |
 | Develop behavior with TDD or select SDK, database, package or notebook checks | [Domain Kernel testing](.agents/skills/domain-kernel-testing/SKILL.md) |
