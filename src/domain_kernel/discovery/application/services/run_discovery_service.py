@@ -134,7 +134,7 @@ class RunDiscoveryService(RunDiscovery):
         """Register discovery intent before performing any inference or review preparation."""
         actor = command.actor
         context = command.context
-        sources = command.sources
+        captures = command.captures
         additional_instructions = command.additional_instructions
         prompt_override = command.prompt_override
         on_progress = command.on_progress
@@ -145,11 +145,19 @@ class RunDiscoveryService(RunDiscovery):
                 message="Configure a model gateway to discover source meanings."
             )
 
-        revisions = SequenceValidation.snapshot_sequence(
-            items=sources, item_type=SourceRevision, field="Source revisions"
-        )
-        if not revisions or len(set(revisions)) != len(revisions):
-            raise ValueError("Select distinct exact ingested source revisions.")
+        if captures:
+            tasks = tuple(
+                SourceCheckpoint(source=item.revision, exact_processing=item.processing_fingerprint)
+                for item in captures
+            )
+            revisions = tuple(task.source for task in tasks)
+        else:
+            revisions = SequenceValidation.snapshot_sequence(
+                items=command.sources, item_type=SourceRevision, field="Source revisions"
+            )
+            if not revisions or len(set(revisions)) != len(revisions):
+                raise ValueError("Select distinct exact ingested source revisions.")
+            tasks = tuple(SourceCheckpoint(source=item) for item in revisions)
 
         if any(item.project_id != self._scope.project_id for item in revisions):
             raise ScopeMismatchError
@@ -195,12 +203,12 @@ class RunDiscoveryService(RunDiscovery):
                 ),
                 actor=actor,
                 schema_json=schema,
-                tasks=tuple(SourceCheckpoint(source=item) for item in revisions),
+                tasks=tasks,
                 workflow_profile=self._extraction.workflow_profile,
                 schema_version=SchemaDiscoveryPolicy.SCHEMA_V23,
             ),
         )
-        if run.snapshot.status in _IN_FLIGHT:
+        if not run.exact and run.snapshot.status in _IN_FLIGHT:
             return await self._advance(run=run, on_progress=on_progress)
 
         return run.snapshot
@@ -257,7 +265,15 @@ class RunDiscoveryService(RunDiscovery):
                 )
                 await self._check_experiment_parent(transaction=transaction, parent=parent)
             new = await DiscoveryIntent.capture(
-                run=new, transaction=transaction, key=key, policy=policy
+                run=new,
+                transaction=transaction,
+                key=key,
+                policy=policy,
+                processings=await DiscoveryIntent.verify_captures(
+                    run=new, transaction=transaction, captures=command.captures
+                )
+                if new.exact
+                else None,
             )
             request = Invocation.resolve(
                 project_id=self._scope.project_id,
@@ -272,7 +288,7 @@ class RunDiscoveryService(RunDiscovery):
             try:
                 claim = await transaction.operations.claim(invocation=request, owner=owner)
             except IdempotencyConflictError:
-                if parent is not None:
+                if parent is not None or new.exact:
                     raise
                 intent = DiscoveryIntent.current(
                     revisions=tuple(task.source for task in new.tasks), prompt=new.snapshot.prompt
@@ -391,6 +407,10 @@ class RunDiscoveryService(RunDiscovery):
 
         async with self._transaction() as transaction:
             parent = await transaction.discovery_runs.get(scope=self._scope, run_id=run_id)
+            if parent.exact:
+                raise StaleStateError(
+                    message="Exact registrations require processing-aware execution."
+                )
             self._guidance.require_read(prompt=parent.snapshot.prompt, run_id=run_id)
             self._extraction.require_guidance(prompt=parent.snapshot.prompt)
             if parent.workflow_profile != self._extraction.workflow_profile:
@@ -442,7 +462,11 @@ class RunDiscoveryService(RunDiscovery):
                 scope=self._scope, run_id=parent.snapshot.id, version=parent.snapshot.version
             )
             new = await DiscoveryIntent.capture(
-                run=new, transaction=transaction, key=key, policy=policy, parent=parent
+                run=new,
+                transaction=transaction,
+                key=key,
+                policy=policy,
+                processings=parent.selected_processings,
             )
             binding = DiscoveryIntent.binding(run=new)
             chain = Invocation.resolve(
@@ -520,6 +544,10 @@ class RunDiscoveryService(RunDiscovery):
         """Check stable delivery facts before claiming work. No key I/O in a transaction."""
         async with self._resources() as transaction, transaction.begin(read_only=True):
             stored = await transaction.discovery_runs.get(scope=self._scope, run_id=run_id)
+            if stored.exact:
+                raise StaleStateError(
+                    message="Exact registrations require processing-aware execution."
+                )
             ledger = stored.ledger
             if reply is not None:
                 self._verify_supplied(stored, reply)

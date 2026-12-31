@@ -58,10 +58,13 @@ class DiscoveryRun:
         )
         if (
             not tasks
-            or len({item.source for item in tasks}) != len(tasks)
+            or len({(item.source, item.exact_processing) for item in tasks}) != len(tasks)
+            or len({item.exact_processing is None for item in tasks}) != 1
             or any(item.source.project_id != self.snapshot.scope.project_id for item in tasks)
         ):
-            raise ValueError("Use distinct source checkpoints scoped to this project.")
+            raise ValueError(
+                "Use distinct exact captures or distinct revisions scoped to this project."
+            )
 
         if self.ledger is not None and (
             len(self.ledger.processings) != len(tasks)
@@ -69,6 +72,12 @@ class DiscoveryRun:
             or any(item.run_id != self.snapshot.id for item in self.ledger.index)
         ):
             raise ValueError("Keep the processing selection of every source in run order.")
+        if (
+            tasks[0].exact_processing is not None
+            and self.ledger is not None
+            and (self.ledger.processings != tuple((item.exact_processing,) for item in tasks))
+        ):
+            raise ValueError("Bind every exact checkpoint to its registered processing.")
         object.__setattr__(self, "tasks", tasks)
 
         history = SequenceValidation.snapshot_sequence(
@@ -84,6 +93,11 @@ class DiscoveryRun:
         ):
             raise ValueError("Keep the ordered terminal outcomes for these exact inputs.")
         object.__setattr__(self, "previous_outcomes", history)
+
+    @property
+    def exact(self) -> bool:
+        """Identify registrations that require processing-aware execution."""
+        return self.tasks[0].exact_processing is not None
 
     @property
     def selected_processings(self) -> tuple[tuple[str, ...], ...] | None:
@@ -120,6 +134,8 @@ class DiscoveryRun:
         task: SourceCheckpoint | None = None,
     ) -> DiscoveryRun:
         """Record a stage or advance exactly one source while preserving earlier work."""
+        if self.exact:
+            raise ValueError("Exact registrations require processing-aware execution.")
         tasks = self.tasks
         snapshot = self.snapshot
         draft_id = snapshot.discovery_id

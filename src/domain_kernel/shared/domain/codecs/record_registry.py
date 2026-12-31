@@ -944,7 +944,7 @@ OMIT_EMPTY_GROUP_FIELDS = {
     ),
     "RelationshipDefinition": frozenset({"relation_type"}),
     "ProcessingRecord": frozenset({"parser_options"}),
-    "SourceCheckpoint": frozenset({"completed_processing"}),
+    "SourceCheckpoint": frozenset({"completed_processing", "exact_processing"}),
     "OriginalWriteIntent": frozenset({"document", "excerpts"}),
     "AuthoredContent": frozenset({"schema_origins"}),
     "ReviseDefinition": frozenset({"proposed_support", "evidence"}),

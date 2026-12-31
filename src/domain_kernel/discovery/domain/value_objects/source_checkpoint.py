@@ -8,6 +8,7 @@ from domain_kernel.discovery.domain.identifiers.discovery_draft_id import Discov
 from domain_kernel.discovery.domain.value_objects.discovery_failure import DiscoveryFailure
 from domain_kernel.reconciliation.domain.identifiers.alignment_id import AlignmentId
 from domain_kernel.shared.validators.runtime_type_validation import RuntimeTypeValidation
+from domain_kernel.shared.validators.text_validation import TextValidation
 from domain_kernel.sources.domain.models import SourceRevision
 
 
@@ -19,6 +20,7 @@ class SourceCheckpoint:
     draft_id: DiscoveryDraftId | None = None
     alignment_id: AlignmentId | None = None
     failure: DiscoveryFailure | None = None
+    exact_processing: str | None = field(default=None, metadata={"omit_none": True})
     completed_processing: str | None = field(default=None, metadata={"omit_none": True})
 
     def __post_init__(self) -> None:
@@ -26,6 +28,10 @@ class SourceCheckpoint:
         RuntimeTypeValidation.require_exact(
             value=self.source, expected=SourceRevision, field="Checkpoint source"
         )
+        if self.exact_processing is not None:
+            TextValidation.require_text(value=self.exact_processing, field="Exact processing")
+            if self.completed_processing is not None:
+                raise ValueError("Keep the registered processing of an exact checkpoint.")
         if self.draft_id is not None:
             RuntimeTypeValidation.require_exact(
                 value=self.draft_id, expected=DiscoveryDraftId, field="Draft ID"
