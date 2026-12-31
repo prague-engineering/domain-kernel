@@ -43,13 +43,21 @@ class PipelineDescriptor:
         """Identify an explicit declaration without granting execution authority."""
         return self.reinvocation_safety is ReinvocationSafety.SAFE
 
-    def require_compatible(self) -> None:
-        """Refuse an incompatible descriptor before invoking a strategy."""
+    def require_compatible(self, *, reinvocation: bool = False) -> None:
+        """Check declarations for fresh or repeat setup without authorizing entry."""
         if self.contract_major != 1:
             raise ProposalValidationError(
                 issue=Issue(
                     code="contract_major",
                     path=("descriptor", "contract_major"),
                     message="Use discovery contract major 1.",
+                )
+            )
+        if reinvocation and not self.declares_safe:
+            raise ProposalValidationError(
+                issue=Issue(
+                    code="reinvocation_safety",
+                    path=("descriptor", "reinvocation_safety"),
+                    message="Repeating discovery requires an explicit SAFE declaration.",
                 )
             )

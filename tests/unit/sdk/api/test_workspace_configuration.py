@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, override
 import pytest
 from pydantic import ValidationError
 
+import domain_kernel as dk
 from domain_kernel import Client, ConfigurationError, ConfigurationSource, DatabaseInitialization
 from domain_kernel._settings import load_settings
 from domain_kernel.configuration import ClientConfiguration, Env, FilesystemReader, PostgreSQL
@@ -147,3 +148,32 @@ credentials = "s3"
 """)
     with pytest.raises(ConfigurationError, match="bindings"):
         _ = ClientConfiguration.from_toml(path=path)
+
+
+def test_reader_report_is_detached_and_local(tmp_path: Path) -> None:
+    class Reader:
+        descriptor: dk.PipelineDescriptor = dk.PipelineDescriptor(
+            name="rules",
+            version="2",
+            kinds=(dk.DefinitionKind.RULE,),
+            reinvocation_safety=dk.ReinvocationSafety.UNKNOWN,
+        )
+
+        async def discover(self, *, request: dk.DiscoveryInput) -> dk.ProposalBatch:
+            del request
+            raise AssertionError("Inspection entered the reader")
+
+    reader = Reader()
+    original = reader.descriptor
+    bindings = dk.ClientIntegrations(discovery_pipeline=reader)
+    client = Client(config=ClientConfiguration(base_dir=tmp_path), integrations=bindings)
+    reader.descriptor = dk.PipelineDescriptor(
+        name="changed", version="3", kinds=(dk.DefinitionKind.CONCEPT,)
+    )
+    report = client.inspect_configuration()
+    assert report.discovery_reader == original
+    assert report.discovery_reader is not original
+    assert report.supports_schema_discovery is None
+    assert report.integrations == ("discovery_pipeline",)
+    assert "Reader object" not in repr(bindings)
+    assert not (tmp_path / ".domain-kernel").exists()

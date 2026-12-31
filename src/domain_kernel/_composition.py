@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING, final, override
 
@@ -20,17 +20,24 @@ from domain_kernel.configuration import (
     SharePointReader,
     SQLite,
 )
+from domain_kernel.configuration_error import ConfigurationError
 from domain_kernel.diagnostics import (
     ConfigurationReport,
     ConfigurationSetting,
     ConfigurationSource,
     DatabaseInitialization,
 )
+from domain_kernel.discovery.application.protocols.schema_discovery_gateway import (
+    SchemaDiscoveryGateway,
+)
+from domain_kernel.discovery.domain.policies.schema_discovery_policy import SchemaDiscoveryPolicy
+from domain_kernel.discovery.domain.value_objects.pipeline_descriptor import PipelineDescriptor
 from domain_kernel.limits import LimitOrigin
 from domain_kernel.modeling.application.dependencies import DependencyTransaction
 from domain_kernel.modeling.application.exports import ExportDestination
 from domain_kernel.modeling.application.services.manage_models_service import ManageModelsService
 from domain_kernel.modeling.application.validation_ports import SemanticValidator
+from domain_kernel.modeling.domain.enums.definition_kind import DefinitionKind
 from domain_kernel.projects.application.services.manage_projects_service import (
     ManageProjectsService,
 )
@@ -39,8 +46,10 @@ from domain_kernel.reference_packs.application.selection_ports import PackSelect
 from domain_kernel.review.application.ports import ReviewTransaction
 from domain_kernel.shared.application.protocols.artifact_store import ArtifactStore
 from domain_kernel.shared.application.protocols.unit_of_work_factory import UnitOfWorkFactory
+from domain_kernel.shared.diagnostics.issue import Issue
 from domain_kernel.shared.errors.missing_capability_error import MissingCapabilityError
 from domain_kernel.shared.errors.unsupported_capability_error import UnsupportedCapabilityError
+from domain_kernel.shared.validators.runtime_type_validation import RuntimeTypeValidation
 from domain_kernel.shared.validators.sequence_validation import SequenceValidation
 from domain_kernel.shared.validators.text_validation import TextValidation
 from domain_kernel.sources.application.ports import (
@@ -74,6 +83,7 @@ if TYPE_CHECKING:
     from domain_kernel._database import SQLiteSettings, SQLiteUnitOfWorkFactory
     from domain_kernel._settings import RuntimeSettings
     from domain_kernel.data_handling import DataAuthority
+    from domain_kernel.discovery.api.discovery_pipeline import DiscoveryPipeline
     from domain_kernel.modeling.application.protocols.manage_models import ManageModels
     from domain_kernel.modeling.domain.interchange import ProjectionAuthority
     from domain_kernel.projects.application.protocols.manage_projects import ManageProjects
@@ -94,6 +104,7 @@ class ClientIntegrations:
     similarity_scorer: SimilarityScorer | None = None
     projection_authority: ProjectionAuthority | None = None
     data_authority: DataAuthority | None = None
+    discovery_pipeline: DiscoveryPipeline | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         """Validate and snapshot caller-owned extension bindings."""
@@ -422,11 +433,36 @@ def _parser_assets(*, runtime: SourceRuntime) -> tuple[str, ...]:
     return tuple(names)
 
 
+def select_custom_reader(
+    *, pipeline: DiscoveryPipeline | None, gateway: object
+) -> PipelineDescriptor | None:
+    """Validate a fresh selection before binding any extraction workflow."""
+    if pipeline is None:
+        return None
+    if gateway is not None:
+        raise ConfigurationError(
+            issues=(
+                Issue(
+                    path=("discovery_pipeline",),
+                    code="ambiguous_reader",
+                    message="Configure only one of discovery_pipeline and model_gateway.",
+                ),
+            )
+        )
+    descriptor = pipeline.descriptor
+    RuntimeTypeValidation.require_exact(
+        value=descriptor, expected=PipelineDescriptor, field="Discovery pipeline descriptor"
+    )
+    descriptor.require_compatible()
+    return replace(descriptor)
+
+
 def configuration_report(
     *,
     settings: RuntimeSettings,
     runtime: SourceRuntime,
     gateway: object,
+    custom_reader: PipelineDescriptor | None,
     artifact_stores: tuple[str, ...],
 ) -> ConfigurationReport:
     """Capture allowlisted settings without probing any configured capability."""
@@ -437,8 +473,21 @@ def configuration_report(
         else DatabaseInitialization.AUTOMATIC
     )
     enabled: list[str] = []
-    if config.model_gateway is not None:
+    descriptor = None
+    structured = None
+    if custom_reader is not None:
+        enabled.append("discovery_pipeline")
+        descriptor = custom_reader
+    elif gateway is not None:
         enabled.append("model_gateway")
+        structured = (
+            isinstance(gateway, SchemaDiscoveryGateway) and gateway.supports_schema_discovery
+        )
+        descriptor = PipelineDescriptor(
+            name="domain-kernel/schema-discovery",
+            version=SchemaDiscoveryPolicy.SCHEMA_V23,
+            kinds=(DefinitionKind.CONCEPT, DefinitionKind.RELATIONSHIP),
+        )
     retention, inference, local, limits = inspect_handling(
         settings=settings,
         gateway=gateway,
@@ -456,6 +505,8 @@ def configuration_report(
         base_dir=settings.base_dir,
         database_initialization=mode,
         integrations=tuple(enabled),
+        discovery_reader=descriptor,
+        supports_schema_discovery=structured,
         settings=(
             ConfigurationSetting(path=("database", "type"), value=config.database.type),
             ConfigurationSetting(
