@@ -364,7 +364,9 @@ class ReadEvidenceService:
         seen: set[EvidenceCaptureId] = set()
         await lease.verify()
         processings = (
-            selections.selected_processings if isinstance(selections, DiscoveryRun) else None
+            await lease.registered_processings(run=selections)
+            if isinstance(selections, DiscoveryRun)
+            else None
         )
         for index in range(count):
             try:

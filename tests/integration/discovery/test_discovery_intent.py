@@ -1191,6 +1191,50 @@ async def test_registered_reader_order(tmp_path: Path, database_backend: Databas
     assert not gateway.requests
 
 
+@pytest.mark.parametrize("change", ["substitute", "omit", "reverse", "role"])
+async def test_registered_reader_correspondence_with_persisted_selection(
+    tmp_path: Path, database_backend: DatabaseBackend, change: str
+) -> None:
+    gateway = V23Gateway()
+    model, _, batch, fourth = await _exact_inputs(tmp_path, database_backend, gateway)
+    first, second = (item.ingested_source for item in batch.successes)
+    original = await _register_exact(model, (first, second))
+    selection = {
+        "substitute": (first, fourth),
+        "omit": (first,),
+        "reverse": (second, first),
+        "role": (first, second),
+    }[change]
+    options = dk.SchemaDiscoveryOptions(
+        source_context=(dk.DiscoverySourceContext(revision=first.revision, role="policy"),)
+    )
+    alternate = await _register_exact(
+        model, selection, key="alternate", options=options if change == "role" else None
+    )
+    factory = database_backend.factory()
+    async with factory() as tx, tx.begin(read_only=True):
+        run = await tx.discovery_runs.get(scope=original.scope, run_id=original.id)
+        other = await tx.discovery_runs.get(scope=alternate.scope, run_id=alternate.id)
+    assert run.ledger is not None
+    assert other.ledger is not None
+    prompt = replace(run.snapshot.prompt, schema_options=other.snapshot.prompt.schema_options)
+    candidate = replace(
+        run,
+        tasks=other.tasks,
+        ledger=replace(run.ledger, processings=other.ledger.processings),
+        snapshot=replace(run.snapshot, prompt=prompt),
+    )
+    with pytest.raises(dk.EvidenceReadError) as error:
+        async with _registered(database_backend, run, candidate=candidate):
+            pytest.fail("Delivered a different registration under the original lease")
+    assert error.value.reason is dk.EvidenceReadReason.CAPTURE_NOT_AUTHORIZED
+    async with _registered(database_backend, run) as service:
+        assert len(service.manifest.captures) == len(batch.successes)
+        page = await dk.EvidenceReader(service=service).page(byte_limit=4096)
+        assert page.entries[0].evidence_id == first.evidence[0].id
+    assert not gateway.requests
+
+
 async def test_registered_reader_correspondence(
     tmp_path: Path, database_backend: DatabaseBackend, monkeypatch: pytest.MonkeyPatch
 ) -> None:
