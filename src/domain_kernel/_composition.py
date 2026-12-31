@@ -27,6 +27,7 @@ from domain_kernel.diagnostics import (
     ConfigurationSource,
     DatabaseInitialization,
 )
+from domain_kernel.discovery.application.policies.attempt_policy import AttemptPolicy
 from domain_kernel.discovery.application.protocols.schema_discovery_gateway import (
     SchemaDiscoveryGateway,
 )
@@ -477,11 +478,16 @@ def configuration_report(
     structured = None
     if custom_reader is not None:
         enabled.append("discovery_pipeline")
-        descriptor = custom_reader
+        descriptor = replace(
+            custom_reader,
+            name=AttemptPolicy.identifier(custom_reader.name) or "[redacted]",
+            version=AttemptPolicy.identifier(custom_reader.version) or "[redacted]",
+        )
     elif gateway is not None:
         enabled.append("model_gateway")
         structured = (
-            isinstance(gateway, SchemaDiscoveryGateway) and gateway.supports_schema_discovery
+            isinstance(gateway, SchemaDiscoveryGateway)
+            and gateway.supports_schema_discovery is True
         )
         descriptor = PipelineDescriptor(
             name="domain-kernel/schema-discovery",

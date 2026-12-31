@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING, override
 
 import pytest
@@ -150,11 +151,21 @@ credentials = "s3"
         _ = ClientConfiguration.from_toml(path=path)
 
 
-def test_reader_report_is_detached_and_local(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("name", "version", "public_name", "public_version"),
+    [
+        ("rules", "2", "rules", "2"),
+        ("sk-synthetic", "2", "[redacted]", "2"),
+        ("rules", "ghp_synthetic", "rules", "[redacted]"),
+    ],
+)
+def test_reader_report_is_detached_and_local(
+    tmp_path: Path, name: str, version: str, public_name: str, public_version: str
+) -> None:
     class Reader:
         descriptor: dk.PipelineDescriptor = dk.PipelineDescriptor(
-            name="rules",
-            version="2",
+            name=name,
+            version=version,
             kinds=(dk.DefinitionKind.RULE,),
             reinvocation_safety=dk.ReinvocationSafety.UNKNOWN,
         )
@@ -171,7 +182,8 @@ def test_reader_report_is_detached_and_local(tmp_path: Path) -> None:
         name="changed", version="3", kinds=(dk.DefinitionKind.CONCEPT,)
     )
     report = client.inspect_configuration()
-    assert report.discovery_reader == original
+    assert report.discovery_reader == replace(original, name=public_name, version=public_version)
+    assert "synthetic" not in repr(report)
     assert report.discovery_reader is not original
     assert report.supports_schema_discovery is None
     assert report.integrations == ("discovery_pipeline",)

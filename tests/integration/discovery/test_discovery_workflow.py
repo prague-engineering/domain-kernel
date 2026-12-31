@@ -451,3 +451,45 @@ async def test_setup_refusals_precede_registration(
     _ = await ready.discover(sources=(revision,))
     assert gateway.requests
     assert (await ready.list_discovery_runs()).items
+
+
+class _InvalidCapability:
+    def supports_schema_discovery(self) -> bool:
+        raise AssertionError("A capability method must never be called")
+
+
+@pytest.mark.parametrize(
+    "capability", [_InvalidCapability().supports_schema_discovery, "false", [True], 1]
+)
+@pytest.mark.parametrize("inspect_only", [True, False])
+async def test_invalid_capability_is_unsupported(
+    tmp_path: Path, database_backend: DatabaseBackend, capability: object, *, inspect_only: bool
+) -> None:
+    gateway = V23Gateway()
+    config = database_backend.config
+    with patch.object(gateway, "supports_schema_discovery", new=capability):
+        if inspect_only:
+            bound = config.model_copy(update={"model_gateway": fixture_gateway(gateway)})
+            assert Client(config=bound).inspect_configuration().supports_schema_discovery is False
+            assert not gateway.requests
+            return
+        model, revision = await create_discovery_workspace(
+            path=tmp_path, gateway=gateway, config=config
+        )
+        with pytest.raises(dk.MissingCapabilityError, match="structured schema discovery"):
+            _ = await model.discover(sources=(revision,))
+    project = await Client(config=config).get_project(name="recruitment")
+    reopened = await project.get_model(name="locators")
+    assert not (await reopened.list_discovery_runs()).items
+    assert not gateway.requests
+
+
+async def test_staged_gateway_requires_boolean_support(tmp_path: Path) -> None:
+    gateway = V23Gateway()
+    graph = LangGraphDiscoveryGateway(
+        gateway=fixture_gateway(gateway), directory=tmp_path / "graph", profile="example"
+    )
+    with patch.object(gateway, "supports_schema_discovery", new="false"):
+        config = ClientConfiguration(base_dir=tmp_path, model_gateway=graph)
+        assert Client(config=config).inspect_configuration().supports_schema_discovery is False
+        assert not gateway.requests

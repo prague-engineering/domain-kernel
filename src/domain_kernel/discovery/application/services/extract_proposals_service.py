@@ -176,7 +176,10 @@ class ExtractProposalsService(ExtractProposals):
     def require_discovery(self) -> None:
         """Reject gateways that cannot accept structured discovery requests."""
         gateway = self._settings.gateway
-        if not isinstance(gateway, SchemaDiscoveryGateway) or not gateway.supports_schema_discovery:
+        if (
+            not isinstance(gateway, SchemaDiscoveryGateway)
+            or gateway.supports_schema_discovery is not True
+        ):
             raise MissingCapabilityError(
                 message="Configure a gateway that supports structured schema discovery."
             )
