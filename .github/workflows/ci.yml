@@ -722,9 +722,6 @@ jobs:
 
   docs_security:
     name: Documentation dependency security
-    permissions:
-      contents: read
-      pull-requests: read
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -741,15 +738,7 @@ jobs:
           run_install: false
       - run: pnpm install --frozen-lockfile
       - name: Audit documentation dependencies
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
-          HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          GH_TOKEN: >-
-            ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main' ||
-            github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository &&
-            github.head_ref == 'feat/85-discovery-execution-limits') && github.token || '' }}
-        run: bash development/audit_docs.sh
+        run: pnpm audit:docs
 
   pages:
     name: Publish documentation
