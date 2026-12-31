@@ -132,7 +132,6 @@ class RunDiscoveryService(RunDiscovery):
     @override
     async def discover(self, *, command: StartDiscoveryCommand) -> DiscoveryResult:
         """Register discovery intent before performing any inference or review preparation."""
-        actor = command.actor
         context = command.context
         captures = command.captures
         additional_instructions = command.additional_instructions
@@ -146,18 +145,13 @@ class RunDiscoveryService(RunDiscovery):
             )
 
         if captures:
-            tasks = tuple(
-                SourceCheckpoint(source=item.revision, exact_processing=item.processing_fingerprint)
-                for item in captures
-            )
-            revisions = tuple(task.source for task in tasks)
+            revisions = tuple(item.revision for item in captures)
         else:
             revisions = SequenceValidation.snapshot_sequence(
                 items=command.sources, item_type=SourceRevision, field="Source revisions"
             )
             if not revisions or len(set(revisions)) != len(revisions):
                 raise ValueError("Select distinct exact ingested source revisions.")
-            tasks = tuple(SourceCheckpoint(source=item) for item in revisions)
 
         if any(item.project_id != self._scope.project_id for item in revisions):
             raise ScopeMismatchError
@@ -188,25 +182,20 @@ class RunDiscoveryService(RunDiscovery):
         run = await self._register(
             command=command,
             extraction=self._extraction,
-            new=DiscoveryRun(
-                snapshot=DiscoveryResult(
-                    id=DiscoveryRunId(value=uuid4().hex),
-                    scope=self._scope,
-                    version=1,
-                    status=RunStatus.INGESTING,
-                    failures=(),
-                    discovery_id=None,
-                    reconciliation_id=None,
-                    context=context,
-                    prompt=prompt,
-                    experiment_from_id=None if parent is None else parent.id,
-                ),
-                actor=actor,
-                schema_json=schema,
-                tasks=tasks,
-                workflow_profile=self._extraction.workflow_profile,
-                schema_version=SchemaDiscoveryPolicy.SCHEMA_V23,
+            snapshot=DiscoveryResult(
+                id=DiscoveryRunId(value=uuid4().hex),
+                scope=self._scope,
+                version=1,
+                status=RunStatus.INGESTING,
+                failures=(),
+                discovery_id=None,
+                reconciliation_id=None,
+                context=context,
+                prompt=prompt,
+                experiment_from_id=None if parent is None else parent.id,
             ),
+            schema=schema,
+            revisions=revisions,
         )
         if not run.exact and run.snapshot.status in _IN_FLIGHT:
             return await self._advance(run=run, on_progress=on_progress)
@@ -250,7 +239,13 @@ class RunDiscoveryService(RunDiscovery):
             raise IdempotencyConflictError from None
 
     async def _register(
-        self, *, command: StartDiscoveryCommand, extraction: ExtractProposals, new: DiscoveryRun
+        self,
+        *,
+        command: StartDiscoveryCommand,
+        extraction: ExtractProposals,
+        snapshot: DiscoveryResult,
+        schema: str,
+        revisions: tuple[SourceRevision, ...],
     ) -> DiscoveryRun:
         """Check the parent, pin processing, and register one run before inference."""
         parent = command.experiment_from
@@ -264,16 +259,26 @@ class RunDiscoveryService(RunDiscovery):
                     scope=self._scope, run_id=parent.id, version=parent.version
                 )
                 await self._check_experiment_parent(transaction=transaction, parent=parent)
+            tasks = (
+                await DiscoveryIntent.verify_captures(
+                    transaction=transaction, captures=command.captures
+                )
+                if command.captures
+                else tuple(SourceCheckpoint(source=item) for item in revisions)
+            )
             new = await DiscoveryIntent.capture(
-                run=new,
+                run=DiscoveryRun(
+                    snapshot=snapshot,
+                    actor=command.actor,
+                    schema_json=schema,
+                    tasks=tasks,
+                    workflow_profile=extraction.workflow_profile,
+                    schema_version=SchemaDiscoveryPolicy.SCHEMA_V23,
+                ),
                 transaction=transaction,
                 key=key,
                 policy=policy,
-                processings=await DiscoveryIntent.verify_captures(
-                    run=new, transaction=transaction, captures=command.captures
-                )
-                if new.exact
-                else None,
+                processings=None,
             )
             request = Invocation.resolve(
                 project_id=self._scope.project_id,

@@ -20,7 +20,10 @@ from domain_kernel.discovery.application.services.extract_proposals_service impo
 )
 from domain_kernel.discovery.application.services.run_discovery_service import RunDiscoveryService
 from domain_kernel.discovery.application.value_objects.execution_key import ExecutionKey
+from domain_kernel.shared.canonical_json import CanonicalJson
+from domain_kernel.shared.domain.codecs.record_codec import RecordCodec
 from domain_kernel.shared.infrastructure.persistence.record_key import RecordKey
+from domain_kernel.sources.application.capture_access import CaptureRepository
 from tests.support.discovery.create_discovery_workspace import (
     DISCOVERY_STATEMENT,
     create_discovery_workspace,
@@ -885,23 +888,22 @@ async def test_exact_selection_registration(
         assert (
             run.selected_processings == run.ledger.processings == tuple((p,) for _, p in inventory)
         )
+        assert isinstance(tx.sources, CaptureRepository)
+        pins = [await tx.sources.pin_capture(inspected=item) for item in selected]
         assert run.ledger.intent == _expected_intent(
             oracle=Oracle(tmp_path),
             state=state,
             inventory=inventory,
             policy=run.ledger.profile.identity,
-            link=("exact",),
+            link=("exact", wire(tuple((pin.identity, pin.coverage) for pin in pins))),
         )
-        for task, (fingerprint,), page in zip(
-            run.tasks, run.ledger.processings, (8, 1, 4), strict=True
-        ):
-            profile = await tx.sources.profile(
-                revision=task.source, processing_fingerprint=fingerprint
-            )
-            assert profile is not None
+        for task, pin, page in zip(run.tasks, pins, (8, 1, 4), strict=True):
+            assert task.exact_identity == pin.identity
+            assert task.exact_coverage == pin.coverage
+            assert task.exact_coverage is not None
             assert [
                 unit.locator.page
-                for unit in profile.coverage
+                for unit in task.exact_coverage
                 if isinstance(unit.locator, dk.DocumentSpan)
                 and unit.status is dk.CoverageStatus.PROCESSED
             ] == [page]
@@ -984,3 +986,74 @@ async def test_exact_selection_refusals(tmp_path: Path, database_backend: Databa
         _ = await model.discover(sources=batch.revisions, idempotency_key="selected")
     assert (await model.list_discovery_runs()).items == (original,)
     assert not gateway.requests
+
+
+async def test_exact_selection_coverage(
+    tmp_path: Path, database_backend: DatabaseBackend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gateway = V23Gateway()
+    model, project, _, fourth = await _exact_inputs(tmp_path, database_backend, gateway)
+    status = dk.CoverageStatus.EMPTY
+
+    def parse(
+        _self: _SinglePage,
+        *,
+        content: dk.AcquiredSource,
+        descriptor: dk.FileDescriptor,
+        limits: dk.ProcessingLimits,
+    ) -> Iterator[dk.CoverageUnit]:
+        assert isinstance(descriptor, dk.PDF)
+        assert tuple(descriptor.pages or ()) == (3,)
+        assert content.byte_length <= limits.max_source_bytes
+        yield dk.CoverageUnit(locator=dk.DocumentSpan(page=3, start=0, end=1), status=status)
+
+    monkeypatch.setattr(_SinglePage, "parse", parse)
+    source = dk.PDF(path="guide.pdf", pages=[3])
+    first = await project.ingest_source_revision(source_id=fourth.source_id, source=source)
+    original = await _register_exact(model, first)
+    status = dk.CoverageStatus.UNREADABLE
+    later = await project.ingest_source_revision(source_id=fourth.source_id, source=source)
+    assert first.revision == later.revision
+    assert first.processing_fingerprint == later.processing_fingerprint
+    factory = database_backend.factory()
+    async with factory() as tx, tx.begin(read_only=True):
+        assert isinstance(tx.sources, CaptureRepository)
+        before = await tx.sources.pin_capture(inspected=first)
+        after = await tx.sources.pin_capture(inspected=later)
+        assert before.identity != after.identity
+        assert before.coverage != after.coverage
+        saved = await tx.discovery_runs.get(scope=original.scope, run_id=original.id)
+    with pytest.raises(dk.IdempotencyConflictError):
+        _ = await _register_exact(model, later)
+    assert await _register_exact(model, first) == original
+    assert (await model.list_discovery_runs()).items == (original,)
+    assert saved.tasks[0].exact_identity == before.identity
+    assert saved.tasks[0].exact_coverage == before.coverage
+    both = await _register_exact(model, [first, later], key="both")
+    async with factory() as tx, tx.begin(read_only=True):
+        reopened = await tx.discovery_runs.get(scope=both.scope, run_id=both.id)
+    assert tuple(task.exact_identity for task in reopened.tasks) == (
+        before.identity,
+        after.identity,
+    )
+    assert tuple(task.exact_coverage for task in reopened.tasks) == (
+        before.coverage,
+        after.coverage,
+    )
+    assert not gateway.requests
+
+
+async def test_exact_selection_parent(tmp_path: Path, database_backend: DatabaseBackend) -> None:
+    model, _, _, fourth = await _exact_inputs(tmp_path, database_backend, V23Gateway())
+    state = await _register_exact(model, fourth)
+    factory = database_backend.factory()
+    async with factory() as tx, tx.begin(read_only=True):
+        run = await tx.discovery_runs.get(scope=state.scope, run_id=state.id)
+    altered = replace(state, experiment_from_id=dk.DiscoveryRunId(value="earlier"))
+    content = RecordCodec.encode(value=run).replace(
+        CanonicalJson.encode(value=RecordCodec.to_value(value=state)),
+        CanonicalJson.encode(value=RecordCodec.to_value(value=altered)),
+    )
+    assert content != RecordCodec.encode(value=run)
+    with pytest.raises(ValueError, match="experiment"):
+        _ = RecordCodec.decode(content=content, expected=type(run))

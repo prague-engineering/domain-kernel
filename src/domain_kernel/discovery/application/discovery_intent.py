@@ -11,6 +11,7 @@ from domain_kernel.discovery.application.requests.extraction_request import Extr
 from domain_kernel.discovery.application.state.execution_clock import ExecutionClock
 from domain_kernel.discovery.domain.value_objects.execution_budget import ExecutionBudget
 from domain_kernel.discovery.domain.value_objects.execution_ledger import ExecutionLedger
+from domain_kernel.discovery.domain.value_objects.source_checkpoint import SourceCheckpoint
 from domain_kernel.shared.domain.codecs.record_codec import RecordCodec
 from domain_kernel.shared.errors.missing_capability_error import MissingCapabilityError
 from domain_kernel.shared.hashing import Hashing
@@ -29,7 +30,6 @@ if TYPE_CHECKING:
     from domain_kernel.discovery.domain.snapshots.extraction_intent import ExtractionIntent
     from domain_kernel.discovery.domain.value_objects.discovery_prompt import DiscoveryPrompt
     from domain_kernel.discovery.domain.value_objects.execution_profile import ExecutionProfile
-    from domain_kernel.discovery.domain.value_objects.source_checkpoint import SourceCheckpoint
     from domain_kernel.shared.json_value import JsonValue
     from domain_kernel.sources.domain.models import Evidence, IngestedSource, SourceRevision
 
@@ -161,27 +161,43 @@ class DiscoveryIntent:
             run.schema_version,
             run.workflow_profile,
             policy,
-            ("exact",) if run.exact else link,
+            (
+                "exact",
+                RecordCodec.to_value(
+                    value=tuple((task.exact_identity, task.exact_coverage) for task in run.tasks)
+                ),
+            )
+            if run.exact
+            else link,
         )
 
     @staticmethod
     async def verify_captures(
         *,
-        run: DiscoveryRun,
         transaction: DiscoveryTransaction,
         captures: tuple[IngestedSource, ...],
-    ) -> tuple[tuple[str, ...], ...]:
+    ) -> tuple[SourceCheckpoint, ...]:
         """Verify every inspected receipt under the registration writer before claiming work."""
         if not isinstance(transaction, SourceTransaction) or not isinstance(
             transaction.sources, CaptureRepository
         ):
             raise MissingCapabilityError(message="Configure exact capture access.")
-        verified: list[tuple[str, ...]] = []
-        for task, inspected in zip(run.tasks, captures, strict=True):
+        verified: list[SourceCheckpoint] = []
+        for inspected in captures:
             pin = await transaction.sources.pin_capture(inspected=inspected)
-            if pin.revision != task.source or pin.fingerprint != task.exact_processing:
+            if (
+                pin.revision != inspected.revision
+                or pin.fingerprint != inspected.processing_fingerprint
+            ):
                 raise ValueError("Verify the precise registered capture.")
-            verified.append((pin.fingerprint,))
+            verified.append(
+                SourceCheckpoint(
+                    source=pin.revision,
+                    exact_processing=pin.fingerprint,
+                    exact_identity=pin.identity,
+                    exact_coverage=pin.coverage,
+                )
+            )
         return tuple(verified)
 
     @staticmethod
@@ -197,7 +213,9 @@ class DiscoveryIntent:
         if processings is not None:
             selections = processings
         elif run.exact:
-            raise ValueError("Verify exact captures before registration.")
+            selections = tuple(
+                (task.exact_processing,) for task in run.tasks if task.exact_processing is not None
+            )
         else:
             if not isinstance(transaction, SourceTransaction) or not isinstance(
                 transaction.sources, CorpusRepository

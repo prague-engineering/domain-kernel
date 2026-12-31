@@ -58,13 +58,18 @@ class DiscoveryRun:
         )
         if (
             not tasks
-            or len({(item.source, item.exact_processing) for item in tasks}) != len(tasks)
+            or len({(item.source, item.exact_identity) for item in tasks}) != len(tasks)
             or len({item.exact_processing is None for item in tasks}) != 1
             or any(item.source.project_id != self.snapshot.scope.project_id for item in tasks)
         ):
             raise ValueError(
                 "Use distinct exact captures or distinct revisions scoped to this project."
             )
+
+        if tasks[0].exact_processing is not None and (
+            self.snapshot.experiment_from_id is not None or self.snapshot.parent_run_id is not None
+        ):
+            raise ValueError("An exact selection cannot have an experiment or continuation parent.")
 
         if self.ledger is not None and (
             len(self.ledger.processings) != len(tasks)
