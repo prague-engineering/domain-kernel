@@ -1327,6 +1327,15 @@ class Sources:
                 raise SourceRevisionMismatchError
             yield repository
 
+    async def registered_capture(
+        self, *, revision: SourceRevision, fingerprint: str, identity: ContentHash | None
+    ) -> IngestedSource:
+        """Resolve within the owning project without consulting the latest processing."""
+        async with self._capture_repository(revision=revision) as repository:
+            return await repository.registered_capture(
+                revision=revision, fingerprint=fingerprint, identity=identity
+            )
+
     async def pin_capture(self, *, inspected: IngestedSource) -> CapturePin:
         """Verify an inspected outcome without selecting a newer processing."""
         async with self._capture_repository(revision=inspected.revision) as repository:
