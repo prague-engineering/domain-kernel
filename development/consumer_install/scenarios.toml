@@ -295,6 +295,18 @@
     "test_minimatch_disposition[audit-error]",
     "test_minimatch_disposition[malformed]",
     "test_minimatch_disposition[clean]",
+    "test_original_paths[unchanged-before-pr]",
+    "test_original_paths[unchanged-before-merge]",
+    "test_original_paths[unchanged-after-pr]",
+    "test_original_paths[unchanged-after-merge]",
+    "test_original_paths[reordered-before-pr]",
+    "test_original_paths[reordered-before-merge]",
+    "test_original_paths[reordered-after-pr]",
+    "test_original_paths[reordered-after-merge]",
+    "test_original_paths[substituted-before-pr]",
+    "test_original_paths[substituted-before-merge]",
+    "test_original_paths[substituted-after-pr]",
+    "test_original_paths[substituted-after-merge]",
 ]
 "tests.unit.tooling.test_pillow_exception" = [
     "test_pillow_disposition[local]",

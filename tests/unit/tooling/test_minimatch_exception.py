@@ -48,13 +48,22 @@ pnpm() {
 """
 
 
-def _audit(case: str) -> str:
+def _audit_paths(case: str, *, path_case: str) -> list[str]:
     fixture = REPOSITORY_ROOT / "tests/unit/tooling/fixtures/minimatch_paths.txt"
     paths = fixture.read_text().splitlines()
+    if path_case == "reordered":
+        paths.reverse()
+    if path_case == "substituted":
+        paths[paths.index("apps__docs>eslint>minimatch")] = "apps__docs>eslint>different>minimatch"
     if case == "other-path":
         paths[0] = "other>minimatch"
     if case == "extra-replaced-path":
         paths[0] = "apps__docs>eslint>different>minimatch"
+    return paths
+
+
+def _audit(case: str, *, path_case: str) -> str:
+    paths = _audit_paths(case, path_case=path_case)
     finding = {
         "version": "11.0.10" if case == "wrong-version" else "11.0.22",
         "dev": case != "runtime",
@@ -197,6 +206,35 @@ def _audit(case: str) -> str:
     ],
 )
 def test_minimatch_disposition(tmp_path: Path, case: str) -> None:
+    granted = case in {"pr", "merge", "extra-pr", "extra-merge"}
+    _check_disposition(tmp_path=tmp_path, case=case, granted=granted)
+
+
+@pytest.mark.parametrize("event", ["pr", "merge"])
+@pytest.mark.parametrize(
+    "now",
+    [pytest.param("1798761599", id="before"), pytest.param("1798838952", id="after")],
+)
+@pytest.mark.parametrize("path_case", ["unchanged", "reordered", "substituted"])
+def test_original_paths(tmp_path: Path, event: str, now: str, path_case: str) -> None:
+    """Keep the original path set exact on both sides of the additional decision's expiry."""
+    _check_disposition(
+        tmp_path=tmp_path,
+        case=event,
+        granted=path_case != "substituted",
+        now=now,
+        path_case=path_case,
+    )
+
+
+def _check_disposition(
+    *,
+    tmp_path: Path,
+    case: str,
+    granted: bool,
+    now: str | None = None,
+    path_case: str = "unchanged",
+) -> None:
     bash = shutil.which("bash")
     if not bash or not shutil.which("jq"):
         pytest.skip("The GitHub runner uses bash and jq")
@@ -280,9 +318,11 @@ def test_minimatch_disposition(tmp_path: Path, case: str) -> None:
         "GLOB_NPM": json.dumps(glob_npm),
         "EXTRA_OSV": "" if case == "extra-no-osv" else json.dumps(extra_osv),
         "CHANGED": "1" if case in {"changed-inputs", "extra-changed-inputs"} else "0",
-        "REPORT": _audit(case),
+        "REPORT": _audit(case, path_case=path_case),
         "STATUS": {"clean": "0", "audit-error": "2"}.get(case, "1"),
     }
+    if now is not None:
+        env["NOW"] = now
     if case.startswith("extra-"):
         env["NOW"] = "1798761600" if case == "extra-expired" else "1798761599"
     if case == "previous-tree":
@@ -301,7 +341,6 @@ def test_minimatch_disposition(tmp_path: Path, case: str) -> None:
         check=False,
         timeout=10,
     )
-    granted = case in {"pr", "merge", "extra-pr", "extra-merge"}
     assert result.returncode == (0 if granted else int(env["STATUS"])), result.stderr
     assert env["REPORT"] in result.stdout
     assert ("::notice::Issue #85" in result.stdout) == granted

@@ -52,12 +52,15 @@ reviewed_report() {
   ' <<< "$report"
 }
 
-extra_eligible() {
+reviewed_paths() {
   local digest
-  [[ "$scope" == combined ]] || return 1
   # Hash the sorted JSON array, including its final newline, independent of pnpm path order.
   digest=$(jq -c '.advisories["1255162"].findings[0].paths | sort' <<< "$report" | shasum -a 256) &&
-  [[ "${digest%% *}" == d1c1b2746366fe3205184f975edb0257451e137d8ee388353f3b2075dd4102f5 ]] &&
+  [[ "${digest%% *}" == d1c1b2746366fe3205184f975edb0257451e137d8ee388353f3b2075dd4102f5 ]]
+}
+
+extra_eligible() {
+  [[ "$scope" == combined ]] || return 1
   curl -fsS --max-time 30 'https://registry.npmjs.org/@isaacs%2fnonrecursive-glob-match' |
     jq -se 'length == 1 and .[0]."dist-tags".latest == "1.1.14" and
       .[0].time["1.1.11"] == "2026-12-25T00:32:55.374Z"' > /dev/null &&
@@ -72,6 +75,7 @@ extra_eligible() {
 
 if reviewed_inputs &&
    scope=$(reviewed_report) &&
+   reviewed_paths &&
    curl -fsS --max-time 30 https://registry.npmjs.org/minimatch |
      jq -se --arg scope "$scope" 'length == 1 and .[0]."dist-tags".latest == "11.0.31" and
        .[0].time["11.0.25"] == "2026-12-25T21:29:13.651Z" and
