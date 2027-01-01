@@ -778,11 +778,41 @@ async def test_restored_custom_entry_uses_host_reconciliation(
         assert "Restored" in snapshot.recovery[0].explanation
 
 
+def _observe_projection(
+    monkeypatch: pytest.MonkeyPatch,
+    outcome: str,
+    backend: DatabaseBackend,
+    now: datetime,
+    projected: list[dk.DiscoveryInput],
+) -> None:
+    request = ProposalInvocation.request
+
+    def lease_time() -> datetime:
+        return now + timedelta(minutes=2) if projected and outcome == "projection-lease" else now
+
+    monkeypatch.setattr(type(backend.factory()), "_utc_now", staticmethod(lease_time))
+
+    def prepare(*, owner: ProposalService) -> dk.DiscoveryInput:
+        value = request(owner=owner)
+        projected.append(value)
+        if outcome == "projection-deadline":
+            loop = asyncio.get_running_loop()
+            clock = loop.time
+            offset = value.deadline - clock()
+            monkeypatch.setattr(loop, "time", lambda: clock() + offset)
+        if outcome == "projection-stage":
+            monkeypatch.setattr(execution_clock, "monotonic", lambda: 600.0)
+        return value
+
+    monkeypatch.setattr(ProposalInvocation, "request", staticmethod(prepare))
+
+
 def _change_entry(
     monkeypatch: pytest.MonkeyPatch,
     outcome: str,
     reader: dk.DiscoveryPipeline,
     backend: DatabaseBackend,
+    projected: list[dk.DiscoveryInput],
 ) -> dk.DataAuthority:
     custom = ReaderRecorder.custom
     now = datetime.now(UTC)
@@ -791,6 +821,8 @@ def _change_entry(
     hold: RestoredHold | None = None
 
     authority = _ReaderAuthority()
+    if outcome.startswith("projection-"):
+        _observe_projection(monkeypatch, outcome, backend, now, projected)
 
     async def restore(_self: runs.SqlAlchemyDiscoveryRuns) -> RestoredHold | None:
         return hold
@@ -896,14 +928,22 @@ async def _verify_refused(
 ) -> None:
     assert not result.discovery_id
     assert not result.reconciliation_id
-    assert not (await other.list_review_cases(run_id=result.id)).items
-    async with database_backend.factory()() as tx, tx.begin(read_only=True):
-        saved = await tx.discovery_runs.get(scope=other.scope, run_id=result.id)
-        assert not saved.admissions
-        assert saved.sealed is None
+    await _verify_no_admission(database_backend, other, result.id)
     assert "PRIVATE-LOOKUP" not in repr(result)
     (failure,) = result.failures
     assert failure.code in {"stale_state", "dispatch_denied"}
+
+
+async def _verify_no_admission(
+    database_backend: DatabaseBackend, other: dk.Model, run_id: dk.DiscoveryRunId
+) -> None:
+    assert not (await other.list_review_cases(run_id=run_id)).items
+    async with database_backend.factory()() as tx, tx.begin(read_only=True):
+        saved = await tx.discovery_runs.get(scope=other.scope, run_id=run_id)
+        assert not saved.snapshot.discovery_id
+        assert not saved.snapshot.reconciliation_id
+        assert not saved.admissions
+        assert saved.sealed is None
 
 
 @pytest.mark.parametrize(
@@ -924,6 +964,10 @@ async def _verify_refused(
         "held",
         "lookup",
         "lease",
+        "projection-deadline",
+        "projection-lease",
+        "projection-stage",
+        "projection-eligible",
     ],
 )
 async def test_gateway_free_coordinated_reader(
@@ -932,6 +976,7 @@ async def test_gateway_free_coordinated_reader(
     kinds = (dk.DefinitionKind.CONCEPT,)
     if outcome != "invalid":
         kinds += (dk.DefinitionKind.UNIT,)
+    projected: list[dk.DiscoveryInput] = []
     entries: list[dk.DiscoveryInput] = []
     witnesses: list[dk.EvidenceEntry] = []
 
@@ -974,7 +1019,7 @@ async def test_gateway_free_coordinated_reader(
         actor="reviewer",
         integrations=dk.ClientIntegrations(
             discovery_pipeline=reader,
-            data_authority=_change_entry(monkeypatch, outcome, reader, database_backend),
+            data_authority=_change_entry(monkeypatch, outcome, reader, database_backend, projected),
             parsed_source_providers=[
                 dk.ParsedSourceProvider(name="test", resolver=OfflineResolver())
             ],
@@ -1015,15 +1060,19 @@ async def test_gateway_free_coordinated_reader(
             on_progress=None,
             schema_options=dk.SchemaDiscoveryOptions(competency_questions=(QUESTION,)),
         )
-        if outcome == "lease":
+        if outcome in {"lease", "projection-lease"}:
             with pytest.raises(dk.StaleStateError):
                 _ = await workflow.discover(command=command)
             assert not entries
+            if outcome == "projection-lease":
+                (prepared,) = projected
+                await _verify_no_admission(database_backend, other, prepared.manifest.run_id)
             return
         result = await workflow.discover(command=command)
         await calibrate(backend=database_backend, active=active, state=result)
         compact.assert_not_called()
         bind.assert_not_called()
+    outcome = _verify_projection(outcome, projected, entries)
     if outcome not in {"returned", "invalid", "failed", "through-entry"}:
         assert not entries
         await _verify_refused(database_backend, other, result)
@@ -1037,20 +1086,16 @@ async def test_gateway_free_coordinated_reader(
 
     (request,) = entries
     (witness,) = witnesses
-    (capture,) = request.manifest.captures
-    assert capture.id == witness.capture_id
-    assert capture.revision_id == witness.revision_id == original.revision.revision_id
     assert (
         request.descriptor == client.inspect_configuration().discovery_reader == reader.descriptor
     )
-    assert request.questions == (QUESTION,)
-    assert request.purpose == model.info.description
-    (alias,) = request.context.definitions
-    assert alias.reference != approved.id
-    assert alias.content.name == approved.name
-    with pytest.raises(dk.EvidenceReadError) as revoked:
-        _ = await request.reader.page(byte_limit=4096)
-    assert revoked.value.reason is dk.EvidenceReadReason.INVOCATION_REVOKED
+    await _verify_request(
+        request=request,
+        witness=witness,
+        revision_id=original.revision.revision_id,
+        model=model,
+        approved=approved,
+    )
     _ = await project.get_model(name="writer")
     reopened = await independent.get_model(name="orders")
     await _verify_reader_result(
@@ -1062,6 +1107,39 @@ async def test_gateway_free_coordinated_reader(
         outcome="returned" if outcome in {"held", "through-entry"} else outcome,
         approved=approved,
     )
+
+
+def _verify_projection(
+    outcome: str, projected: list[dk.DiscoveryInput], entries: list[dk.DiscoveryInput]
+) -> str:
+    if outcome.startswith("projection-"):
+        (prepared,) = projected
+        if outcome == "projection-eligible":
+            (entered,) = entries
+            assert entered is prepared
+            return "returned"
+    return outcome
+
+
+async def _verify_request(
+    *,
+    request: dk.DiscoveryInput,
+    witness: dk.EvidenceEntry,
+    revision_id: dk.SourceRevisionId,
+    model: dk.Model,
+    approved: dk.Definition,
+) -> None:
+    (capture,) = request.manifest.captures
+    assert capture.id == witness.capture_id
+    assert capture.revision_id == witness.revision_id == revision_id
+    assert request.questions == (QUESTION,)
+    assert request.purpose == model.info.description
+    (alias,) = request.context.definitions
+    assert alias.reference != approved.id
+    assert alias.content.name == approved.name
+    with pytest.raises(dk.EvidenceReadError) as revoked:
+        _ = await request.reader.page(byte_limit=4096)
+    assert revoked.value.reason is dk.EvidenceReadReason.INVOCATION_REVOKED
 
 
 async def _verify_reader_result(  # noqa: PLR0913 - Compare the independent observations on reopen.

@@ -35,6 +35,12 @@ class ProposalInvocation:
         await recorder.custom(owner=owner)
         writer = recorder.writer
         ProposalInvocation._require_descriptor(owner=owner, pipeline=pipeline)
+        try:
+            request = ProposalInvocation.request(owner=owner)
+        except Exception:  # noqa: BLE001 - Projection failures can contain private inputs.
+            raise InferenceError(
+                message="Inspect the independent reader before proceeding."
+            ) from None
         await writer.check_entry(custom=True)
         ProposalInvocation._require_descriptor(owner=owner, pipeline=pipeline)
         writer.guidance.require_processing(writer.owner.run.snapshot.id.value)
@@ -51,7 +57,7 @@ class ProposalInvocation:
             await asyncio.sleep(0)
             raise asyncio.CancelledError
         try:
-            batch = await pipeline.discover(request=ProposalInvocation.request(owner=owner))
+            batch = await pipeline.discover(request=request)
         except Exception:  # noqa: BLE001 - Third-party failures can contain private inputs.
             raise InferenceError(
                 message="Inspect the independent reader before proceeding."
