@@ -233,6 +233,9 @@ class RequestRecorder:
         authorize()
         await self._require_strategy()
         await self.writer.check_entry()
+        authorize()
+        await self._require_strategy()
+        self.writer.require_unexpired()
         timing = self.timeout()
         if self._started is None or self._timing is None:
             raise IdempotencyConflictError

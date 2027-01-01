@@ -29,6 +29,7 @@ from domain_kernel.discovery.application.policies import proposal_constraint_pol
 from domain_kernel.discovery.application.policies.proposal_constraint_policy import (
     ProposalConstraintPolicy,
 )
+from domain_kernel.discovery.application.services.execution_writer import ExecutionWriter
 from domain_kernel.discovery.application.services.extract_proposals_service import (
     ExtractProposalsService,
 )
@@ -787,23 +788,21 @@ def _change_entry(
     now = datetime.now(UTC)
     monkeypatch.setattr(type(backend.factory()), "_utc_now", staticmethod(lambda: now))
     tick = 0.0
-    allowed = True
     hold: RestoredHold | None = None
 
-    class Authority:
-        def allows(self, *, access: dk.DataAccess) -> bool:
-            return allowed or access.action is not dk.DataAction.PROCESS
+    authority = _ReaderAuthority()
 
     async def restore(_self: runs.SqlAlchemyDiscoveryRuns) -> RestoredHold | None:
         return hold
 
     async def checkpoint(self: ReaderRecorder, *, owner: ProposalService) -> None:
-        nonlocal allowed, tick, hold
+        nonlocal tick, hold
         if outcome == "held":
             ledger = self.writer.ledger
             match = restored(actor="reviewer", intent=ledger.intent, policy=ledger.profile.identity)
             hold = replace(match, receipt=None) if hold is None else match
         await custom(self, owner=owner)
+        _after_custom_check(monkeypatch, outcome, reader, authority)
         if outcome in {"lookup", "lease"}:
             descriptor = reader.descriptor
 
@@ -821,13 +820,38 @@ def _change_entry(
             monkeypatch.setattr(
                 reader, "descriptor", replace(reader.descriptor, kinds=(dk.DefinitionKind.UNIT,))
             )
-        allowed = outcome != "permission"
+        authority.allowed = outcome != "permission"
         tick = 600.0 if outcome == "expired" else 0.0
 
     monkeypatch.setattr(execution_clock, "monotonic", lambda: tick)
     monkeypatch.setattr(runs.SqlAlchemyDiscoveryRuns, "restoration", restore)
     monkeypatch.setattr(ReaderRecorder, "custom", checkpoint)
-    return Authority()
+    return authority
+
+
+class _ReaderAuthority:
+    allowed: bool = True
+
+    def allows(self, *, access: dk.DataAccess) -> bool:
+        return self.allowed or access.action is not dk.DataAction.PROCESS
+
+
+def _after_custom_check(
+    monkeypatch: pytest.MonkeyPatch,
+    outcome: str,
+    reader: dk.DiscoveryPipeline,
+    authority: _ReaderAuthority,
+) -> None:
+    check = ExecutionWriter.check_entry
+
+    async def final(writer: ExecutionWriter, *, custom: bool = False) -> None:
+        await check(writer, custom=custom)
+        if outcome == "final-permission":
+            authority.allowed = False
+        if outcome == "final-version":
+            monkeypatch.setattr(reader, "descriptor", replace(reader.descriptor, version="2"))
+
+    monkeypatch.setattr(ExecutionWriter, "check_entry", final)
 
 
 async def _verify_refused(
@@ -852,6 +876,8 @@ async def _verify_refused(
         "invalid",
         "failed",
         "version",
+        "final-version",
+        "final-permission",
         "kinds",
         "permission",
         "expired",

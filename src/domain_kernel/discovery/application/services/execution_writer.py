@@ -33,6 +33,7 @@ if TYPE_CHECKING:
     from domain_kernel.discovery.domain.value_objects.execution_profile import ExecutionProfile
     from domain_kernel.discovery.domain.value_objects.invocation_record import InvocationRecord
     from domain_kernel.discovery.domain.value_objects.recovery_receipt import RecoveryReceipt
+    from domain_kernel.shared.application.idempotency.clock import Clock
     from domain_kernel.shared.application.idempotency.invocation import Invocation
     from domain_kernel.shared.application.protocols.unit_of_work_factory import UnitOfWorkFactory
 
@@ -42,6 +43,7 @@ class ExecutionWriter:
     """Hold references to renewable leases, never an open unit of work."""
 
     owner: _Worker
+    lease_clock: Clock
     extraction: _LeasedExtraction
     resources: UnitOfWorkFactory[ExtractionTransaction]
     key: ExecutionKey
@@ -104,6 +106,12 @@ class ExecutionWriter:
             )
             await tx.discovery_runs.save(run=updated, expected_version=run.snapshot.version)
         self.owner.run = updated
+
+    def require_unexpired(self) -> None:
+        """Check both live grants without yielding control before entry."""
+        AdmissionService.require_unexpired(
+            clock=self.lease_clock, owner=self.owner, leased=self.extraction
+        )
 
     async def check_entry(self, *, custom: bool = False) -> None:
         """Recheck current grants and restored-work authority just before external entry."""

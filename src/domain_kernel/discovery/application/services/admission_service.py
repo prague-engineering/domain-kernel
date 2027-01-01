@@ -43,6 +43,7 @@ if TYPE_CHECKING:
     from domain_kernel.discovery.domain.value_objects.issued_evidence import IssuedEvidence
     from domain_kernel.discovery.domain.value_objects.proposal_identity import ProposalIdentity
     from domain_kernel.discovery.domain.value_objects.proposal_submission import ProposalSubmission
+    from domain_kernel.shared.application.idempotency.clock import Clock
     from domain_kernel.shared.application.protocols.transaction import Transaction
 
 
@@ -55,6 +56,23 @@ class AdmissionService:
         return StaleStateError(
             message="Missing or stale coordinated admission. Start authorized discovery."
         )
+
+    @staticmethod
+    def lease_clock(*, transaction: Transaction) -> Clock:
+        """Keep only the operation time source outside the transaction."""
+        inspector = transaction.operations
+        if not isinstance(inspector, LeaseInspection):
+            raise AdmissionService.refusal()
+        return inspector.lease_clock
+
+    @staticmethod
+    def require_unexpired(
+        *, clock: Clock, owner: _Worker, leased: _LeasedExtraction | None = None
+    ) -> None:
+        """Close the interval between the locked checks and the last host callback."""
+        now = clock()
+        if now >= owner.lease.expires_at or (leased is not None and now >= leased.lease.expires_at):
+            raise AdmissionService.refusal()
 
     @staticmethod
     async def fence(*, transaction: Transaction, owner: _Worker) -> None:
@@ -437,7 +455,9 @@ class AdmissionService:
         return updated, draft
 
     @staticmethod
-    async def require(*, transaction: Transaction, draft: DiscoveryDraft) -> ProposalAdmission:
+    async def require(
+        *, transaction: Transaction, draft: DiscoveryDraft
+    ) -> tuple[ProposalAdmission, DiscoveryRun]:
         """Check eligibility before claim replay, existing alignment lookup or new effects."""
         if not isinstance(transaction, DiscoveryTransaction):
             raise AdmissionService.refusal()
@@ -461,7 +481,7 @@ class AdmissionService:
             raise DispatchDeniedError(message="Obtain explicit continuation after cancellation.")
         await DispatchEvidence.require_complete(transaction=transaction, run=run)
         ExecutionClock().require_run(run)
-        return admission
+        return admission, run
 
     @staticmethod
     def _authorized(*, run: DiscoveryRun, draft_id: DiscoveryDraftId) -> ProposalAdmission:

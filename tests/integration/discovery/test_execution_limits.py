@@ -478,6 +478,8 @@ async def _observe_handoff(
         "route",
         "callback-cancel",
         "callback-expire",
+        "final-capability",
+        "final-profile",
         "profile",
         "capability",
         "lookup",
@@ -518,6 +520,7 @@ async def test_last_check_keeps_charge_without_entry(
         _ = await release.wait()
         return await handoff(self, request=request)
 
+    _change_gateway_at_release(monkeypatch, receiver, reason)
     monkeypatch.setattr(RequestRecorder, "handoff", pause)
     client = dk.Client(
         actor="editor",
@@ -553,6 +556,26 @@ async def test_last_check_keeps_charge_without_entry(
     _verify_refusal(after, observed, receiver, reason)
 
 
+def _change_gateway_at_release(
+    monkeypatch: pytest.MonkeyPatch, receiver: Receiver, reason: str
+) -> None:
+    check = ExecutionWriter.check_entry
+    checks = 0
+    final_check = 3
+
+    async def checkpoint(self: ExecutionWriter, *, custom: bool = False) -> None:
+        nonlocal checks
+        await check(self, custom=custom)
+        checks += 1
+        if checks == final_check:
+            if reason == "final-capability":
+                receiver.supports_schema_discovery = False
+            if reason == "final-profile":
+                receiver.discovery_profile = "changed"
+
+    monkeypatch.setattr(ExecutionWriter, "check_entry", checkpoint)
+
+
 def _unavailable(_self: Receiver) -> bool:
     raise OSError("PRIVATE-LOOKUP")
 
@@ -577,7 +600,7 @@ def _verify_refusal(
         "route": "Authorize",
         "expire": "expired",
         "cancel": "Cancelled",
-    }[reason.removeprefix("callback-")] in attempt.diagnostic
+    }[reason.removeprefix("callback-").removeprefix("final-")] in attempt.diagnostic
     if reason.endswith("cancel"):
         assert after.status is dk.RunStatus.CANCELLED
         assert after.recovery[0].next_action is dk.RecoveryAction.STOP_RUN
@@ -1002,9 +1025,13 @@ async def test_generated_recovery_traces_share_the_slot_and_count(tmp_path: Path
     trace()
 
 
+@pytest.mark.parametrize("checkpoint_number", [2, 3])
 @pytest.mark.parametrize("action", [dk.DataAction.PROCESS, dk.DataAction.TRANSMIT, None])
 async def test_release_permission(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, action: dk.DataAction | None
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    action: dk.DataAction | None,
+    checkpoint_number: int,
 ) -> None:
     received: list[bytes] = []
     revoked = False
@@ -1022,7 +1049,7 @@ async def test_release_permission(
     async def checkpoint(self: ExecutionWriter, *, custom: bool = False) -> None:
         nonlocal revoked
         await check(self, custom=custom)
-        if received_checks:
+        if len(received_checks) + 1 == checkpoint_number:
             revoked = True
         received_checks.append(custom)
 
@@ -1062,8 +1089,9 @@ async def test_release_permission(
             assert history.limits["inference.max_calls_per_run"].used == 1
 
 
+@pytest.mark.parametrize("release_check", [2, 3])
 async def test_lease_expires_in_final_authorization(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, release_check: int
 ) -> None:
     now = datetime.now(UTC)
     monkeypatch.setattr(SQLiteUnitOfWorkFactory, "_utc_now", staticmethod(lambda: now))
@@ -1072,7 +1100,6 @@ async def test_lease_expires_in_final_authorization(
     _, source = await create_discovery_workspace(path=tmp_path, gateway=receiver)
     check = ExecutionWriter.check_entry
     checks = 0
-    release_check = 2
 
     async def checkpoint(self: ExecutionWriter, *, custom: bool = False) -> None:
         nonlocal checks

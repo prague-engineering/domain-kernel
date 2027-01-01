@@ -6,6 +6,7 @@ import asyncio
 import sqlite3
 from contextlib import closing
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
 import pytest
@@ -364,10 +365,7 @@ async def _verify_held_work(path: Path, offline: dk.Model, saved: DiscoveryRun) 
         0
     ].next_action is dk.RecoveryAction.STOP_RUN
     if saved.sealed:
-        with closing(sqlite3.connect(database=path)) as conn:
-            assert conn.execute(
-                "SELECT result FROM dk_extraction WHERE identity=?", (saved.sealed.draft.id.value,)
-            ).fetchall() == [(None,)]
+        _verify_sealed_draft(path, saved)
     else:
         with pytest.raises(dk.DispatchDeniedError, match="restored"):
             _ = await offline.propose_alignment(discovery_id=saved.admissions[0].frame.draft_id)
@@ -396,14 +394,17 @@ async def _held_reads(
 
 
 @pytest.mark.parametrize(
-    "reason", ["permission", "deadline", "alignment", "cancelled", "expired", "pending"]
+    "reason",
+    ["permission", "deadline", "alignment", "second", "lease", "cancelled", "expired", "pending"],
 )
 async def test_matching_clearance_cannot_override_stop(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reason: str
 ) -> None:
+    now = datetime.now(UTC)
+    monkeypatch.setattr(SQLiteUnitOfWorkFactory, "_utc_now", staticmethod(lambda: now))
     model, source = await create_discovery_workspace(path=tmp_path, gateway=V23Gateway())
     path = tmp_path / ".domain-kernel/state.sqlite3"
-    sealed = reason in {"permission", "deadline"}
+    sealed = reason in {"permission", "deadline", "lease"}
 
     async def interrupt(*_args: object, **_kwargs: object) -> Never:
         raise OSError("interrupted")
@@ -430,30 +431,52 @@ async def test_matching_clearance_cannot_override_stop(
     tick = 0.0
     monkeypatch.setattr(execution_clock, "monotonic", lambda: tick)
 
+    calls = 0
+    second_check = 2
+
+    def expire(_self: GuidanceAccess, _reference: str) -> bool:
+        nonlocal now
+        now += timedelta(minutes=2)
+        return True
+
     def revoked(_self: GuidanceAccess, _reference: str) -> bool:
         return False
 
     async def validate(
         *, transaction: Transaction, draft: dk.DiscoveryDraft, frame: AdmissionFrame
     ) -> None:
-        nonlocal tick
+        nonlocal tick, calls
+        calls += 1
         await pins(transaction=transaction, draft=draft, frame=frame)
-        if reason in {"permission", "alignment"}:
-            monkeypatch.setattr(GuidanceAccess, "may_process", revoked)
+        if reason in {"permission", "alignment", "lease"} or (
+            reason == "second" and calls == second_check
+        ):
+            monkeypatch.setattr(
+                GuidanceAccess, "may_process", expire if reason == "lease" else revoked
+            )
         if reason == "deadline":
             tick = 2400.0
 
     monkeypatch.setattr(AdmissionService, "pins", staticmethod(validate))
     if sealed:
-        assert saved.sealed
-        refused = await model.resume_discovery(run_id=run.id)
-        current = stored_run(path, run)
-        assert current.sealed == saved.sealed
-        assert not current.admissions
-        assert refused.failures[0].code == "dispatch_denied"
+        await _refuse_seal(path, model, saved, reason)
     else:
         await _refuse_alignment(path, model, saved, reason)
     assert not (await model.list_review_cases()).items
+
+
+async def _refuse_seal(path: Path, model: dk.Model, saved: DiscoveryRun, reason: str) -> None:
+    assert saved.sealed
+    if reason == "lease":
+        with pytest.raises(dk.StaleStateError):
+            _ = await model.resume_discovery(run_id=saved.snapshot.id)
+    else:
+        refused = await model.resume_discovery(run_id=saved.snapshot.id)
+        assert refused.failures[0].code == "dispatch_denied"
+    current = stored_run(path, saved.snapshot)
+    assert current.sealed == saved.sealed
+    assert not current.admissions
+    _verify_sealed_draft(path, saved)
 
 
 async def _refuse_alignment(path: Path, model: dk.Model, saved: DiscoveryRun, reason: str) -> None:
@@ -485,4 +508,40 @@ async def _refuse_alignment(path: Path, model: dk.Model, saved: DiscoveryRun, re
     before = snapshot_rows(path)
     with pytest.raises((dk.StaleStateError, dk.DispatchDeniedError)):
         _ = await model.propose_alignment(discovery_id=saved.admissions[0].frame.draft_id)
+    assert snapshot_rows(path) == before
+
+
+def _verify_sealed_draft(path: Path, saved: DiscoveryRun) -> None:
+    assert saved.sealed
+    with closing(sqlite3.connect(database=path)) as conn:
+        assert conn.execute(
+            "SELECT result FROM dk_extraction WHERE identity=?", (saved.sealed.draft.id.value,)
+        ).fetchall() == [(None,)]
+
+
+@pytest.mark.parametrize("key", ["reuse", "fresh"])
+async def test_direct_deadline_after_permission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key: str
+) -> None:
+    model, source = await create_discovery_workspace(path=tmp_path, gateway=V23Gateway())
+    done = await model.discover(sources=[source])
+    assert done.discovery_id
+    _ = await model.propose_alignment(discovery_id=done.discovery_id, idempotency_key="reuse")
+    path = tmp_path / ".domain-kernel/state.sqlite3"
+    before = snapshot_rows(path)
+    now = datetime.now(UTC)
+    monkeypatch.setattr(execution_clock.ExecutionClock, "utc_now", staticmethod(lambda: now))
+    calls = 0
+    second_check = 2
+
+    def expire(_self: GuidanceAccess, _reference: str) -> bool:
+        nonlocal now, calls
+        calls += 1
+        if calls == second_check:
+            now += timedelta(days=1)
+        return True
+
+    monkeypatch.setattr(GuidanceAccess, "may_process", expire)
+    with pytest.raises(dk.DispatchDeniedError, match="expired"):
+        _ = await model.propose_alignment(discovery_id=done.discovery_id, idempotency_key=key)
     assert snapshot_rows(path) == before

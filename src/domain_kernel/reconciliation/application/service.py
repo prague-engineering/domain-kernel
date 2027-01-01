@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, final
 from uuid import uuid4
 
 from domain_kernel.discovery.application.services.admission_service import AdmissionService
+from domain_kernel.discovery.application.state.execution_clock import ExecutionClock
 from domain_kernel.discovery.domain.identifiers.discovery_draft_id import DiscoveryDraftId
 from domain_kernel.discovery.domain.policies.schema_discovery_policy import SchemaDiscoveryPolicy
 from domain_kernel.modeling.domain.enums.definition_kind import DefinitionKind
@@ -155,23 +156,22 @@ class Reconciliation:
             draft = await transaction.extraction.draft(identifier=discovery_id, scope=scope)
             self._guidance.require_read(prompt=draft.prompt, run_id=draft.run_id)
             self._guidance.require_processing(draft.run_id.value)
-            _ = await AdmissionService.require(transaction=transaction, draft=draft)
-            self._guidance.require_processing(draft.run_id.value)
-            if owner is not None:
-                owner.clock.require_run(owner.run)
+            clock = ExecutionClock() if owner is None else owner.clock
+            _, run = await AdmissionService.require(transaction=transaction, draft=draft)
+
+            def authorize() -> None:
+                self._guidance.require_processing(draft.run_id.value)
+                clock.require_run(run)
+                if owner is not None:
+                    AdmissionService.require_unexpired(
+                        clock=AdmissionService.lease_clock(transaction=transaction), owner=owner
+                    )
+
+            authorize()
             claim = await transaction.operations.claim(invocation=invocation, owner=uuid4().hex)
             if isinstance(claim, OperationOutcome):
-                if claim.resource_kind != "alignment":
-                    raise StaleStateError(message="Inspect the stored alignment outcome.")
-                recovered = await transaction.reconciliation.get(
-                    scope=scope, alignment_id=AlignmentId(value=claim.resource_id)
-                )
-                if (
-                    recovered.scope != scope
-                    or recovered.discovery_id != discovery_id
-                    or recovered.reference_shortlist_profile != self._shortlist_profile
-                ):
-                    raise StaleStateError(message="Inspect the stored alignment outcome.")
+                recovered = await self._replay(claim=claim, draft=draft)
+                authorize()
                 return recovered
             alignment = await transaction.reconciliation.for_draft(
                 scope=scope, discovery_id=discovery_id
@@ -190,9 +190,23 @@ class Reconciliation:
                 outcome=OperationOutcome(resource_kind="alignment", resource_id=alignment.id.value),
             )
             if owner is not None:
-                owner.clock.require_run(owner.run)
                 await AdmissionService.fence(transaction=transaction, owner=owner)
+            authorize()
             return alignment
+
+    async def _replay(self, *, claim: OperationOutcome, draft: DiscoveryDraft) -> Alignment:
+        if claim.resource_kind != "alignment":
+            raise StaleStateError(message="Inspect the stored alignment outcome.")
+        recovered = await self._transaction.reconciliation.get(
+            scope=draft.scope, alignment_id=AlignmentId(value=claim.resource_id)
+        )
+        if (
+            recovered.scope != draft.scope
+            or recovered.discovery_id != draft.id
+            or recovered.reference_shortlist_profile != self._shortlist_profile
+        ):
+            raise StaleStateError(message="Inspect the stored alignment outcome.")
+        return recovered
 
     async def _prepare(
         self, *, model: ModelInfo, actor: str, discovery_id: DiscoveryDraftId
@@ -209,7 +223,8 @@ class Reconciliation:
             and current.reference_pack != draft.context.reference_pack
         ):
             raise StaleStateError(message="Review against the captured reference pack.")
-        admission = await AdmissionService.require(transaction=transaction, draft=draft)
+        admission, _ = await AdmissionService.require(transaction=transaction, draft=draft)
+        self._guidance.require_processing(draft.run_id.value)
         context = _Context(
             admission=admission,
             draft=draft,

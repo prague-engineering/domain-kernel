@@ -36,6 +36,9 @@ class ProposalInvocation:
         writer = recorder.writer
         ProposalInvocation._require_descriptor(owner=owner, pipeline=pipeline)
         await writer.check_entry(custom=True)
+        ProposalInvocation._require_descriptor(owner=owner, pipeline=pipeline)
+        writer.guidance.require_processing(writer.owner.run.snapshot.id.value)
+        writer.require_unexpired()
         _ = DispatchPolicy.timeout(
             ledger=writer.owner.clock.observe(writer.ledger),
             stage=f"{writer.extraction.invocation.idempotency_key}/",

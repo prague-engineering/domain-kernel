@@ -123,6 +123,7 @@ if TYPE_CHECKING:
         InterpretationContext,
     )
     from domain_kernel.reference_packs.api.packs import ReferencePack
+    from domain_kernel.shared.application.idempotency.clock import Clock
     from domain_kernel.shared.application.protocols.unit_of_work_factory import UnitOfWorkFactory
     from domain_kernel.shared.json_value import JsonValue
     from domain_kernel.sources.domain.models import Evidence
@@ -361,11 +362,17 @@ class ExtractProposalsService(ExtractProposals):
                     transaction=transaction, lease=lease, request=request
                 )
 
+            lease_clock = (
+                AdmissionService.lease_clock(transaction=transaction) if command.owner else None
+            )
+
         leased = _LeasedExtraction(invocation=invocation, lease=lease)
 
         try:
             owner = command.owner
-            draft = await self._captured_result(command=command, leased=leased)
+            draft = await self._captured_result(
+                command=command, leased=leased, lease_clock=lease_clock
+            )
 
             if owner is not None:
                 self._guidance.require_processing(owner.run.snapshot.id.value)
@@ -403,6 +410,11 @@ class ExtractProposalsService(ExtractProposals):
                     await AdmissionService.fence(transaction=transaction, owner=owner)
                     self._guidance.require_processing(owner.run.snapshot.id.value)
                     owner.clock.require_run(owner.run)
+                    AdmissionService.require_unexpired(
+                        clock=AdmissionService.lease_clock(transaction=transaction),
+                        owner=owner,
+                        leased=leased,
+                    )
             if owner is not None and admitted is not None:
                 owner.run = admitted
         except BaseException:
@@ -450,7 +462,11 @@ class ExtractProposalsService(ExtractProposals):
         return restored
 
     async def _captured_result(
-        self, *, command: ExtractCapturedProposalsCommand, leased: _LeasedExtraction
+        self,
+        *,
+        command: ExtractCapturedProposalsCommand,
+        leased: _LeasedExtraction,
+        lease_clock: Clock | None,
     ) -> DiscoveryDraft:
         """Recover a sealed response or checkpoint one complete coordinated capture."""
         owner = command.owner
@@ -463,7 +479,7 @@ class ExtractProposalsService(ExtractProposals):
         recorder = None
         if owner is not None:
             ledger = owner.run.ledger
-            if ledger is None:
+            if ledger is None or lease_clock is None:
                 raise StaleStateError(
                     message="Start a new run to record managed discovery attempts."
                 )
@@ -483,6 +499,7 @@ class ExtractProposalsService(ExtractProposals):
                 return self.execution_policy(key=key)
 
             writer = ExecutionWriter(
+                lease_clock=lease_clock,
                 owner=owner,
                 extraction=leased,
                 resources=self._resources,
