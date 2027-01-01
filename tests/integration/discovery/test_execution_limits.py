@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 import domain_kernel as dk
 from domain_kernel.discovery.application.policies.dispatch_policy import DispatchPolicy
+from domain_kernel.discovery.application.services.execution_writer import ExecutionWriter
 from domain_kernel.discovery.application.services.request_recorder import RequestRecorder
 from domain_kernel.discovery.application.state import execution_clock
 from domain_kernel.discovery.infrastructure.persistence.repositories import (
@@ -43,6 +44,7 @@ pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 class Receiver:
     """Hold only the first call until the independent observer sees the committed attempt."""
 
+    discovery_profile: str | None = None
     supports_schema_discovery: bool = True
 
     def __init__(self) -> None:
@@ -468,7 +470,8 @@ async def _observe_handoff(
 
 
 @pytest.mark.parametrize(
-    "reason", ["cancel", "expire", "route", "callback-cancel", "callback-expire"]
+    "reason",
+    ["cancel", "expire", "route", "callback-cancel", "callback-expire", "profile", "capability"],
 )
 async def test_last_check_keeps_charge_without_entry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reason: str
@@ -521,6 +524,8 @@ async def test_last_check_keeps_charge_without_entry(
         assert observed.limits
         assert observed.limits["inference.max_concurrent_calls"].remaining == 0
         assert observed.limits["inference.max_calls_per_run"].used == 1
+        receiver.discovery_profile = "changed" if reason == "profile" else None
+        receiver.supports_schema_discovery = reason != "capability"
         if reason == "cancel":
             _ = task.cancel()
         else:
@@ -533,6 +538,12 @@ async def test_last_check_keeps_charge_without_entry(
         else:
             _ = await task
     after = await other.get_discovery_history(run_id=saved.id)
+    _verify_refusal(after, observed, receiver, reason)
+
+
+def _verify_refusal(
+    after: dk.DiscoveryHistory, observed: dk.DiscoveryHistory, receiver: Receiver, reason: str
+) -> None:
     (attempt,) = after.invocations[0].requests[0].attempts
     assert attempt.id == observed.invocations[0].requests[0].attempts[0].id
     assert not receiver.sends
@@ -542,9 +553,13 @@ async def test_last_check_keeps_charge_without_entry(
     assert after.limits
     assert after.limits["inference.max_calls_per_run"].used == 1
     assert attempt.diagnostic
-    assert {"route": "Authorize", "expire": "expired", "cancel": "Cancelled"}[
-        reason.removeprefix("callback-")
-    ] in attempt.diagnostic
+    assert {
+        "capability": "capability",
+        "profile": "policy",
+        "route": "Authorize",
+        "expire": "expired",
+        "cancel": "Cancelled",
+    }[reason.removeprefix("callback-")] in attempt.diagnostic
     if reason.endswith("cancel"):
         assert after.status is dk.RunStatus.CANCELLED
         assert after.recovery[0].next_action is dk.RecoveryAction.STOP_RUN
@@ -576,7 +591,12 @@ async def test_restored_hold_needs_both_dispositions(
         return active
 
     monkeypatch.setattr(runs.SqlAlchemyDiscoveryRuns, "restoration", restoration)
+    assert approved.binding
     for held_copy in (
+        restored(actor="other", intent=history.intent, policy=history.policy),
+        restored(actor="editor", intent="other", policy=history.policy),
+        restored(actor="editor", intent=history.intent, policy="other"),
+        replace(approved, binding=replace(approved.binding, revision=2)),
         replace(approved, receipt=None),
         replace(approved, destination="other"),
         replace(approved, origin="other"),
@@ -598,6 +618,11 @@ async def test_restored_hold_needs_both_dispositions(
                 plan=plan, decision=choice, idempotency_key="replacement"
             )
         assert not held.recovery_decisions
+        assert len(receiver.sends) == 1
+    for _ in range(2):
+        fresh = await model.discover(sources=[source], idempotency_key="held")
+        assert not fresh.discovery_id
+        assert not (await model.list_review_cases(run_id=fresh.id)).items
         assert len(receiver.sends) == 1
     active = approved
     authorization = await other.record_recovery_decision(
@@ -961,3 +986,63 @@ async def test_generated_recovery_traces_share_the_slot_and_count(tmp_path: Path
             assert sum(item.slot_active for item in updated.attempts) <= 1
 
     trace()
+
+
+@pytest.mark.parametrize("action", [dk.DataAction.PROCESS, dk.DataAction.TRANSMIT, None])
+async def test_release_permission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, action: dk.DataAction | None
+) -> None:
+    received: list[bytes] = []
+    revoked = False
+    check = ExecutionWriter.check_entry
+
+    async def receive(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        if data := await reader.read(1024):
+            received.append(data)
+        writer.close()
+
+    class Authority:
+        def allows(self, *, access: dk.DataAccess) -> bool:
+            return not (revoked and access.action is action and access.destination is not None)
+
+    async def checkpoint(self: ExecutionWriter, *, custom: bool = False) -> None:
+        nonlocal revoked
+        await check(self, custom=custom)
+        if received_checks:
+            revoked = True
+        received_checks.append(custom)
+
+    received_checks: list[bool] = []
+    _, source = await create_discovery_workspace(path=tmp_path, gateway=None)
+    async with await asyncio.start_server(receive, host="127.0.0.1", port=0) as server:
+        destination = dk.InferenceDestination(
+            url=f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/send", deployment="test"
+        )
+        client = dk.Client(
+            actor="editor",
+            config=dk.ClientConfiguration(
+                base_dir=tmp_path,
+                model_gateway=dk.ManagedInferenceGateway(
+                    destination=destination, api_key="fixture"
+                ),
+                inference=dk.InferencePolicy(
+                    authorized_local_destinations=(destination,), allow_loopback_http=True
+                ),
+            ),
+            integrations=dk.ClientIntegrations(data_authority=Authority()),
+        )
+        assert client.inspect_configuration().inference.permitted_destinations == (destination,)
+        model = await (await client.get_project(name="recruitment")).get_model(name="locators")
+        monkeypatch.setattr(ExecutionWriter, "check_entry", checkpoint)
+        run = await model.discover(sources=[source])
+        history = await model.get_discovery_history(run_id=run.id)
+        assert revoked
+        assert len(received) == int(action is None)
+        (attempt,) = history.invocations[0].requests[0].attempts
+        if action:
+            assert attempt.outcome == "denied"
+            assert attempt.handoff == "not_sent"
+            assert not attempt.uncertain
+            assert not attempt.slot_active
+            assert history.limits
+            assert history.limits["inference.max_calls_per_run"].used == 1

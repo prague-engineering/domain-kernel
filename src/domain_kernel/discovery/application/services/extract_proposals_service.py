@@ -474,6 +474,12 @@ class ExtractProposalsService(ExtractProposals):
                 raise StaleStateError(
                     message="Resume with the original discovery execution policy."
                 )
+
+            def current_profile() -> ExecutionProfile:
+                """Read the live gateway policy against the original execution key."""
+                self.require_discovery()
+                return self.execution_policy(key=key)
+
             writer = ExecutionWriter(
                 owner=owner,
                 extraction=leased,
@@ -481,6 +487,7 @@ class ExtractProposalsService(ExtractProposals):
                 key=key,
                 profile=profile,
                 guidance=self._guidance,
+                current_profile=current_profile,
             )
             recorder = ReaderRecorder(writer=writer, access=self.history)
             if request.schema_sources is not None:

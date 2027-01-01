@@ -27,6 +27,9 @@ from domain_kernel.discovery.application.services.run_discovery_service import R
 from domain_kernel.discovery.application.services.submission_service import SubmissionService
 from domain_kernel.discovery.application.state.evidence_lease import EvidenceLease
 from domain_kernel.discovery.application.value_objects.execution_key import ExecutionKey
+from domain_kernel.discovery.infrastructure.persistence.repositories import (
+    sqlalchemy_discovery_runs as runs,
+)
 from domain_kernel.shared.application.idempotency.lease import Lease
 from domain_kernel.shared.canonical_json import CanonicalJson
 from domain_kernel.shared.domain.codecs.record_codec import RecordCodec
@@ -39,6 +42,7 @@ from tests.support.discovery.create_discovery_workspace import (
 )
 from tests.support.discovery.pipeline.fixtures import SCOPE
 from tests.support.discovery.receipt_oracle import Oracle, Value, wire
+from tests.support.discovery.restoration import restored
 from tests.support.discovery.transaction_observation import calibrate, observe_transactions
 from tests.support.discovery.v23_gateway import V23Gateway
 from tests.support.evidence_reader import LIMITS
@@ -56,6 +60,7 @@ if TYPE_CHECKING:
     from domain_kernel.discovery.domain.snapshots.discovery_run import DiscoveryRun
     from domain_kernel.discovery.domain.snapshots.extraction_intent import ExtractionIntent
     from domain_kernel.discovery.domain.value_objects.proposal_submission import ProposalSubmission
+    from domain_kernel.maintenance.contracts import RestoredHold
     from domain_kernel.sources.application.capture_access import CapturePin
     from domain_kernel.sources.domain.models import RetainedExcerpt
     from tests.support.persistence.database_backend import DatabaseBackend
@@ -267,7 +272,7 @@ async def test_experiment_starts_over_and_only_continuation_reads_deferred_span(
         (case,) = (await model.list_review_cases(run_id=run.id)).items
         assert ("original depot" in case.definitions[0].meaning) is (run == parent)
     before = len(requests)
-    continued = await model.continue_discovery(run_id=parent.id, idempotency_key="continuation")
+    continued = await _held_continuation(model, parent, requests)
     assert continued.parent_run_id == parent.id
     assert continued.prompt == parent.prompt
     assert continued.experiment_from_id is None
@@ -285,6 +290,29 @@ async def test_experiment_starts_over_and_only_continuation_reads_deferred_span(
         model=model, parent=parent, child=continued, path=tmp_path
     )
     assert len(requests) == count
+
+
+async def _held_continuation(
+    model: dk.Model, parent: dk.DiscoveryResult, requests: list[dk.ModelRequest]
+) -> dk.DiscoveryResult:
+    before = len(requests)
+    active = restored(actor="editor", intent="unrelated", policy="unrelated")
+
+    async def restore(_self: runs.SqlAlchemyDiscoveryRuns) -> RestoredHold:
+        return active
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(runs.SqlAlchemyDiscoveryRuns, "restoration", restore)
+        held = await model.continue_discovery(run_id=parent.id, idempotency_key="continuation")
+        assert held.parent_run_id == parent.id
+        assert not held.discovery_id
+        assert not (await model.list_review_cases(run_id=held.id)).items
+        assert len(requests) == before
+        history = await model.get_discovery_history(run_id=held.id)
+        assert history.intent
+        assert history.policy
+        active = restored(actor="editor", intent=history.intent, policy=history.policy)
+        return await model.resume_discovery(run_id=held.id)
 
 
 async def _refuse_missing_continuation_key(

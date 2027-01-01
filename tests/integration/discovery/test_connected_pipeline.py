@@ -33,6 +33,7 @@ from domain_kernel.discovery.application.services.read_evidence_service import R
 from domain_kernel.discovery.application.services.reader_recorder import ReaderRecorder
 from domain_kernel.discovery.application.services.run_discovery_service import RunDiscoveryService
 from domain_kernel.discovery.application.services.submission_service import SubmissionService
+from domain_kernel.discovery.application.state import execution_clock
 from domain_kernel.discovery.application.state.evidence_lease import EvidenceLease
 from domain_kernel.discovery.application.value_objects.capture_selection import CaptureSelection
 from domain_kernel.discovery.infrastructure.persistence.repositories import (
@@ -772,9 +773,66 @@ async def test_restored_custom_entry_uses_host_reconciliation(
         assert "Restored" in snapshot.recovery[0].explanation
 
 
-@pytest.mark.parametrize("outcome", ["returned", "invalid", "failed"])
+def _change_entry(
+    monkeypatch: pytest.MonkeyPatch, outcome: str, reader: dk.DiscoveryPipeline
+) -> dk.DataAuthority:
+    custom = ReaderRecorder.custom
+    tick = 0.0
+    allowed = True
+    hold: RestoredHold | None = None
+
+    class Authority:
+        def allows(self, *, access: dk.DataAccess) -> bool:
+            return allowed or access.action is not dk.DataAction.PROCESS
+
+    async def restore(_self: runs.SqlAlchemyDiscoveryRuns) -> RestoredHold | None:
+        return hold
+
+    async def checkpoint(self: ReaderRecorder, *, owner: ProposalService) -> None:
+        nonlocal allowed, tick, hold
+        if outcome == "held":
+            ledger = self.writer.ledger
+            hold = replace(
+                restored(actor="reviewer", intent=ledger.intent, policy=ledger.profile.identity),
+                receipt=None,
+            )
+        await custom(self, owner=owner)
+        if outcome == "version":
+            monkeypatch.setattr(reader, "descriptor", replace(reader.descriptor, version="2"))
+        if outcome == "kinds":
+            monkeypatch.setattr(
+                reader, "descriptor", replace(reader.descriptor, kinds=(dk.DefinitionKind.UNIT,))
+            )
+        allowed = outcome != "permission"
+        if outcome == "expired":
+            tick = 600.0
+
+    monkeypatch.setattr(execution_clock, "monotonic", lambda: tick)
+    monkeypatch.setattr(runs.SqlAlchemyDiscoveryRuns, "restoration", restore)
+    monkeypatch.setattr(ReaderRecorder, "custom", checkpoint)
+    return Authority()
+
+
+async def _verify_refused(
+    database_backend: DatabaseBackend, other: dk.Model, result: dk.DiscoveryResult
+) -> None:
+    assert not result.discovery_id
+    assert not result.reconciliation_id
+    assert not (await other.list_review_cases(run_id=result.id)).items
+    async with database_backend.factory()() as tx, tx.begin(read_only=True):
+        saved = await tx.discovery_runs.get(scope=other.scope, run_id=result.id)
+        assert not saved.admissions
+        assert saved.sealed is None
+    (failure,) = result.failures
+    assert failure.code in {"stale_state", "dispatch_denied"}
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    ["returned", "invalid", "failed", "version", "kinds", "permission", "expired", "held"],
+)
 async def test_gateway_free_coordinated_reader(
-    database_backend: DatabaseBackend, outcome: str
+    database_backend: DatabaseBackend, outcome: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     kinds = (dk.DefinitionKind.CONCEPT,)
     if outcome != "invalid":
@@ -819,6 +877,7 @@ async def test_gateway_free_coordinated_reader(
         actor="reviewer",
         integrations=dk.ClientIntegrations(
             discovery_pipeline=reader,
+            data_authority=_change_entry(monkeypatch, outcome, reader),
             parsed_source_providers=[
                 dk.ParsedSourceProvider(name="test", resolver=OfflineResolver())
             ],
@@ -864,6 +923,10 @@ async def test_gateway_free_coordinated_reader(
         await calibrate(backend=database_backend, active=active, state=result)
         compact.assert_not_called()
         bind.assert_not_called()
+    if outcome in {"version", "kinds", "permission", "expired", "held"}:
+        assert not entries
+        await _verify_refused(database_backend, other, result)
+        return
     (request,) = entries
     (witness,) = witnesses
     (capture,) = request.manifest.captures

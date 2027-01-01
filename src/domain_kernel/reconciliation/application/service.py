@@ -154,6 +154,7 @@ class Reconciliation:
                 owner.clock.require_run(owner.run)
             draft = await transaction.extraction.draft(identifier=discovery_id, scope=scope)
             self._guidance.require_read(prompt=draft.prompt, run_id=draft.run_id)
+            self._guidance.require_processing(draft.run_id.value)
             _ = await AdmissionService.require(transaction=transaction, draft=draft)
             claim = await transaction.operations.claim(invocation=invocation, owner=uuid4().hex)
             if isinstance(claim, OperationOutcome):

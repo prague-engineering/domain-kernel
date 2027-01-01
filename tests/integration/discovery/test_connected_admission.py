@@ -14,9 +14,13 @@ import domain_kernel as dk
 from domain_kernel._database import SQLiteSettings, SQLiteUnitOfWorkFactory
 from domain_kernel.discovery.application.services.admission_service import AdmissionService
 from domain_kernel.discovery.application.services.execution_authority import ExecutionAuthority
+from domain_kernel.discovery.infrastructure.persistence.repositories import (
+    sqlalchemy_discovery_runs as runs,
+)
 from domain_kernel.shared.domain.codecs.record_codec import RecordCodec
 from tests.support.discovery.admission import confirm_after_takeover, snapshot_rows, stored_run
 from tests.support.discovery.create_discovery_workspace import create_discovery_workspace
+from tests.support.discovery.restoration import restored
 from tests.support.discovery.v23_gateway import V23Gateway
 from tests.support.inference import fixture_gateway
 
@@ -26,6 +30,7 @@ if TYPE_CHECKING:
 
     from domain_kernel.discovery.application.state.worker import _Worker
     from domain_kernel.discovery.domain.snapshots.discovery_run import DiscoveryRun
+    from domain_kernel.maintenance.contracts import RestoredHold
     from domain_kernel.shared.application.idempotency.invocation import Invocation
     from domain_kernel.shared.application.protocols.transaction import Transaction
 
@@ -259,8 +264,129 @@ async def test_repeated_discovery_respects_revoked_processing(
         _ = await other.discover(sources=[source], idempotency_key="single")
     with pytest.raises(dk.DispatchDeniedError, match="processing permission"):
         _ = await other.resume_discovery(run_id=run.id)
+    if admitted:
+        with pytest.raises(dk.DispatchDeniedError, match="processing permission"):
+            _ = await other.propose_alignment(discovery_id=saved.admissions[0].frame.draft_id)
     assert stored_run(path, run) == saved
     assert not (await model.list_review_cases(run_id=run.id)).items
     finished = await model.discover(sources=[source], idempotency_key="single")
     assert finished.reconciliation_id is not None
     assert len(gateway.requests) == sends
+
+
+@pytest.mark.parametrize("admitted", [False, True])
+async def test_restored_seal_and_alignment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, admitted: bool
+) -> None:
+    gateway = V23Gateway()
+    model, source = await create_discovery_workspace(path=tmp_path, gateway=gateway)
+    path = tmp_path / ".domain-kernel/state.sqlite3"
+    active: RestoredHold | None = None
+    admit = AdmissionService.admit
+
+    async def restore(_self: runs.SqlAlchemyDiscoveryRuns) -> RestoredHold | None:
+        return active
+
+    async def interrupt(
+        *,
+        transaction: Transaction,
+        owner: _Worker,
+        draft: dk.DiscoveryDraft,
+        invocation: Invocation,
+    ) -> tuple[DiscoveryRun, dk.DiscoveryDraft]:
+        nonlocal active
+        assert owner.run.sealed
+        assert stored_run(path, owner.run.snapshot).sealed == owner.run.sealed
+        ledger = owner.run.ledger
+        assert ledger
+        clearance = restored(
+            actor=owner.run.actor, intent=ledger.intent, policy=ledger.profile.identity
+        )
+        if not admitted:
+            active = replace(clearance, receipt=None)
+        result = await admit(
+            transaction=transaction, owner=owner, draft=draft, invocation=invocation
+        )
+        active = replace(clearance, receipt=None)
+        return result
+
+    monkeypatch.setattr(runs.SqlAlchemyDiscoveryRuns, "restoration", restore)
+    with monkeypatch.context() as patch:
+        patch.setattr(AdmissionService, "admit", staticmethod(interrupt))
+        run = await model.discover(sources=[source], idempotency_key="held")
+    saved = stored_run(path, run)
+    assert bool(saved.admissions) == admitted
+    assert (saved.sealed is not None) != admitted
+    assert run.failures[0].code == "dispatch_denied"
+    assert not (await model.list_review_cases()).items
+    assert saved.ledger
+    clearance = restored(
+        actor=saved.actor, intent=saved.ledger.intent, policy=saved.ledger.profile.identity
+    )
+    offline = await (
+        await dk.Client(
+            actor="editor", config=dk.ClientConfiguration(base_dir=tmp_path)
+        ).get_project(name="recruitment")
+    ).get_model(name="locators")
+    await _verify_held_work(path, offline, saved)
+    active = replace(clearance, version=3)
+    blocked = await model.resume_discovery(run_id=run.id)
+    assert blocked.failures[0].code == "dispatch_denied"
+    held = stored_run(path, run)
+    assert held.sealed == saved.sealed
+    assert held.admissions == saved.admissions
+    assert not (await offline.list_review_cases()).items
+    active = clearance
+    done = await model.resume_discovery(run_id=run.id)
+    assert done.discovery_id
+    (admission,) = stored_run(path, run).admissions
+    assert admission.frame == (saved.sealed.frame if saved.sealed else saved.admissions[0].frame)
+    if admitted:
+        assert (admission,) == saved.admissions
+    alignment = await model.propose_alignment(
+        discovery_id=done.discovery_id, idempotency_key="reuse"
+    )
+    (case,) = (await model.list_review_cases()).items
+    assert case.status is dk.CaseStatus.PENDING
+    active = replace(clearance, snapshot="other")
+    await _held_reads(path, offline, done, alignment, case)
+    assert [r.provider_stage for r in gateway.requests] == [
+        "schema-compact-draft",
+        "schema-compact-repair",
+    ]
+
+
+async def _verify_held_work(path: Path, offline: dk.Model, saved: DiscoveryRun) -> None:
+    assert (await offline.get_discovery_history(run_id=saved.snapshot.id)).recovery[
+        0
+    ].next_action is dk.RecoveryAction.STOP_RUN
+    if saved.sealed:
+        with closing(sqlite3.connect(database=path)) as conn:
+            assert conn.execute(
+                "SELECT result FROM dk_extraction WHERE identity=?", (saved.sealed.draft.id.value,)
+            ).fetchall() == [(None,)]
+    else:
+        with pytest.raises(dk.DispatchDeniedError, match="restored"):
+            _ = await offline.propose_alignment(discovery_id=saved.admissions[0].frame.draft_id)
+
+
+async def _held_reads(
+    path: Path,
+    offline: dk.Model,
+    done: dk.DiscoveryResult,
+    alignment: dk.Alignment,
+    case: dk.ReviewCase,
+) -> None:
+    assert done.discovery_id
+    assert done.reconciliation_id
+    before = snapshot_rows(path)
+    assert (
+        await offline.get_discovery_run(run_id=done.id)
+    ).reconciliation_id == done.reconciliation_id
+    assert (await offline.get_discovery_history(run_id=done.id)).invocations
+    assert await offline.get_alignment(alignment_id=done.reconciliation_id) == alignment
+    assert (await offline.list_review_cases()).items == (case,)
+    for key in ("reuse", "fresh"):
+        with pytest.raises(dk.DispatchDeniedError, match="restored"):
+            _ = await offline.propose_alignment(discovery_id=done.discovery_id, idempotency_key=key)
+    assert snapshot_rows(path) == before

@@ -6,9 +6,11 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from domain_kernel.discovery.application.discovery_intent import DiscoveryIntent
+from domain_kernel.discovery.application.errors.dispatch_denied_error import DispatchDeniedError
 from domain_kernel.discovery.application.policies.coordinated_batch_policy import (
     CoordinatedBatchPolicy,
 )
+from domain_kernel.discovery.application.policies.recovery_policy import RecoveryPolicy
 from domain_kernel.discovery.application.protocols.discovery_transaction import DiscoveryTransaction
 from domain_kernel.discovery.application.services.execution_authority import ExecutionAuthority
 from domain_kernel.discovery.application.services.submission_service import SubmissionService
@@ -396,6 +398,18 @@ class AdmissionService:
         ), draft
 
     @staticmethod
+    async def require_clearance(
+        *, tx: DiscoveryTransaction, run: DiscoveryRun, custom: bool
+    ) -> None:
+        """Check the current execution grant and restored copy under the same run guard."""
+        ExecutionAuthority.require_current(run)
+        hold = await tx.discovery_runs.restoration()
+        if hold is not None and not RecoveryPolicy.cleared(run=run, hold=hold, custom=custom):
+            raise DispatchDeniedError(
+                message="Resolve the restored workspace hold for this exact run and authority."
+            )
+
+    @staticmethod
     async def admit(
         *, transaction: Transaction, owner: _Worker, draft: DiscoveryDraft, invocation: Invocation
     ) -> tuple[DiscoveryRun, DiscoveryDraft]:
@@ -403,10 +417,12 @@ class AdmissionService:
         tx = await AdmissionService.current(transaction=transaction, owner=owner)
         run = owner.run
         owner.clock.require_run(run)
-        ExecutionAuthority.require_current(run)
         if run.sealed is None or AdmissionService.recover(run=run, invocation=invocation) != draft:
             raise AdmissionService.refusal()
         await AdmissionService.pins(transaction=tx, draft=draft, frame=run.sealed.frame)
+        await AdmissionService.require_clearance(
+            tx=tx, run=run, custom=run.sealed.frame.submission is not None
+        )
         admission, draft = AdmissionService._record(run=run, draft=draft, frame=run.sealed.frame)
         updated = replace(
             run.advance(status=run.snapshot.status),
@@ -435,6 +451,9 @@ class AdmissionService:
             run=run, draft=draft, frame=admission.frame, identity=admission.identity
         ):
             raise AdmissionService.refusal()
+        await AdmissionService.require_clearance(
+            tx=transaction, run=run, custom=admission.frame.submission is not None
+        )
         return admission
 
     @staticmethod

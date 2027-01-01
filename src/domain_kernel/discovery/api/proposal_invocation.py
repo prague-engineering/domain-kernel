@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING
 
 from domain_kernel.discovery.api.discovery_input import DiscoveryInput
 from domain_kernel.discovery.api.evidence_reader import EvidenceReader
+from domain_kernel.discovery.application.errors.dispatch_denied_error import DispatchDeniedError
 from domain_kernel.discovery.application.errors.inference_error import InferenceError
+from domain_kernel.discovery.application.policies.dispatch_policy import DispatchPolicy
 from domain_kernel.discovery.application.policies.proposal_context_policy import (
     ProposalContextPolicy,
 )
@@ -31,6 +34,20 @@ class ProposalInvocation:
         if owner.scope.descriptor != pipeline.descriptor:
             raise StaleStateError(message="Select the authorized discovery strategy.")
         await recorder.custom(owner=owner)
+        writer = recorder.writer
+        writer.guidance.require_processing(writer.owner.run.snapshot.id.value)
+        if owner.scope.descriptor != pipeline.descriptor:
+            raise StaleStateError(message="Select the authorized discovery strategy.")
+        _ = DispatchPolicy.timeout(
+            ledger=writer.owner.clock.observe(writer.ledger),
+            stage=f"{writer.extraction.invocation.idempotency_key}/",
+        )
+        if asyncio.get_running_loop().time() >= owner.reader.deadline:
+            raise DispatchDeniedError(message="The discovery reader deadline expired.")
+        task = asyncio.current_task()
+        if task is not None and task.cancelling():
+            await asyncio.sleep(0)
+            raise asyncio.CancelledError
         try:
             batch = await pipeline.discover(request=ProposalInvocation.request(owner=owner))
         except Exception:  # noqa: BLE001 - Third-party failures can contain private inputs.
