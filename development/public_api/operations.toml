@@ -335,7 +335,7 @@
 "ReaderInvocation.declares_safe" = "read() -> bool"
 "DiscoveryStep.last_attempt_id" = "read() -> str | None"
 "ReplayAvailability.available" = "read() -> bool"
-"PipelineDescriptor.require_compatible" = "call() -> None"
+"PipelineDescriptor.require_compatible" = "call(*, reinvocation: bool=False) -> None"
 "PreparedPublication.blockers" = "read() -> tuple[Issue, ...]"
 "PreparedPublication.checks" = "read() -> tuple[ReadinessCheck, ...]"
 "PreparedPublication.comparison_base" = "read() -> ModelVersion | None"

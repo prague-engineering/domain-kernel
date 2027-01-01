@@ -35,7 +35,6 @@ if TYPE_CHECKING:
     from domain_kernel.discovery.application.value_objects.authorized_capture import (
         AuthorizedCapture,
     )
-    from domain_kernel.discovery.application.value_objects.capture_selection import CaptureSelection
     from domain_kernel.discovery.application.value_objects.evidence_position import EvidencePosition
     from domain_kernel.discovery.application.value_objects.evidence_usage import EvidenceUsage
     from domain_kernel.discovery.application.value_objects.measured_entry import MeasuredEntry
@@ -43,14 +42,18 @@ if TYPE_CHECKING:
     from domain_kernel.discovery.domain.identifiers.evidence_capture_id import EvidenceCaptureId
     from domain_kernel.discovery.domain.identifiers.evidence_cursor import EvidenceCursor
     from domain_kernel.discovery.domain.identifiers.issued_witness_id import IssuedWitnessId
+    from domain_kernel.discovery.domain.types.source_role import SourceRole
     from domain_kernel.discovery.domain.value_objects.evidence_context import EvidenceContext
     from domain_kernel.discovery.domain.value_objects.evidence_manifest import EvidenceManifest
     from domain_kernel.discovery.domain.value_objects.evidence_page import EvidencePage
     from domain_kernel.discovery.domain.value_objects.evidence_read_limits import EvidenceReadLimits
     from domain_kernel.discovery.domain.value_objects.sealed_evidence import SealedEvidence
     from domain_kernel.sources.application.service import Sources
-    from domain_kernel.sources.domain.models import Evidence
+    from domain_kernel.sources.domain.models import Evidence, SourceRevision
+from domain_kernel.discovery.application.services.execution_authority import ExecutionAuthority
 from domain_kernel.discovery.application.state.active_evidence import ActiveEvidence
+from domain_kernel.discovery.application.value_objects.capture_selection import CaptureSelection
+from domain_kernel.discovery.domain.snapshots.discovery_run import DiscoveryRun
 
 _MAX_REQUEST_LENGTH = 512
 
@@ -303,25 +306,81 @@ class ReadEvidenceService:
         await active.cancel_pending()
 
     @staticmethod
+    async def _registered(
+        *,
+        run: DiscoveryRun,
+        index: int,
+        processings: tuple[tuple[str, ...], ...] | None,
+        sources: Sources,
+    ) -> AuthorizedCapture:
+        """Resolve and recheck one checkpoint before retaining only its bounded pin."""
+        if processings is None or len(processings[index]) != 1:
+            raise EvidenceReadError(reason=EvidenceReadReason.CAPTURE_NOT_AUTHORIZED)
+        fingerprint = processings[index][0]
+        task = run.tasks[index]
+        options = run.snapshot.prompt.schema_options
+        default: SourceRole = "unknown"
+        roles: dict[SourceRevision, SourceRole] = (
+            {c.revision: c.role for c in options.source_context} if options else {}
+        )
+        inspected = await sources.registered_capture(
+            revision=task.source, fingerprint=fingerprint, identity=task.exact_identity
+        )
+        capture = await EvidenceManifestService.authorize_capture(
+            selection=CaptureSelection(inspected=inspected, role=roles.get(task.source, default)),
+            sources=sources,
+        )
+        pin = capture.pin
+        if (
+            pin.revision != task.source
+            or pin.fingerprint != fingerprint
+            or (
+                run.exact
+                and (pin.identity != task.exact_identity or pin.coverage != task.exact_coverage)
+            )
+        ):
+            raise EvidenceReadError(reason=EvidenceReadReason.CAPTURE_NOT_AUTHORIZED)
+        return capture
+
+    @staticmethod
     async def _select(
-        *, lease: EvidenceLease, sources: Sources, selections: tuple[CaptureSelection, ...]
+        *,
+        lease: EvidenceLease,
+        sources: Sources,
+        selections: tuple[CaptureSelection, ...] | DiscoveryRun,
     ) -> tuple[AuthorizedCapture, ...]:
         """Verify project membership and bound all private manifest metadata."""
-        if len(selections) > MAX_CAPTURES:
+        count = len(selections.tasks) if isinstance(selections, DiscoveryRun) else len(selections)
+        if count > MAX_CAPTURES:
             raise EvidenceReadError(
                 reason=EvidenceReadReason.MATERIALIZATION_LIMIT, limit=MAX_CAPTURES
             )
+        if isinstance(selections, tuple) and any(
+            s.inspected.revision.project_id != lease.operation.project_id for s in selections
+        ):
+            raise EvidenceReadError(reason=EvidenceReadReason.CAPTURE_NOT_AUTHORIZED)
         result: list[AuthorizedCapture] = []
         remaining = MAX_MANIFEST_BYTES
         seen: set[EvidenceCaptureId] = set()
         await lease.verify()
-        for selection in selections:
-            if selection.inspected.revision.project_id != lease.operation.project_id:
-                raise EvidenceReadError(reason=EvidenceReadReason.CAPTURE_NOT_AUTHORIZED)
+        processings = (
+            await lease.registered_processings(run=selections)
+            if isinstance(selections, DiscoveryRun)
+            else None
+        )
+        for index in range(count):
             try:
-                capture = await EvidenceManifestService.authorize_capture(
-                    selection=selection, sources=sources
-                )
+                if isinstance(selections, DiscoveryRun):
+                    capture = await ReadEvidenceService._registered(
+                        run=selections,
+                        index=index,
+                        processings=processings,
+                        sources=sources,
+                    )
+                else:
+                    capture = await EvidenceManifestService.authorize_capture(
+                        selection=selections[index], sources=sources
+                    )
             except ResourceLimitError:
                 raise EvidenceReadError(reason=EvidenceReadReason.MATERIALIZATION_LIMIT) from None
             except EvidenceReadError:
@@ -346,14 +405,18 @@ class ReadEvidenceService:
         *,
         lease: EvidenceLease,
         sources: Sources,
-        selections: tuple[CaptureSelection, ...],
+        selections: tuple[CaptureSelection, ...] | DiscoveryRun,
         limits: EvidenceReadLimits,
         context: EvidenceContext,
     ) -> AsyncGenerator[ReadEvidenceService]:
         """Bind the owner-approved intent and pins to one live strategy execution."""
         operation = lease.operation
         if (
-            operation.operation != "advance_discovery"
+            (
+                isinstance(selections, DiscoveryRun)
+                and operation != ExecutionAuthority.advancement(selections)
+            )
+            or operation.operation != "advance_discovery"
             or operation.model_id is None
             or operation.project_id != context.scope.project_id
             or operation.model_id != context.scope.model_id

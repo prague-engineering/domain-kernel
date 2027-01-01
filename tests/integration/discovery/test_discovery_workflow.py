@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from typing import TYPE_CHECKING, Literal
+from unittest.mock import patch
 
 import pytest
 from pydantic import BaseModel
 
+import domain_kernel as dk
 from domain_kernel import (
     AcceptChanges,
     Client,
@@ -17,10 +20,15 @@ from domain_kernel import (
     ModelRequest,
     ModelResponse,
 )
+from domain_kernel._gateway_binding import bind_gateway
 from domain_kernel.discovery.application.schemas.aggregate.verdicts import (
     Verdicts as AggregateVerificationVerdicts,
 )
 from domain_kernel.discovery.application.schemas.claims.verdicts import Verdicts
+from domain_kernel.discovery.application.services.extract_proposals_service import (
+    ExtractProposalsService,
+)
+from domain_kernel.discovery.application.workflows.compact_discovery import CompactDiscovery
 from tests.support.discovery.create_discovery_workspace import (
     create_discovery_workspace,
 )
@@ -33,6 +41,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from tests.support.discovery.observations import Observations
+    from tests.support.persistence.database_backend import DatabaseBackend
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
@@ -334,3 +343,176 @@ async def test_repaired_meaning_keeps_the_original_claim_identity(tmp_path: Path
         ("verify", initial, "partly_supported", provider.claimed_id),
         ("repair", repaired, "supported", provider.claimed_id),
     ]
+
+
+class _Reader:
+    def __init__(self, *, major: int = 1) -> None:
+        self.descriptor: dk.PipelineDescriptor = dk.PipelineDescriptor(
+            name="local", version="1", kinds=(dk.DefinitionKind.CONCEPT,), contract_major=major
+        )
+        self.calls: int = 0
+
+    async def discover(self, *, request: dk.DiscoveryInput) -> dk.ProposalBatch:
+        del request
+        self.calls += 1
+        raise AssertionError("Custom execution is unavailable")
+
+
+async def test_custom_selection_stays_with_handles(database_backend: DatabaseBackend) -> None:
+    config = database_backend.config
+    gateway = V23Gateway()
+    provider = Client(config=config.model_copy(update={"model_gateway": fixture_gateway(gateway)}))
+    reader = _Reader()
+    with patch(
+        "domain_kernel.project.ExtractProposalsService", wraps=ExtractProposalsService
+    ) as build:
+        client = Client(
+            config=config, integrations=dk.ClientIntegrations(discovery_pipeline=reader)
+        )
+        project = await client.create_project(name="custom")
+        source = await project.ingest_source(
+            name="policy",
+            source=dk.Statement(
+                text="Orders identify a supplier.",
+                speaker=dk.Person(id=dk.PersonId(value="owner"), name="Ari", role="Buyer"),
+                context="Purchases",
+                form=dk.StatementForm.QUOTATION,
+                intent=dk.StatementIntent.ASSERTION,
+            ),
+        )
+        created = await project.create_model(
+            name="local", kind=ModelKind.PROPOSED, description="Describe purchases."
+        )
+        reopened = await (await client.get_project(name="custom")).get_model(name="local")
+        for model in (created, reopened):
+            assert vars(model)["_discovery_pipeline"] is reader
+            with pytest.raises(dk.UnsupportedCapabilityError, match="custom discovery"):
+                _ = await model.discover(sources=(source.revision,), idempotency_key="fresh")
+        for safety in (None, *dk.ReinvocationSafety):
+            declared = replace(reader.descriptor, reinvocation_safety=safety)
+            if safety is dk.ReinvocationSafety.SAFE:
+                declared.require_compatible(reinvocation=True)
+            else:
+                with pytest.raises(dk.ProposalValidationError, match="reinvocation_safety"):
+                    declared.require_compatible(reinvocation=True)
+            assert reader.calls == 0
+            assert not (await reopened.list_discovery_runs()).items
+        build.assert_not_called()
+        _ = await (await provider.get_project(name="custom")).get_model(name="local")
+        build.assert_called_once()
+    assert not gateway.requests
+
+
+async def test_setup_refusals_precede_registration(
+    tmp_path: Path, database_backend: DatabaseBackend
+) -> None:
+    config = database_backend.config
+    manual, revision = await create_discovery_workspace(path=tmp_path, gateway=None, config=config)
+    gateway = V23Gateway()
+    bound = config.model_copy(update={"model_gateway": fixture_gateway(gateway)})
+    reader = _Reader()
+    incompatible = _Reader(major=2)
+
+    async def inventory() -> None:
+        project = await Client(config=config).get_project(name="recruitment")
+        model = await project.get_model(name="locators")
+        assert not (await model.list_discovery_runs()).items
+        assert not gateway.requests
+        assert reader.calls == incompatible.calls == 0
+
+    with pytest.raises(dk.MissingCapabilityError, match="model gateway"):
+        _ = await manual.discover(sources=(revision,))
+    await inventory()
+    with pytest.raises(dk.ConfigurationError, match="only one"):
+        _ = Client(config=bound, integrations=dk.ClientIntegrations(discovery_pipeline=reader))
+    await inventory()
+    with pytest.raises(dk.ProposalValidationError, match="contract_major"):
+        _ = Client(
+            config=config, integrations=dk.ClientIntegrations(discovery_pipeline=incompatible)
+        )
+    await inventory()
+    gateway.supports_schema_discovery = False
+    client = Client(actor="editor", config=bound)
+    model = await (await client.get_project(name="recruitment")).get_model(name="locators")
+    with pytest.raises(dk.MissingCapabilityError, match="structured schema discovery"):
+        _ = await model.discover(sources=(revision,))
+    await inventory()
+    assert client.inspect_configuration().supports_schema_discovery is False
+    gateway.supports_schema_discovery = True
+    corrected = Client(actor="editor", config=bound)
+    report = corrected.inspect_configuration()
+    assert report.supports_schema_discovery is True
+    assert report.discovery_reader is not None
+    assert report.discovery_reader.name == "domain-kernel/schema-discovery"
+    ready = await (await corrected.get_project(name="recruitment")).get_model(name="locators")
+    gateway.supports_schema_discovery = False
+    with pytest.raises(dk.MissingCapabilityError, match="structured schema discovery"):
+        _ = await ready.discover(sources=(revision,))
+    await inventory()
+    gateway.supports_schema_discovery = True
+    with (
+        patch(
+            "domain_kernel.discovery.application.services.extract_proposals_service.CompactDiscovery",
+            wraps=CompactDiscovery,
+        ) as compact,
+        patch("domain_kernel._history_access.bind_gateway", wraps=bind_gateway) as bind,
+    ):
+        result = await ready.discover(sources=(revision,))
+        compact.assert_called_once()
+        bind.assert_called()
+    await _verify_builtin(ready=ready, result=result)
+    assert gateway.requests
+    assert (await ready.list_discovery_runs()).items
+
+
+async def _verify_builtin(*, ready: dk.Model, result: dk.DiscoveryResult) -> None:
+    assert result.status is dk.RunStatus.NEEDS_REVIEW
+    (entry,) = (await ready.get_discovery_history(run_id=result.id)).invocations
+    assert entry.boundary == "compact"
+    assert entry.outcome == "returned"
+    assert entry.requests
+    cases = (await ready.list_review_cases(run_id=result.id)).items
+    assert cases
+    assert all(case.status is dk.CaseStatus.PENDING for case in cases)
+
+
+class _InvalidCapability:
+    def supports_schema_discovery(self) -> bool:
+        raise AssertionError("A capability method must never be called")
+
+
+@pytest.mark.parametrize(
+    "capability", [_InvalidCapability().supports_schema_discovery, "false", [True], 1]
+)
+@pytest.mark.parametrize("inspect_only", [True, False])
+async def test_invalid_capability_is_unsupported(
+    tmp_path: Path, database_backend: DatabaseBackend, capability: object, *, inspect_only: bool
+) -> None:
+    gateway = V23Gateway()
+    config = database_backend.config
+    with patch.object(gateway, "supports_schema_discovery", new=capability):
+        if inspect_only:
+            bound = config.model_copy(update={"model_gateway": fixture_gateway(gateway)})
+            assert Client(config=bound).inspect_configuration().supports_schema_discovery is False
+            assert not gateway.requests
+            return
+        model, revision = await create_discovery_workspace(
+            path=tmp_path, gateway=gateway, config=config
+        )
+        with pytest.raises(dk.MissingCapabilityError, match="structured schema discovery"):
+            _ = await model.discover(sources=(revision,))
+    project = await Client(config=config).get_project(name="recruitment")
+    reopened = await project.get_model(name="locators")
+    assert not (await reopened.list_discovery_runs()).items
+    assert not gateway.requests
+
+
+async def test_staged_gateway_requires_boolean_support(tmp_path: Path) -> None:
+    gateway = V23Gateway()
+    graph = LangGraphDiscoveryGateway(
+        gateway=fixture_gateway(gateway), directory=tmp_path / "graph", profile="example"
+    )
+    with patch.object(gateway, "supports_schema_discovery", new="false"):
+        config = ClientConfiguration(base_dir=tmp_path, model_gateway=graph)
+        assert Client(config=config).inspect_configuration().supports_schema_discovery is False
+        assert not gateway.requests

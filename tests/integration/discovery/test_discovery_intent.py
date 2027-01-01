@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import secrets
+from contextlib import asynccontextmanager, nullcontext, suppress
 from dataclasses import replace
 from datetime import date
 from typing import TYPE_CHECKING
@@ -12,28 +13,51 @@ from typing import TYPE_CHECKING
 import pytest
 
 import domain_kernel as dk
+from development.public_api.document_ledger import report_pdf
+from domain_kernel._composition import source_runtime
+from domain_kernel._settings import load_settings
 from domain_kernel.configuration import FilesystemReader
 from domain_kernel.discovery.application.policies.logical_request_policy import LogicalRequestPolicy
+from domain_kernel.discovery.application.services.execution_authority import ExecutionAuthority
 from domain_kernel.discovery.application.services.extract_proposals_service import (
     ExtractProposalsService,
 )
+from domain_kernel.discovery.application.services.read_evidence_service import ReadEvidenceService
+from domain_kernel.discovery.application.services.run_discovery_service import RunDiscoveryService
+from domain_kernel.discovery.application.services.submission_service import SubmissionService
+from domain_kernel.discovery.application.state.evidence_lease import EvidenceLease
 from domain_kernel.discovery.application.value_objects.execution_key import ExecutionKey
+from domain_kernel.shared.application.idempotency.lease import Lease
+from domain_kernel.shared.canonical_json import CanonicalJson
+from domain_kernel.shared.domain.codecs.record_codec import RecordCodec
+from domain_kernel.shared.infrastructure.persistence.record_key import RecordKey
+from domain_kernel.sources.application.capture_access import CaptureRepository
+from domain_kernel.sources.application.service import Sources
 from tests.support.discovery.create_discovery_workspace import (
     DISCOVERY_STATEMENT,
     create_discovery_workspace,
 )
+from tests.support.discovery.pipeline.fixtures import SCOPE
 from tests.support.discovery.receipt_oracle import Oracle, Value, wire
+from tests.support.discovery.transaction_observation import calibrate, observe_transactions
 from tests.support.discovery.v23_gateway import V23Gateway
+from tests.support.evidence_reader import LIMITS
 from tests.support.inference import fixture_gateway
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import AsyncGenerator, Callable, Iterator
     from pathlib import Path
 
+    from domain_kernel.discovery.application.commands.start_discovery_command import (
+        StartDiscoveryCommand,
+    )
     from domain_kernel.discovery.application.requests.extraction_request import ExtractionRequest
     from domain_kernel.discovery.application.services.reader_recorder import ReaderRecorder
+    from domain_kernel.discovery.domain.snapshots.discovery_run import DiscoveryRun
     from domain_kernel.discovery.domain.snapshots.extraction_intent import ExtractionIntent
     from domain_kernel.discovery.domain.value_objects.proposal_submission import ProposalSubmission
+    from domain_kernel.sources.application.capture_access import CapturePin
+    from domain_kernel.sources.domain.models import RetainedExcerpt
     from tests.support.persistence.database_backend import DatabaseBackend
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
@@ -308,9 +332,11 @@ class _SinglePage:
     ) -> Iterator[dk.ParsedText]:
         assert isinstance(descriptor, dk.PDF)
         assert content.byte_length <= limits.max_source_bytes
+        page = descriptor.pages[0] if descriptor.pages else 1
+        assert isinstance(page, int)
         yield dk.ParsedText(
             text=DISCOVERY_STATEMENT,
-            locator=dk.DocumentSpan(page=1, start=0, end=len(DISCOVERY_STATEMENT)),
+            locator=dk.DocumentSpan(page=page, start=0, end=len(DISCOVERY_STATEMENT)),
         )
 
 
@@ -764,3 +790,562 @@ async def test_resume_binds_only_completion_of_the_original_capture(
     assert saved_run.ledger.processings == ((first.processing_fingerprint,),)
     assert saved_run.selected_processings == ((capture.processing_fingerprint,),)
     assert saved_run.tasks[0].completed_processing == capture.processing_fingerprint
+
+
+async def _exact_inputs(
+    path: Path, backend: DatabaseBackend, gateway: V23Gateway
+) -> tuple[dk.Model, dk.Project, dk.BatchIngestionResult, dk.IngestedSource]:
+    inputs = path / "inputs"
+    inputs.mkdir()
+    for name in ("guide", "terms"):
+        _ = (inputs / f"{name}.pdf").write_bytes(report_pdf())
+    config = backend.config.model_copy(
+        update={
+            "readers": (FilesystemReader(name="inputs", root="inputs"),),
+            "model_gateway": fixture_gateway(gateway),
+        }
+    )
+    project = await dk.Client(
+        actor="editor",
+        config=config,
+        integrations=dk.ClientIntegrations(format_parsers={"pdf": _SinglePage()}),
+    ).create_project(name="depot")
+    model = await project.create_model(
+        name="policy", kind=dk.ModelKind.PROPOSED, description="Delivery terms."
+    )
+    batch = await project.ingest_sources(
+        sources=[
+            dk.SourceInput(source=dk.PDF(path="guide.pdf", pages=[8]), name="guide"),
+            dk.SourceInput(source=dk.PDF(path="terms.pdf", pages=[1]), name="terms"),
+        ]
+    )
+    assert not batch.failures, batch.failures
+    fourth = await project.ingest_source_revision(
+        source_id=batch.successes[0].ingested_source.source_id,
+        source=dk.PDF(path="guide.pdf", pages=[4]),
+    )
+    return model, project, batch, fourth
+
+
+async def _register_exact(  # noqa: PLR0913 - Exercise selector combinations at registration.
+    model: dk.Model,
+    selection: object,
+    *,
+    sources: tuple[dk.SourceRevision, ...] = (),
+    key: str = "selected",
+    options: dk.SchemaDiscoveryOptions | None = None,
+    after_selection: Callable[[], None] | None = None,
+) -> dk.DiscoveryResult:
+    # Supply the internal selector at the command boundary without extending Model.
+    discover = RunDiscoveryService.discover
+
+    async def register(
+        self: RunDiscoveryService, *, command: StartDiscoveryCommand
+    ) -> dk.DiscoveryResult:
+        selected = replace(command, exact=selection)
+        if after_selection is not None:
+            after_selection()
+        return await discover(self, command=selected)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(RunDiscoveryService, "discover", register)
+        return await model.discover(sources=sources, idempotency_key=key, schema_options=options)
+
+
+async def test_exact_selection_forms(tmp_path: Path, database_backend: DatabaseBackend) -> None:
+    gateway = V23Gateway()
+    model, project, batch, _ = await _exact_inputs(tmp_path, database_backend, gateway)
+    first, second = (item.ingested_source for item in batch.successes)
+    _ = (tmp_path / "inputs/guide.pdf").write_bytes(report_pdf(pages=["Updated"]))
+    newer = await project.ingest_source_revision(
+        source_id=first.source_id, source=dk.PDF(path="guide.pdf")
+    )
+    assert first.revision != newer.revision
+    single = await _register_exact(model, first)
+    assert await _register_exact(model, [first]) == single
+    assert await _register_exact(model, dk.BatchIngestionResult(items=batch.items[:1])) == single
+    items = [first, second]
+    saved = await _register_exact(model, items, key="both", after_selection=items.reverse)
+    assert items == [second, first]
+    assert await _register_exact(model, batch, key="both") == saved
+    _ = await _register_exact(model, second, key="isolated")
+    with pytest.raises(dk.IdempotencyConflictError):
+        _ = await model.discover(sources=[second.revision], idempotency_key="isolated")
+    assert not gateway.requests
+
+
+async def test_exact_selection_registration(
+    tmp_path: Path, database_backend: DatabaseBackend
+) -> None:
+    gateway = V23Gateway()
+    model, project, batch, fourth = await _exact_inputs(tmp_path, database_backend, gateway)
+    eighth, other = (item.ingested_source for item in batch.successes)
+    assert eighth.revision == fourth.revision
+    selected = (eighth, other, fourth)
+    inventory = tuple((item.revision, item.processing_fingerprint) for item in selected)
+    later = await project.ingest_source_revision(
+        source_id=eighth.source_id, source=dk.PDF(path="guide.pdf", pages=[6])
+    )
+    assert later.processing_fingerprint not in {p for _, p in inventory}
+    state = await _register_exact(model, selected)
+    factory = database_backend.factory()
+    async with factory() as tx, tx.begin(read_only=True):
+        run = await tx.discovery_runs.get(scope=state.scope, run_id=state.id)
+        assert tuple(task.source for task in run.tasks) == tuple(s for s, _ in inventory)
+        assert run.ledger is not None
+        row = RecordKey(
+            project_id=state.scope.project_id.value,
+            model_id=state.scope.model_id.value,
+            identifier=state.id.value,
+            version=state.version,
+        )
+        assert row.matches(value=run)
+        assert not row.matches(value=replace(run, ledger=None))
+        assert (
+            run.selected_processings == run.ledger.processings == tuple((p,) for _, p in inventory)
+        )
+        assert isinstance(tx.sources, CaptureRepository)
+        pins = [await tx.sources.pin_capture(inspected=item) for item in selected]
+        assert run.ledger.intent == _expected_intent(
+            oracle=Oracle(tmp_path),
+            state=state,
+            inventory=inventory,
+            policy=run.ledger.profile.identity,
+            link=("exact", wire(tuple((pin.identity, pin.coverage) for pin in pins))),
+        )
+        for task, pin, page in zip(run.tasks, pins, (8, 1, 4), strict=True):
+            assert task.exact_identity == pin.identity
+            assert task.exact_coverage == pin.coverage
+            assert task.exact_coverage is not None
+            assert [
+                unit.locator.page
+                for unit in task.exact_coverage
+                if isinstance(unit.locator, dk.DocumentSpan)
+                and unit.status is dk.CoverageStatus.PROCESSED
+            ] == [page]
+    for operation in (model.resume_discovery, model.continue_discovery):
+        with pytest.raises(dk.StaleStateError):
+            _ = await operation(run_id=state.id)
+    assert not gateway.requests
+    assert (await model.list_discovery_runs()).items == (state,)
+
+
+async def test_exact_selection_duplicates(
+    tmp_path: Path, database_backend: DatabaseBackend
+) -> None:
+    gateway = V23Gateway()
+    model, _, batch, fourth = await _exact_inputs(tmp_path, database_backend, gateway)
+    eighth, other = (item.ingested_source for item in batch.successes)
+    for duplicate in (eighth, replace(eighth)):
+        with pytest.raises(ValueError, match="distinct exact captures"):
+            _ = await _register_exact(model, [eighth, other, duplicate])
+    assert not (await model.list_discovery_runs()).items
+    state = await _register_exact(model, [eighth, other, fourth])
+    assert (await model.list_discovery_runs()).items == (state,)
+    assert not gateway.requests
+    _ = await model.discover(sources=[other.revision])
+    assert gateway.requests
+
+
+async def test_exact_selection_batches(tmp_path: Path, database_backend: DatabaseBackend) -> None:
+    gateway = V23Gateway()
+    model, project, batch, _ = await _exact_inputs(tmp_path, database_backend, gateway)
+    failed = await project.ingest_sources(
+        sources=[dk.SourceInput(name="missing", source=dk.PDF(path="missing.pdf"))]
+    )
+    assert failed.failures
+    mixed = dk.BatchIngestionResult(items=(*batch.items, *failed.items))
+    for selection in ((), dk.BatchIngestionResult(items=()), failed, mixed):
+        with pytest.raises(ValueError, match=r"nonempty|failed"):
+            _ = await _register_exact(model, selection)
+    assert not (await model.list_discovery_runs()).items
+    state = await _register_exact(model, [item.ingested_source for item in mixed.successes])
+    assert (await model.list_discovery_runs()).items == (state,)
+    assert not gateway.requests
+
+
+async def test_exact_selection_refusals(tmp_path: Path, database_backend: DatabaseBackend) -> None:
+    gateway = V23Gateway()
+    model, project, batch, fourth = await _exact_inputs(tmp_path, database_backend, gateway)
+    first, second = (item.ingested_source for item in batch.successes)
+    with pytest.raises(ValueError, match="selector"):
+        _ = await _register_exact(model, first, sources=(first.revision,))
+    with pytest.raises(TypeError):
+        _ = await _register_exact(model, [first, second.revision])
+    with pytest.raises(dk.ScopeMismatchError):
+        _ = await _register_exact(
+            model,
+            replace(
+                first,
+                revision=replace(first.revision, project_id=dk.ProjectId(value="elsewhere")),
+                evidence=(),
+                intake=None,
+            ),
+        )
+    for invalid in (
+        replace(first, evidence=()),
+        replace(first, evidence=(), intake=None, processing_fingerprint="absent"),
+    ):
+        with pytest.raises(dk.EvidenceUnavailableError):
+            _ = await _register_exact(model, [second, invalid])
+    assert not (await model.list_discovery_runs()).items
+    original = await _register_exact(model, batch)
+    assert await _register_exact(model, [replace(first), second]) == original
+    _ = (tmp_path / "inputs/guide.pdf").write_bytes(report_pdf(pages=["Changed"]))
+    newer = await project.ingest_source_revision(
+        source_id=first.source_id, source=dk.PDF(path="guide.pdf")
+    )
+    for changed in ([second, first], [newer, second], [fourth, second]):
+        with pytest.raises(dk.IdempotencyConflictError):
+            _ = await _register_exact(model, changed)
+    with pytest.raises(dk.IdempotencyConflictError):
+        _ = await model.discover(sources=batch.revisions, idempotency_key="selected")
+    assert (await model.list_discovery_runs()).items == (original,)
+    assert not gateway.requests
+
+
+async def test_exact_selection_coverage_registered_reader_order(
+    tmp_path: Path, database_backend: DatabaseBackend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gateway = V23Gateway()
+    model, project, _, fourth = await _exact_inputs(tmp_path, database_backend, gateway)
+    status = dk.CoverageStatus.EMPTY
+
+    def parse(
+        _self: _SinglePage,
+        *,
+        content: dk.AcquiredSource,
+        descriptor: dk.FileDescriptor,
+        limits: dk.ProcessingLimits,
+    ) -> Iterator[dk.CoverageUnit]:
+        assert isinstance(descriptor, dk.PDF)
+        assert tuple(descriptor.pages or ()) == (3,)
+        assert content.byte_length <= limits.max_source_bytes
+        yield dk.CoverageUnit(locator=dk.DocumentSpan(page=3, start=0, end=1), status=status)
+
+    monkeypatch.setattr(_SinglePage, "parse", parse)
+    source = dk.PDF(path="guide.pdf", pages=[3])
+    first = await project.ingest_source_revision(source_id=fourth.source_id, source=source)
+    original = await _register_exact(model, first)
+    status = dk.CoverageStatus.UNREADABLE
+    later = await project.ingest_source_revision(source_id=fourth.source_id, source=source)
+    assert first.revision == later.revision
+    assert first.processing_fingerprint == later.processing_fingerprint
+    factory = database_backend.factory()
+    async with factory() as tx, tx.begin(read_only=True):
+        assert isinstance(tx.sources, CaptureRepository)
+        before = await tx.sources.pin_capture(inspected=first)
+        after = await tx.sources.pin_capture(inspected=later)
+        assert before.identity != after.identity
+        assert before.coverage != after.coverage
+        saved = await tx.discovery_runs.get(scope=original.scope, run_id=original.id)
+    with pytest.raises(dk.IdempotencyConflictError):
+        _ = await _register_exact(model, later)
+    assert await _register_exact(model, first) == original
+    assert (await model.list_discovery_runs()).items == (original,)
+    assert saved.tasks[0].exact_identity == before.identity
+    assert saved.tasks[0].exact_coverage == before.coverage
+    both = await _register_exact(model, [first, later], key="both")
+    async with factory() as tx, tx.begin(read_only=True):
+        reopened = await tx.discovery_runs.get(scope=both.scope, run_id=both.id)
+    assert tuple(task.exact_identity for task in reopened.tasks) == (
+        before.identity,
+        after.identity,
+    )
+    assert tuple(task.exact_coverage for task in reopened.tasks) == (
+        before.coverage,
+        after.coverage,
+    )
+    async with _registered(database_backend, reopened) as service:
+        assert [c.coverage for c in service.manifest.captures] == [before.coverage, after.coverage]
+        assert [c.id.value for c in service.manifest.captures] == [
+            before.identity.value,
+            after.identity.value,
+        ]
+    assert not gateway.requests
+
+
+async def test_exact_selection_parent(tmp_path: Path, database_backend: DatabaseBackend) -> None:
+    model, _, _, fourth = await _exact_inputs(tmp_path, database_backend, V23Gateway())
+    state = await _register_exact(model, fourth)
+    factory = database_backend.factory()
+    async with factory() as tx, tx.begin(read_only=True):
+        run = await tx.discovery_runs.get(scope=state.scope, run_id=state.id)
+    altered = replace(state, experiment_from_id=dk.DiscoveryRunId(value="earlier"))
+    content = RecordCodec.encode(value=run).replace(
+        CanonicalJson.encode(value=RecordCodec.to_value(value=state)),
+        CanonicalJson.encode(value=RecordCodec.to_value(value=altered)),
+    )
+    assert content != RecordCodec.encode(value=run)
+    with pytest.raises(ValueError, match="experiment"):
+        _ = RecordCodec.decode(content=content, expected=type(run))
+
+
+async def test_exact_selection_zero_units(
+    tmp_path: Path, database_backend: DatabaseBackend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model, project, _, fourth = await _exact_inputs(tmp_path, database_backend, V23Gateway())
+
+    def empty_parse(_self: _SinglePage, **_kwargs: object) -> Iterator[dk.CoverageUnit]:
+        return iter(())
+
+    monkeypatch.setattr(_SinglePage, "parse", empty_parse)
+    capture = await project.ingest_source_revision(
+        source_id=fourth.source_id, source=dk.PDF(path="guide.pdf", pages=[3])
+    )
+    original = await _register_exact(model, capture)
+    factory = database_backend.factory()
+    async with factory() as tx, tx.begin(read_only=True):
+        reopened = await tx.discovery_runs.get(scope=original.scope, run_id=original.id)
+    assert reopened.tasks[0].exact_coverage == ()
+    assert await _register_exact(model, capture) == original
+
+
+@asynccontextmanager
+async def _registered(
+    backend: DatabaseBackend,
+    run: DiscoveryRun,
+    limits: dk.EvidenceReadLimits = LIMITS,
+    *,
+    candidate: DiscoveryRun | None = None,
+) -> AsyncGenerator[ReadEvidenceService]:
+    factory = backend.factory()
+    operation = ExecutionAuthority.advancement(run)
+    async with factory() as tx, tx.begin():
+        lease = await tx.operations.claim(invocation=operation, owner="reader")
+    assert isinstance(lease, Lease)
+    authority = EvidenceLease(resources=factory, operation=operation, lease=lease)
+    readers = (FilesystemReader(name="inputs", root="inputs"),)
+    config = backend.config.model_copy(update={"readers": readers})
+    sources = Sources(
+        project_id=operation.project_id,
+        resources=factory,
+        runtime=source_runtime(
+            settings=load_settings(config=config),
+            integrations=dk.ClientIntegrations(format_parsers={"pdf": _SinglePage()}),
+        ),
+    )
+    try:
+        async with ReadEvidenceService.open_evidence(
+            lease=authority,
+            sources=sources,
+            selections=candidate or run,
+            limits=limits,
+            context=SubmissionService.context(
+                run=run, descriptor=SCOPE.descriptor, approved=SCOPE.context
+            ),
+        ) as service:
+            assert service.lease is authority
+            yield service
+    finally:
+        with suppress(dk.StaleStateError):
+            async with factory() as tx, tx.begin():
+                await tx.operations.release(invocation=operation, lease=authority.current)
+
+
+async def _registration(
+    path: Path, backend: DatabaseBackend
+) -> tuple[DiscoveryRun, tuple[dk.IngestedSource, ...], V23Gateway]:
+    gateway = V23Gateway()
+    model, project, batch, fourth = await _exact_inputs(path, backend, gateway)
+    eighth, other = (item.ingested_source for item in batch.successes)
+    selected = eighth, other, fourth
+    options = dk.SchemaDiscoveryOptions(
+        source_context=(dk.DiscoverySourceContext(revision=eighth.revision, role="policy"),)
+    )
+    state = await _register_exact(model, selected, options=options)
+    _ = await project.ingest_source_revision(
+        source_id=eighth.source_id, source=dk.PDF(path="guide.pdf", pages=[6])
+    )
+    factory = backend.factory()
+    async with factory() as tx, tx.begin(read_only=True):
+        return await tx.discovery_runs.get(scope=state.scope, run_id=state.id), selected, gateway
+
+
+async def test_registered_reader_order(tmp_path: Path, database_backend: DatabaseBackend) -> None:
+    run, selected, gateway = await _registration(tmp_path, database_backend)
+    factory = database_backend.factory()
+    async with factory() as tx, tx.begin(read_only=True):
+        assert isinstance(tx.sources, CaptureRepository)
+        pins = [await tx.sources.pin_capture(inspected=item) for item in selected]
+    async with _registered(database_backend, run) as service:
+        reader = dk.EvidenceReader(service=service)
+        cursor = None
+        for header, pin, item, role in zip(
+            service.manifest.captures, pins, selected, ("policy", "unknown", "policy"), strict=True
+        ):
+            assert header.id.value == pin.identity.value
+            assert header.processing_fingerprint == item.processing_fingerprint
+            assert header.source_role == role
+            page = await reader.page(byte_limit=4096, cursor=cursor)
+            assert page.capture_id == header.id
+            assert page.coverage == header.coverage == pin.coverage
+            (entry,) = page.entries
+            assert entry.source_role == role
+            assert entry.evidence_id == item.evidence[0].id
+            assert entry.part == dk.ParsedText(
+                text=DISCOVERY_STATEMENT, locator=item.evidence[0].locator
+            )
+            cursor = page.next_cursor
+        assert cursor is None
+    assert not gateway.requests
+
+
+@pytest.mark.parametrize("change", ["substitute", "omit", "reverse", "role"])
+async def test_registered_reader_correspondence_with_persisted_selection(
+    tmp_path: Path, database_backend: DatabaseBackend, change: str
+) -> None:
+    gateway = V23Gateway()
+    model, _, batch, fourth = await _exact_inputs(tmp_path, database_backend, gateway)
+    first, second = (item.ingested_source for item in batch.successes)
+    original = await _register_exact(model, (first, second))
+    selection = {
+        "substitute": (first, fourth),
+        "omit": (first,),
+        "reverse": (second, first),
+        "role": (first, second),
+    }[change]
+    options = dk.SchemaDiscoveryOptions(
+        source_context=(dk.DiscoverySourceContext(revision=first.revision, role="policy"),)
+    )
+    alternate = await _register_exact(
+        model, selection, key="alternate", options=options if change == "role" else None
+    )
+    factory = database_backend.factory()
+    async with factory() as tx, tx.begin(read_only=True):
+        run = await tx.discovery_runs.get(scope=original.scope, run_id=original.id)
+        other = await tx.discovery_runs.get(scope=alternate.scope, run_id=alternate.id)
+    assert run.ledger is not None
+    assert other.ledger is not None
+    prompt = replace(run.snapshot.prompt, schema_options=other.snapshot.prompt.schema_options)
+    candidate = replace(
+        run,
+        tasks=other.tasks,
+        ledger=replace(run.ledger, processings=other.ledger.processings),
+        snapshot=replace(run.snapshot, prompt=prompt),
+    )
+    with pytest.raises(dk.EvidenceReadError) as error:
+        async with _registered(database_backend, run, candidate=candidate):
+            pytest.fail("Delivered a different registration under the original lease")
+    assert error.value.reason is dk.EvidenceReadReason.CAPTURE_NOT_AUTHORIZED
+    async with _registered(database_backend, run) as service:
+        assert len(service.manifest.captures) == len(batch.successes)
+        page = await dk.EvidenceReader(service=service).page(byte_limit=4096)
+        assert page.entries[0].evidence_id == first.evidence[0].id
+    assert not gateway.requests
+
+
+async def test_registered_reader_correspondence(
+    tmp_path: Path, database_backend: DatabaseBackend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run, _, gateway = await _registration(tmp_path, database_backend)
+    first, other, last = run.tasks
+    absent = replace(other.source, source_id=dk.SourceId("absent"))
+    for invalid in (
+        replace(run, ledger=None),
+        replace(run, snapshot=replace(run.snapshot, id=dk.DiscoveryRunId("foreign"))),
+        replace(run, tasks=(first, replace(other, exact_identity=last.exact_identity), last)),
+        replace(run, tasks=(first, other, replace(last, exact_coverage=()))),
+        replace(run, tasks=(first, replace(other, source=absent), last)),
+    ):
+        with pytest.raises(dk.EvidenceReadError) as error:
+            async with _registered(database_backend, run, candidate=invalid):
+                pytest.fail("Delivered an unverified registration")
+        assert error.value.reason is dk.EvidenceReadReason.CAPTURE_NOT_AUTHORIZED
+    async with _registered(database_backend, run, replace(LIMITS, max_page_reads=1)) as service:
+        reader = dk.EvidenceReader(service=service)
+        _ = await reader.page(byte_limit=4096)
+        with pytest.raises(dk.EvidenceReadError) as error:
+            _ = await reader.page(byte_limit=4096)
+        assert error.value.reason is dk.EvidenceReadReason.PAGE_READ_LIMIT
+    monkeypatch.setattr(
+        "domain_kernel.discovery.application.services.read_evidence_service.MAX_MANIFEST_BYTES", 1
+    )
+    with pytest.raises(dk.EvidenceReadError) as error:
+        async with _registered(database_backend, run):
+            pytest.fail("Delivered an oversized manifest")
+    assert error.value.reason is dk.EvidenceReadReason.MATERIALIZATION_LIMIT
+    assert not gateway.requests
+
+
+async def test_registered_reader_revocation_takeover(
+    tmp_path: Path, database_backend: DatabaseBackend
+) -> None:
+    run, _, _ = await _registration(tmp_path, database_backend)
+    async with _registered(database_backend, run) as service:
+        reader = dk.EvidenceReader(service=service)
+        identity = service.manifest.invocation_id
+        await service.lease.renew()
+        first = await reader.page(byte_limit=4096)
+        assert first.entries
+        assert first.next_cursor
+        assert service.manifest.invocation_id == identity
+        factory = database_backend.factory()
+        operation = service.lease.operation
+        async with factory() as tx, tx.begin():
+            await tx.operations.release(invocation=operation, lease=service.lease.current)
+            assert isinstance(await tx.operations.claim(invocation=operation, owner="other"), Lease)
+        with pytest.raises(dk.EvidenceReadError) as error:
+            _ = await reader.page(byte_limit=4096, cursor=first.next_cursor)
+        assert error.value.reason is dk.EvidenceReadReason.LEASE_LOST
+        assert service.usage.witnesses == 1
+
+
+@pytest.mark.parametrize("exit_mode", ["normal", "error", "cancel"])
+async def test_registered_reader_revocation(
+    tmp_path: Path,
+    database_backend: DatabaseBackend,
+    monkeypatch: pytest.MonkeyPatch,
+    exit_mode: str,
+) -> None:
+    run, _, _ = await _registration(tmp_path, database_backend)
+    started, drained = asyncio.Event(), asyncio.Event()
+
+    async def hold(_self: Sources, *, pin: CapturePin) -> tuple[RetainedExcerpt, ...]:
+        assert pin.revision == run.tasks[0].source
+        started.set()
+        try:
+            _ = await asyncio.Event().wait()
+        finally:
+            drained.set()
+        return ()
+
+    monkeypatch.setattr(Sources, "load_capture", hold)
+    expected = RuntimeError if exit_mode == "error" else asyncio.CancelledError
+    reader = pending = None
+    with nullcontext() if exit_mode == "normal" else pytest.raises(expected):
+        async with _registered(database_backend, run) as service:
+            reader = dk.EvidenceReader(service=service)
+            pending = asyncio.create_task(reader.page(byte_limit=4096))
+            async with asyncio.timeout(10):
+                _ = await started.wait()
+            if exit_mode == "error":
+                raise RuntimeError
+            if exit_mode == "cancel":
+                raise asyncio.CancelledError
+    assert reader is not None
+    assert pending is not None
+    assert drained.is_set()
+    with pytest.raises(asyncio.CancelledError):
+        _ = await pending
+    with pytest.raises(dk.EvidenceReadError) as error:
+        _ = await reader.page(byte_limit=4096)
+    assert error.value.reason is dk.EvidenceReadReason.INVOCATION_REVOKED
+
+
+async def test_registered_reader_transactions(
+    tmp_path: Path, database_backend: DatabaseBackend
+) -> None:
+    run, _, _ = await _registration(tmp_path, database_backend)
+    client = dk.Client(actor="other", config=database_backend.config)
+    project = await client.get_project(name="depot")
+    with observe_transactions() as active:
+        await calibrate(backend=database_backend, active=active, state=run.snapshot)
+        async with _registered(database_backend, run) as service:
+            assert not active
+            async with asyncio.timeout(10):
+                _ = await project.create_model(
+                    name="independent", kind=dk.ModelKind.PROPOSED, description="Can commit."
+                )
+            assert not active
+            assert (await dk.EvidenceReader(service=service).page(byte_limit=4096)).entries

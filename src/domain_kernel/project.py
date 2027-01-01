@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, final, overload
 
 from domain_kernel._composition import open_models
+from domain_kernel.discovery.api.coordinated_reader import CoordinatedReader
 from domain_kernel.discovery.application.factories.discovery_resources import DiscoveryResources
 from domain_kernel.discovery.application.services.extract_proposals_service import (
     ExtractProposalsService,
@@ -34,6 +35,7 @@ if TYPE_CHECKING:
 
     from domain_kernel._removal import PayloadService
     from domain_kernel.bundles import DomainModelBundle
+    from domain_kernel.discovery.api.discovery_pipeline import DiscoveryPipeline
     from domain_kernel.discovery.application.protocols.extract_proposals import ExtractProposals
     from domain_kernel.discovery.application.results.model_response import ModelResponse
     from domain_kernel.discovery.application.settings.extraction_settings import ExtractionSettings
@@ -92,6 +94,7 @@ class Project:
         source_runtime: SourceRuntime | None = None,
         source_limits: LimitReport | None = None,
         inference_limits: LimitReport | None = None,
+        discovery_pipeline: DiscoveryPipeline | None = None,
         extraction_settings: ExtractionSettings | None = None,
         similarity_scorer: SimilarityScorer | None = None,
         artifact_destinations: Mapping[str, ExportDestination] | None = None,
@@ -105,6 +108,7 @@ class Project:
         self._source_runtime = source_runtime
         self._source_limits = source_limits
         self._inference_limits = inference_limits
+        self._discovery_pipeline = discovery_pipeline
         self._extraction_settings = extraction_settings
         self._similarity_scorer = similarity_scorer
         self._artifact_destinations = artifact_destinations
@@ -158,6 +162,7 @@ class Project:
             artifact_destinations=self._artifact_destinations,
             validator=self._validator,
             extraction=self._extraction(),
+            discovery_pipeline=self._discovery_pipeline,
             inference_limits=self._inference_limits,
             data_authority=self._source_runtime.data_authority if self._source_runtime else None,
             similarity_scorer=self._similarity_scorer,
@@ -175,6 +180,7 @@ class Project:
             artifact_destinations=self._artifact_destinations,
             validator=self._validator,
             extraction=self._extraction(),
+            discovery_pipeline=self._discovery_pipeline,
             inference_limits=self._inference_limits,
             data_authority=self._source_runtime.data_authority if self._source_runtime else None,
             similarity_scorer=self._similarity_scorer,
@@ -190,12 +196,18 @@ class Project:
         async with open_models(resources=self._resources, project_id=self.id) as models:
             return await models.list(limit=limit, cursor=cursor)
 
-    def _extraction(self) -> ExtractProposals | None:
-        if self._extraction_settings is None:
+    def _extraction(self, *, coordinated: bool = False) -> ExtractProposals | None:
+        settings = self._extraction_settings
+        if settings is None or (settings.gateway is None and not coordinated):
             return None
+        sources = self._sources()
+        custom = None
+        if self._discovery_pipeline is not None:
+            custom = CoordinatedReader(pipeline=self._discovery_pipeline, sources=sources)
         return ExtractProposalsService(
-            settings=self._extraction_settings,
-            evidence=self._sources().iter_evidence,
+            settings=settings,
+            custom=custom,
+            evidence=sources.iter_evidence,
             resources=DiscoveryResources(resources=self._resources).extraction,
         )
 

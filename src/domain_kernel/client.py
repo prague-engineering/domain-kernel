@@ -9,6 +9,7 @@ from domain_kernel._composition import (
     artifact_destinations,
     configuration_report,
     open_projects,
+    select_custom_reader,
     source_runtime,
     transaction_resources,
 )
@@ -67,6 +68,9 @@ class Client:
             ),
         )
         self._integrations = ClientIntegrations() if integrations is None else integrations
+        custom_reader = select_custom_reader(
+            pipeline=self._integrations.discovery_pipeline, gateway=config_value.model_gateway
+        )
         self._validator = CompositeModelValidator(semantic=self._integrations.validators)
         self._resources = transaction_resources(settings=self._settings)
         self._artifact_destinations = artifact_destinations(
@@ -93,13 +97,15 @@ class Client:
             settings=self._settings,
             runtime=self._source_runtime,
             gateway=bound,
+            custom_reader=custom_reader,
             artifact_stores=tuple(self._artifact_destinations),
         )
         self._extraction_settings = (
             None
-            if bound is None
+            if bound is None and custom_reader is None
             else ExtractionSettings(
                 gateway=bound,
+                descriptor=custom_reader,
                 history=WorkspaceHistoryAccess(gateway=bound, access=access),
                 timeout_seconds=policy.call_timeout_seconds,
                 limits=self._configuration_report.limits,
@@ -162,6 +168,7 @@ class Client:
             source_limits=self._source_runtime.source_limits,
             inference_limits=self._configuration_report.limits,
             extraction_settings=self._extraction_settings,
+            discovery_pipeline=self._integrations.discovery_pipeline,
             similarity_scorer=self._integrations.similarity_scorer,
             artifact_destinations=self._artifact_destinations,
             validator=self._validator,
@@ -180,6 +187,7 @@ class Client:
             source_limits=self._source_runtime.source_limits,
             inference_limits=self._configuration_report.limits,
             extraction_settings=self._extraction_settings,
+            discovery_pipeline=self._integrations.discovery_pipeline,
             similarity_scorer=self._integrations.similarity_scorer,
             artifact_destinations=self._artifact_destinations,
             validator=self._validator,

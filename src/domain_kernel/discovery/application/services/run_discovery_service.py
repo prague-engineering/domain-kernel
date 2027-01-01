@@ -30,6 +30,7 @@ from domain_kernel.discovery.application.protocols.extraction_transaction import
 from domain_kernel.discovery.application.protocols.run_discovery import RunDiscovery
 from domain_kernel.discovery.application.requests.extraction_request import ExtractionRequest
 from domain_kernel.discovery.application.services.execution_authority import ExecutionAuthority
+from domain_kernel.discovery.application.state.evidence_lease import EvidenceLease
 from domain_kernel.discovery.application.state.worker import _Worker
 from domain_kernel.discovery.domain.enums.run_status import RunStatus
 from domain_kernel.discovery.domain.identifiers.discovery_run_id import DiscoveryRunId
@@ -132,9 +133,8 @@ class RunDiscoveryService(RunDiscovery):
     @override
     async def discover(self, *, command: StartDiscoveryCommand) -> DiscoveryResult:
         """Register discovery intent before performing any inference or review preparation."""
-        actor = command.actor
         context = command.context
-        sources = command.sources
+        captures = command.captures
         additional_instructions = command.additional_instructions
         prompt_override = command.prompt_override
         on_progress = command.on_progress
@@ -145,11 +145,14 @@ class RunDiscoveryService(RunDiscovery):
                 message="Configure a model gateway to discover source meanings."
             )
 
-        revisions = SequenceValidation.snapshot_sequence(
-            items=sources, item_type=SourceRevision, field="Source revisions"
-        )
-        if not revisions or len(set(revisions)) != len(revisions):
-            raise ValueError("Select distinct exact ingested source revisions.")
+        if captures:
+            revisions = tuple(item.revision for item in captures)
+        else:
+            revisions = SequenceValidation.snapshot_sequence(
+                items=command.sources, item_type=SourceRevision, field="Source revisions"
+            )
+            if not revisions or len(set(revisions)) != len(revisions):
+                raise ValueError("Select distinct exact ingested source revisions.")
 
         if any(item.project_id != self._scope.project_id for item in revisions):
             raise ScopeMismatchError
@@ -180,27 +183,22 @@ class RunDiscoveryService(RunDiscovery):
         run = await self._register(
             command=command,
             extraction=self._extraction,
-            new=DiscoveryRun(
-                snapshot=DiscoveryResult(
-                    id=DiscoveryRunId(value=uuid4().hex),
-                    scope=self._scope,
-                    version=1,
-                    status=RunStatus.INGESTING,
-                    failures=(),
-                    discovery_id=None,
-                    reconciliation_id=None,
-                    context=context,
-                    prompt=prompt,
-                    experiment_from_id=None if parent is None else parent.id,
-                ),
-                actor=actor,
-                schema_json=schema,
-                tasks=tuple(SourceCheckpoint(source=item) for item in revisions),
-                workflow_profile=self._extraction.workflow_profile,
-                schema_version=SchemaDiscoveryPolicy.SCHEMA_V23,
+            snapshot=DiscoveryResult(
+                id=DiscoveryRunId(value=uuid4().hex),
+                scope=self._scope,
+                version=1,
+                status=RunStatus.INGESTING,
+                failures=(),
+                discovery_id=None,
+                reconciliation_id=None,
+                context=context,
+                prompt=prompt,
+                experiment_from_id=None if parent is None else parent.id,
             ),
+            schema=schema,
+            revisions=revisions,
         )
-        if run.snapshot.status in _IN_FLIGHT:
+        if not run.exact and run.snapshot.status in _IN_FLIGHT:
             return await self._advance(run=run, on_progress=on_progress)
 
         return run.snapshot
@@ -242,7 +240,13 @@ class RunDiscoveryService(RunDiscovery):
             raise IdempotencyConflictError from None
 
     async def _register(
-        self, *, command: StartDiscoveryCommand, extraction: ExtractProposals, new: DiscoveryRun
+        self,
+        *,
+        command: StartDiscoveryCommand,
+        extraction: ExtractProposals,
+        snapshot: DiscoveryResult,
+        schema: str,
+        revisions: tuple[SourceRevision, ...],
     ) -> DiscoveryRun:
         """Check the parent, pin processing, and register one run before inference."""
         parent = command.experiment_from
@@ -256,8 +260,26 @@ class RunDiscoveryService(RunDiscovery):
                     scope=self._scope, run_id=parent.id, version=parent.version
                 )
                 await self._check_experiment_parent(transaction=transaction, parent=parent)
+            tasks = (
+                await DiscoveryIntent.verify_captures(
+                    transaction=transaction, captures=command.captures
+                )
+                if command.captures
+                else tuple(SourceCheckpoint(source=item) for item in revisions)
+            )
             new = await DiscoveryIntent.capture(
-                run=new, transaction=transaction, key=key, policy=policy
+                run=DiscoveryRun(
+                    snapshot=snapshot,
+                    actor=command.actor,
+                    schema_json=schema,
+                    tasks=tasks,
+                    workflow_profile=extraction.workflow_profile,
+                    schema_version=SchemaDiscoveryPolicy.SCHEMA_V23,
+                ),
+                transaction=transaction,
+                key=key,
+                policy=policy,
+                processings=None,
             )
             request = Invocation.resolve(
                 project_id=self._scope.project_id,
@@ -272,7 +294,7 @@ class RunDiscoveryService(RunDiscovery):
             try:
                 claim = await transaction.operations.claim(invocation=request, owner=owner)
             except IdempotencyConflictError:
-                if parent is not None:
+                if parent is not None or new.exact:
                     raise
                 intent = DiscoveryIntent.current(
                     revisions=tuple(task.source for task in new.tasks), prompt=new.snapshot.prompt
@@ -391,6 +413,10 @@ class RunDiscoveryService(RunDiscovery):
 
         async with self._transaction() as transaction:
             parent = await transaction.discovery_runs.get(scope=self._scope, run_id=run_id)
+            if parent.exact:
+                raise StaleStateError(
+                    message="Exact registrations require processing-aware execution."
+                )
             self._guidance.require_read(prompt=parent.snapshot.prompt, run_id=run_id)
             self._extraction.require_guidance(prompt=parent.snapshot.prompt)
             if parent.workflow_profile != self._extraction.workflow_profile:
@@ -442,7 +468,11 @@ class RunDiscoveryService(RunDiscovery):
                 scope=self._scope, run_id=parent.snapshot.id, version=parent.snapshot.version
             )
             new = await DiscoveryIntent.capture(
-                run=new, transaction=transaction, key=key, policy=policy, parent=parent
+                run=new,
+                transaction=transaction,
+                key=key,
+                policy=policy,
+                processings=parent.selected_processings,
             )
             binding = DiscoveryIntent.binding(run=new)
             chain = Invocation.resolve(
@@ -520,6 +550,10 @@ class RunDiscoveryService(RunDiscovery):
         """Check stable delivery facts before claiming work. No key I/O in a transaction."""
         async with self._resources() as transaction, transaction.begin(read_only=True):
             stored = await transaction.discovery_runs.get(scope=self._scope, run_id=run_id)
+            if stored.exact:
+                raise StaleStateError(
+                    message="Exact registrations require processing-aware execution."
+                )
             ledger = stored.ledger
             if reply is not None:
                 self._verify_supplied(stored, reply)
@@ -1095,17 +1129,20 @@ class RunDiscoveryService(RunDiscovery):
 
     async def _wait[T](self, *, worker: _Worker, work: Coroutine[object, object, T]) -> T:
         """Await work outside the transaction while renewing the run lease."""
+        lease = EvidenceLease(
+            resources=self._resources, operation=worker.invocation, lease=worker.lease
+        )
 
         async def renew() -> None:
-            """Renew the current lease in a short transaction before it expires."""
-            async with self._transaction() as transaction:
-                updated = await transaction.operations.renew(
-                    invocation=worker.invocation, lease=worker.lease
-                )
+            """Rotate the same fence inspected by any live evidence reader."""
+            await lease.renew()
+            worker.lease = lease.current
 
-            worker.lease = updated
-
-        return await LeaseRenewal.run(work=work, renew=renew, interval=_HEARTBEAT_SECONDS)
+        worker.evidence_lease = lease
+        try:
+            return await LeaseRenewal.run(work=work, renew=renew, interval=_HEARTBEAT_SECONDS)
+        finally:
+            worker.evidence_lease = None
 
     async def _finish(self, *, worker: _Worker) -> None:
         """Derive the terminal discovery status and save the last checkpoint."""

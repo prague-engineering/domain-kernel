@@ -39,7 +39,7 @@ if TYPE_CHECKING:
 class WorkspaceHistoryAccess(HistoryAccess):
     """Keep signing material in a separate private store, never in the execution ledger."""
 
-    gateway: ModelGateway
+    gateway: ModelGateway | None
     access: WorkspaceInferenceAccess
 
     @override
@@ -89,6 +89,8 @@ class WorkspaceHistoryAccess(HistoryAccess):
 
     @override
     def bind(self, *, recorder: RequestRecorder) -> ModelGateway:
+        if self.gateway is None:
+            raise StaleStateError(message="No gateway is bound to this discovery run.")
         return bind_gateway(gateway=self.gateway, access=replace(self.access, recorder=recorder))
 
     @override

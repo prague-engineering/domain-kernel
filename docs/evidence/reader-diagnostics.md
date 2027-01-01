@@ -574,10 +574,11 @@ release cooldown, publication permission or study authorization.
 
 The [Python audit](../../development/audit_locked.sh) and
 [installation check](../../development/consumer_install/pillow.py) bind
-Pillow to the reviewed release. The [documentation audit](../../development/audit_docs.sh)
-prints the raw finding and checks the exact graph and release times.
-Other findings remain blocking. Exercise the
-[Pillow](../../tests/unit/tooling/test_pillow_exception.py) and
-[minimatch](../../tests/unit/tooling/test_minimatch_exception.py)
-controls before delivery. Retire the dispositions after the integration
+Pillow to the reviewed release. At revision `7b6c5555`, the documentation
+audit (`development/audit_docs.sh`) printed the raw finding and checked
+the exact graph and release times. Other findings remained blocking.
+The pre-delivery controls covered
+[Pillow](../../tests/unit/tooling/test_pillow_exception.py) and minimatch
+(`tests/unit/tooling/test_minimatch_exception.py` at the same revision).
+Retire the dispositions after the integration
 run. Any further change requires a fresh decision or clean audits.

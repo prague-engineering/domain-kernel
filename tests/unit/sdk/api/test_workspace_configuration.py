@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING, override
 
 import pytest
 from pydantic import ValidationError
 
+import domain_kernel as dk
 from domain_kernel import Client, ConfigurationError, ConfigurationSource, DatabaseInitialization
 from domain_kernel._settings import load_settings
 from domain_kernel.configuration import ClientConfiguration, Env, FilesystemReader, PostgreSQL
@@ -147,3 +149,43 @@ credentials = "s3"
 """)
     with pytest.raises(ConfigurationError, match="bindings"):
         _ = ClientConfiguration.from_toml(path=path)
+
+
+@pytest.mark.parametrize(
+    ("name", "version", "public_name", "public_version"),
+    [
+        ("rules", "2", "rules", "2"),
+        ("sk-synthetic", "2", "[redacted]", "2"),
+        ("rules", "ghp_synthetic", "rules", "[redacted]"),
+    ],
+)
+def test_reader_report_is_detached_and_local(
+    tmp_path: Path, name: str, version: str, public_name: str, public_version: str
+) -> None:
+    class Reader:
+        descriptor: dk.PipelineDescriptor = dk.PipelineDescriptor(
+            name=name,
+            version=version,
+            kinds=(dk.DefinitionKind.RULE,),
+            reinvocation_safety=dk.ReinvocationSafety.UNKNOWN,
+        )
+
+        async def discover(self, *, request: dk.DiscoveryInput) -> dk.ProposalBatch:
+            del request
+            raise AssertionError("Inspection entered the reader")
+
+    reader = Reader()
+    original = reader.descriptor
+    bindings = dk.ClientIntegrations(discovery_pipeline=reader)
+    client = Client(config=ClientConfiguration(base_dir=tmp_path), integrations=bindings)
+    reader.descriptor = dk.PipelineDescriptor(
+        name="changed", version="3", kinds=(dk.DefinitionKind.CONCEPT,)
+    )
+    report = client.inspect_configuration()
+    assert report.discovery_reader == replace(original, name=public_name, version=public_version)
+    assert "synthetic" not in repr(report)
+    assert report.discovery_reader is not original
+    assert report.supports_schema_discovery is None
+    assert report.integrations == ("discovery_pipeline",)
+    assert "Reader object" not in repr(bindings)
+    assert not (tmp_path / ".domain-kernel").exists()

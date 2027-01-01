@@ -6,11 +6,14 @@ import asyncio
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, final
 
+from domain_kernel.discovery.application.protocols.discovery_transaction import DiscoveryTransaction
 from domain_kernel.discovery.domain.enums.evidence_read_reason import EvidenceReadReason
 from domain_kernel.discovery.domain.errors.evidence_read_error import EvidenceReadError
 from domain_kernel.shared.application.protocols.lease_inspection import LeaseInspection
+from domain_kernel.shared.errors.domain_kernel_error import DomainKernelError
 
 if TYPE_CHECKING:
+    from domain_kernel.discovery.domain.snapshots.discovery_run import DiscoveryRun
     from domain_kernel.shared.application.idempotency.clock import Clock
     from domain_kernel.shared.application.idempotency.invocation import Invocation
     from domain_kernel.shared.application.idempotency.lease import Lease
@@ -65,6 +68,31 @@ class EvidenceLease:
             if current is not True:
                 raise EvidenceReadError(reason=EvidenceReadReason.LEASE_LOST)
             self.check_expiry()
+
+    async def registered_processings(
+        self, *, run: DiscoveryRun
+    ) -> tuple[tuple[str, ...], ...] | None:
+        """Bind the supplied ordered checkpoints to the lease's own run repository."""
+        state = run.snapshot
+        try:
+            async with self._resources() as tx, tx.begin(read_only=True):
+                saved = (
+                    await tx.discovery_runs.get(scope=state.scope, run_id=state.id)
+                    if isinstance(tx, DiscoveryTransaction)
+                    else None
+                )
+        except (DomainKernelError, OSError, TypeError, ValueError):
+            # An unreadable registration cannot authorize any part of the selection.
+            raise EvidenceReadError(reason=EvidenceReadReason.CAPTURE_NOT_AUTHORIZED) from None
+        if (
+            saved is None
+            or saved.actor != run.actor
+            or saved.tasks != run.tasks
+            or saved.selected_processings != run.selected_processings
+            or saved.snapshot.prompt.schema_options != state.prompt.schema_options
+        ):
+            raise EvidenceReadError(reason=EvidenceReadReason.CAPTURE_NOT_AUTHORIZED)
+        return saved.selected_processings
 
     async def renew(self) -> None:
         """Rotate the token only through the owner's existing fenced heartbeat."""

@@ -7,7 +7,12 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, final, override
 
 from sqlalchemy import (
+    LargeBinary,
+    Nullable,
+    case,
+    func,
     select,
+    type_coerce,
     update,
 )
 
@@ -19,6 +24,7 @@ from domain_kernel.shared.application.results.page_cursor import PageCursor
 from domain_kernel.shared.domain.codecs.record_codec import RecordCodec
 from domain_kernel.shared.domain.enums.audit_action import AuditAction
 from domain_kernel.shared.domain.enums.audit_outcome import AuditOutcome
+from domain_kernel.shared.errors.resource_limit_error import ResourceLimitError
 from domain_kernel.shared.errors.scope_mismatch_error import ScopeMismatchError
 from domain_kernel.shared.errors.stale_state_error import StaleStateError
 from domain_kernel.shared.hashing import Hashing
@@ -27,9 +33,11 @@ from domain_kernel.shared.infrastructure.persistence.rows.audit_row import Audit
 from domain_kernel.shared.infrastructure.persistence.sql_insert import SqlInsert
 from domain_kernel.shared.infrastructure.persistence.stored_records import StoredRecords
 from domain_kernel.sources.application.capture_access import (
+    MAX_RECEIPT_BYTES,
     CapturePin,
     CaptureRecords,
     CaptureRepository,
+    capture_pin,
 )
 from domain_kernel.sources.application.capture_identity import copy_event, copy_subject
 from domain_kernel.sources.application.ports import (
@@ -41,6 +49,7 @@ from domain_kernel.sources.application.ports import (
     SourceRepository,
     StatementRepository,
 )
+from domain_kernel.sources.domain.errors.evidence_unavailable_error import EvidenceUnavailableError
 from domain_kernel.sources.domain.errors.source_already_exists_error import SourceAlreadyExistsError
 from domain_kernel.sources.domain.errors.source_not_found_error import SourceNotFoundError
 from domain_kernel.sources.domain.models import (
@@ -88,6 +97,7 @@ if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
 
     from domain_kernel.projects.domain.identifiers.project_id import ProjectId
+    from domain_kernel.shared.identifiers.content_hash import ContentHash
     from domain_kernel.sources.domain.identifiers.evidence_id import EvidenceId
     from domain_kernel.sources.domain.identifiers.source_id import SourceId
     from domain_kernel.sources.domain.identifiers.source_manifest_id import SourceManifestId
@@ -512,6 +522,48 @@ class SQLiteSources(
         return StoredRecords.manifest(
             content=content, key=RecordKey(project_id=project_id.value, identifier=identity)
         )
+
+    @override
+    async def registered_capture(
+        self, *, revision: SourceRevision, fingerprint: str, identity: ContentHash | None
+    ) -> IngestedSource:
+        row = _IngestionRow
+        bounded_data = case((func.length(row.data) <= MAX_RECEIPT_BYTES, row.data))
+        bounded_profile = case(
+            (func.length(row.profile_data) <= MAX_RECEIPT_BYTES, row.profile_data)
+        )
+        query = select(
+            row.identity,
+            Nullable(type_coerce(bounded_data, LargeBinary)),
+            Nullable(type_coerce(bounded_profile, LargeBinary)),
+            row.profile_data.is_not(None),
+        ).where(
+            row.project_id == revision.project_id.value,
+            row.source_id == revision.source_id.value,
+            row.revision_id == revision.revision_id.value,
+        )
+        rows = await self._session.stream(query.execution_options(yield_per=1))
+        match = None
+        try:
+            async for key, data, metadata, has_profile in rows:
+                if data is None or (has_profile and metadata is None):
+                    raise ResourceLimitError(message="Select a smaller source receipt.")
+                result, profile = restore_capture(
+                    receipt=data, metadata=metadata, key=RecordKey.source(revision=revision)
+                )
+                if result.revision != revision or result.processing_fingerprint != fingerprint:
+                    continue
+                pin = capture_pin(key=key, result=result, profile=profile)
+                if identity is not None and pin.identity != identity:
+                    continue
+                if match is not None and match != result:
+                    raise EvidenceUnavailableError
+                match = result
+        finally:
+            await rows.close()
+        if match is None:
+            raise EvidenceUnavailableError
+        return match
 
     @override
     async def pin_capture(self, *, inspected: IngestedSource) -> CapturePin:

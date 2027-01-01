@@ -12,6 +12,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from domain_kernel.data_handling import InferenceReport, LocalProcessingReport, RetentionRecord
+    from domain_kernel.discovery.domain.value_objects.pipeline_descriptor import PipelineDescriptor
     from domain_kernel.limits import LimitReport
 
 
@@ -54,6 +55,8 @@ class ConfigurationReport:
     inference: InferenceReport
     local_processing: LocalProcessingReport
     limits: LimitReport
+    discovery_reader: PipelineDescriptor | None = None
+    supports_schema_discovery: bool | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
