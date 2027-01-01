@@ -9,6 +9,7 @@ from domain_kernel.discovery.application.state.execution_clock import ExecutionC
 
 if TYPE_CHECKING:
     from domain_kernel.discovery.application.commands.verified_response import VerifiedResponse
+    from domain_kernel.discovery.application.state.evidence_lease import EvidenceLease
     from domain_kernel.discovery.domain.snapshots.discovery_run import DiscoveryRun
     from domain_kernel.discovery.domain.types.progress_callback import ProgressCallback
     from domain_kernel.shared.application.idempotency.invocation import Invocation
@@ -25,5 +26,6 @@ class _Worker:
     lease: Lease
     run: DiscoveryRun
     progress: ProgressCallback | None
+    evidence_lease: EvidenceLease | None = None
     verified_response: VerifiedResponse | None = None
     clock: ExecutionClock = field(default_factory=ExecutionClock)

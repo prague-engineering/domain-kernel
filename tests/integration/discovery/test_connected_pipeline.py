@@ -7,6 +7,7 @@ import sqlite3
 from contextlib import closing, contextmanager
 from dataclasses import replace
 from typing import TYPE_CHECKING
+from unittest.mock import patch
 
 import pytest
 from sqlalchemy import event
@@ -17,6 +18,9 @@ from domain_kernel._composition import source_runtime
 from domain_kernel._database import SQLiteSettings, SQLiteUnitOfWorkFactory
 from domain_kernel._settings import load_settings
 from domain_kernel.discovery.api.proposal_invocation import ProposalInvocation
+from domain_kernel.discovery.application.commands.start_discovery_command import (
+    StartDiscoveryCommand,
+)
 from domain_kernel.discovery.application.policies import proposal_constraint_policy
 from domain_kernel.discovery.application.policies.proposal_constraint_policy import (
     ProposalConstraintPolicy,
@@ -27,6 +31,7 @@ from domain_kernel.discovery.application.services.extract_proposals_service impo
 from domain_kernel.discovery.application.services.proposal_service import ProposalService
 from domain_kernel.discovery.application.services.read_evidence_service import ReadEvidenceService
 from domain_kernel.discovery.application.services.reader_recorder import ReaderRecorder
+from domain_kernel.discovery.application.services.run_discovery_service import RunDiscoveryService
 from domain_kernel.discovery.application.services.submission_service import SubmissionService
 from domain_kernel.discovery.application.state.evidence_lease import EvidenceLease
 from domain_kernel.discovery.application.value_objects.capture_selection import CaptureSelection
@@ -39,7 +44,7 @@ from domain_kernel.shared.errors.unsupported_capability_error import Unsupported
 from domain_kernel.sources.application.service import Sources
 from tests.support.discovery.admission import snapshot_rows, stored_run
 from tests.support.discovery.pipeline import conformance
-from tests.support.discovery.pipeline.fixtures import QUALIFICATION, batch, propose
+from tests.support.discovery.pipeline.fixtures import QUALIFICATION, QUESTION, batch, propose
 from tests.support.discovery.reader_scenario import ReaderScenario
 from tests.support.discovery.restoration import restored
 from tests.support.discovery.transaction_observation import calibrate, observe_transactions
@@ -765,3 +770,187 @@ async def test_restored_custom_entry_uses_host_reconciliation(
         assert not history.invocations
         assert snapshot.recovery[0].next_action is dk.RecoveryAction.STOP_RUN
         assert "Restored" in snapshot.recovery[0].explanation
+
+
+@pytest.mark.parametrize("outcome", ["returned", "invalid", "failed"])
+async def test_gateway_free_coordinated_reader(
+    database_backend: DatabaseBackend, outcome: str
+) -> None:
+    kinds = (dk.DefinitionKind.CONCEPT,)
+    if outcome != "invalid":
+        kinds += (dk.DefinitionKind.UNIT,)
+    entries: list[dk.DiscoveryInput] = []
+    witnesses: list[dk.EvidenceEntry] = []
+
+    class Reader:
+        descriptor: dk.PipelineDescriptor = dk.PipelineDescriptor(
+            name="warehouse", version="1", kinds=kinds
+        )
+
+        async def discover(self, *, request: dk.DiscoveryInput) -> dk.ProposalBatch:
+            entries.append(request)
+            assert not active
+            current = await other.get_discovery_history(run_id=request.manifest.run_id)
+            (observed,) = current.invocations
+            assert observed.id == request.manifest.invocation_id
+            assert observed.outcome == "entered"
+            _ = await independent.create_model(
+                name="writer", kind=dk.ModelKind.PROPOSED, description="Concurrent write."
+            )
+            assert not active
+            (entry,) = (await request.reader.page(byte_limit=4096)).entries
+            witnesses.append(entry)
+            if outcome == "failed":
+                raise RuntimeError("PRIVATE-READER-FAILURE")
+            return replace(
+                batch(
+                    propose("order", dk.ConceptDefinition(), witness=entry.witness_id),
+                    propose("mass", dk.UnitDefinition(symbol="g"), witness=entry.witness_id),
+                ),
+                invocation_id=request.manifest.invocation_id,
+            )
+
+    reader = Reader()
+    config = database_backend.config.model_copy(
+        update={"retention": dk.DataRetentionPolicy(extracted_text=True)}
+    )
+    client = dk.Client(
+        config=config,
+        actor="reviewer",
+        integrations=dk.ClientIntegrations(
+            discovery_pipeline=reader,
+            parsed_source_providers=[
+                dk.ParsedSourceProvider(name="test", resolver=OfflineResolver())
+            ],
+        ),
+    )
+    project = await client.create_project(name="warehouse")
+    original = await ingest(project=project, name="orders", parts=prose("Weigh orders in grams."))
+    model = await project.create_model(
+        name="orders", kind=dk.ModelKind.OBSERVED, description="Describe orders."
+    )
+    approved = await _kilogram(model)
+    independent = await dk.Client(config=config, actor="reviewer").get_project(name="warehouse")
+    other = await independent.get_model(name="orders")
+    with (
+        observe_transactions() as active,
+        patch(
+            "domain_kernel.discovery.application.services.extract_proposals_service.CompactDiscovery"
+        ) as compact,
+        patch("domain_kernel._history_access.bind_gateway") as bind,
+    ):
+        # C2 deliberately exercises private composition while public execution stays gated.
+        extraction = project._extraction(coordinated=True)  # pyright: ignore[reportPrivateUsage]  # noqa: SLF001
+        assert extraction is not None, "A configured reader needs gateway-free extraction"
+        workflow = RunDiscoveryService(
+            scope=model.scope,
+            resources=database_backend.factory(),
+            extraction=extraction.for_discovery(),
+            guidance=model._guidance,  # pyright: ignore[reportPrivateUsage]  # noqa: SLF001
+            align=model._align,  # pyright: ignore[reportPrivateUsage]  # noqa: SLF001
+        )
+        result = await workflow.discover(
+            command=StartDiscoveryCommand(
+                actor=client.actor,
+                context=await model._interpretation_context(),  # pyright: ignore[reportPrivateUsage]  # noqa: SLF001
+                sources=(original.revision,),
+                additional_instructions=None,
+                prompt_override=None,
+                idempotency_key="warehouse",
+                on_progress=None,
+                schema_options=dk.SchemaDiscoveryOptions(competency_questions=(QUESTION,)),
+            )
+        )
+        await calibrate(backend=database_backend, active=active, state=result)
+        compact.assert_not_called()
+        bind.assert_not_called()
+    (request,) = entries
+    (witness,) = witnesses
+    (capture,) = request.manifest.captures
+    assert capture.id == witness.capture_id
+    assert capture.revision_id == witness.revision_id == original.revision.revision_id
+    assert (
+        request.descriptor == client.inspect_configuration().discovery_reader == reader.descriptor
+    )
+    assert request.questions == (QUESTION,)
+    assert request.purpose == model.info.description
+    (alias,) = request.context.definitions
+    assert alias.reference != approved.id
+    assert alias.content.name == approved.name
+    with pytest.raises(dk.EvidenceReadError) as revoked:
+        _ = await request.reader.page(byte_limit=4096)
+    assert revoked.value.reason is dk.EvidenceReadReason.INVOCATION_REVOKED
+    _ = await project.get_model(name="writer")
+    reopened = await independent.get_model(name="orders")
+    await _verify_reader_result(
+        database_backend=database_backend,
+        result=result,
+        reopened=reopened,
+        request=request,
+        witness=witness,
+        outcome=outcome,
+        approved=approved,
+    )
+
+
+async def _verify_reader_result(  # noqa: PLR0913 - Compare the independent observations on reopen.
+    *,
+    database_backend: DatabaseBackend,
+    result: dk.DiscoveryResult,
+    reopened: dk.Model,
+    request: dk.DiscoveryInput,
+    witness: dk.EvidenceEntry,
+    outcome: str,
+    approved: dk.Definition,
+) -> None:
+    history = await reopened.get_discovery_history(run_id=result.id)
+    (invocation,) = history.invocations
+    assert invocation.id == request.manifest.invocation_id
+    assert invocation.run_id == request.manifest.run_id == result.id
+    assert invocation.boundary == "custom"
+    assert invocation.outcome == outcome
+    assert invocation.descriptor == request.descriptor
+    assert not invocation.requests
+    async with database_backend.factory()() as tx, tx.begin(read_only=True):
+        saved = await tx.discovery_runs.get(scope=reopened.scope, run_id=result.id)
+        assert saved.ledger
+        assert len(saved.ledger.invocations) == 1
+        if result.discovery_id:
+            draft = await tx.extraction.draft(identifier=result.discovery_id, scope=reopened.scope)
+            assert {p.definition.name for p in draft.proposals} == {"order", "mass"}
+    assert [d.id for d in (await reopened.list_definitions()).items] == [approved.id]
+    assert not (await reopened.list_versions()).items
+    cases = (await reopened.list_review_cases(run_id=result.id)).items
+    if outcome != "returned":
+        assert result.status is dk.RunStatus.FAILED
+        assert not result.discovery_id
+        assert not result.reconciliation_id
+        assert not saved.admissions
+        assert saved.sealed is None
+        assert not cases
+        (failure,) = result.failures
+        if outcome == "invalid":
+            assert "undeclared_kind at ('proposals', 1, 'content', 'body')" in failure.message
+        else:
+            assert "independent reader" in failure.message
+            assert "PRIVATE-READER-FAILURE" not in repr((saved, history, result))
+        return
+    assert result.status is dk.RunStatus.NEEDS_REVIEW, result.failures
+    assert result.discovery_id
+    assert result.reconciliation_id
+    (admission,) = saved.admissions
+    frame = admission.frame
+    submission = frame.submission
+    assert submission
+    assert frame.draft_id == result.discovery_id
+    assert frame.invocation_id == admission.identity.invocation_id == invocation.id
+    assert submission.receipt.invocation_id == submission.batch.invocation_id == invocation.id
+    assert submission.scope.manifest == request.manifest
+    assert submission.scope.descriptor == request.descriptor
+    assert all(p.citations[0].witness_id == witness.witness_id for p in submission.batch.proposals)
+    assert {e.id for e in submission.evidence} == {witness.evidence_id}
+    ids = dict(admission.identity.definitions)
+    assert set(ids) == {"order", "mass"}
+    assert len(cases) == len(ids)
+    assert {case.definitions[0].id for case in cases} == set(ids.values())
+    assert all(case.status is dk.CaseStatus.PENDING and case.evidence for case in cases)

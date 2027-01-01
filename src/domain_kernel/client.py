@@ -102,9 +102,10 @@ class Client:
         )
         self._extraction_settings = (
             None
-            if bound is None
+            if bound is None and custom_reader is None
             else ExtractionSettings(
                 gateway=bound,
+                descriptor=custom_reader,
                 history=WorkspaceHistoryAccess(gateway=bound, access=access),
                 timeout_seconds=policy.call_timeout_seconds,
                 limits=self._configuration_report.limits,

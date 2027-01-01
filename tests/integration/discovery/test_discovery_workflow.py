@@ -20,6 +20,7 @@ from domain_kernel import (
     ModelRequest,
     ModelResponse,
 )
+from domain_kernel._gateway_binding import bind_gateway
 from domain_kernel.discovery.application.schemas.aggregate.verdicts import (
     Verdicts as AggregateVerificationVerdicts,
 )
@@ -27,6 +28,7 @@ from domain_kernel.discovery.application.schemas.claims.verdicts import Verdicts
 from domain_kernel.discovery.application.services.extract_proposals_service import (
     ExtractProposalsService,
 )
+from domain_kernel.discovery.application.workflows.compact_discovery import CompactDiscovery
 from tests.support.discovery.create_discovery_workspace import (
     create_discovery_workspace,
 )
@@ -448,9 +450,30 @@ async def test_setup_refusals_precede_registration(
         _ = await ready.discover(sources=(revision,))
     await inventory()
     gateway.supports_schema_discovery = True
-    _ = await ready.discover(sources=(revision,))
+    with (
+        patch(
+            "domain_kernel.discovery.application.services.extract_proposals_service.CompactDiscovery",
+            wraps=CompactDiscovery,
+        ) as compact,
+        patch("domain_kernel._history_access.bind_gateway", wraps=bind_gateway) as bind,
+    ):
+        result = await ready.discover(sources=(revision,))
+        compact.assert_called_once()
+        bind.assert_called()
+    await _verify_builtin(ready=ready, result=result)
     assert gateway.requests
     assert (await ready.list_discovery_runs()).items
+
+
+async def _verify_builtin(*, ready: dk.Model, result: dk.DiscoveryResult) -> None:
+    assert result.status is dk.RunStatus.NEEDS_REVIEW
+    (entry,) = (await ready.get_discovery_history(run_id=result.id)).invocations
+    assert entry.boundary == "compact"
+    assert entry.outcome == "returned"
+    assert entry.requests
+    cases = (await ready.list_review_cases(run_id=result.id)).items
+    assert cases
+    assert all(case.status is dk.CaseStatus.PENDING for case in cases)
 
 
 class _InvalidCapability:
