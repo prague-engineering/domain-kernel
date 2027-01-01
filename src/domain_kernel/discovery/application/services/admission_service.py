@@ -6,6 +6,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from domain_kernel.discovery.application.discovery_intent import DiscoveryIntent
+from domain_kernel.discovery.application.dispatch_evidence import DispatchEvidence
 from domain_kernel.discovery.application.errors.dispatch_denied_error import DispatchDeniedError
 from domain_kernel.discovery.application.policies.coordinated_batch_policy import (
     CoordinatedBatchPolicy,
@@ -14,6 +15,8 @@ from domain_kernel.discovery.application.policies.recovery_policy import Recover
 from domain_kernel.discovery.application.protocols.discovery_transaction import DiscoveryTransaction
 from domain_kernel.discovery.application.services.execution_authority import ExecutionAuthority
 from domain_kernel.discovery.application.services.submission_service import SubmissionService
+from domain_kernel.discovery.application.state.execution_clock import ExecutionClock
+from domain_kernel.discovery.domain.enums.run_status import RunStatus
 from domain_kernel.discovery.domain.identifiers.strategy_invocation_id import StrategyInvocationId
 from domain_kernel.discovery.domain.value_objects.admission_frame import AdmissionFrame
 from domain_kernel.discovery.domain.value_objects.proposal_admission import ProposalAdmission
@@ -454,6 +457,10 @@ class AdmissionService:
         await AdmissionService.require_clearance(
             tx=transaction, run=run, custom=admission.frame.submission is not None
         )
+        if run.snapshot.status is RunStatus.CANCELLED:
+            raise DispatchDeniedError(message="Obtain explicit continuation after cancellation.")
+        await DispatchEvidence.require_complete(transaction=transaction, run=run)
+        ExecutionClock().require_run(run)
         return admission
 
     @staticmethod

@@ -12,8 +12,10 @@ import pytest
 
 import domain_kernel as dk
 from domain_kernel._database import SQLiteSettings, SQLiteUnitOfWorkFactory
+from domain_kernel.discovery.application.guidance_access import GuidanceAccess
 from domain_kernel.discovery.application.services.admission_service import AdmissionService
 from domain_kernel.discovery.application.services.execution_authority import ExecutionAuthority
+from domain_kernel.discovery.application.state import execution_clock
 from domain_kernel.discovery.infrastructure.persistence.repositories import (
     sqlalchemy_discovery_runs as runs,
 )
@@ -30,6 +32,7 @@ if TYPE_CHECKING:
 
     from domain_kernel.discovery.application.state.worker import _Worker
     from domain_kernel.discovery.domain.snapshots.discovery_run import DiscoveryRun
+    from domain_kernel.discovery.domain.value_objects.admission_frame import AdmissionFrame
     from domain_kernel.maintenance.contracts import RestoredHold
     from domain_kernel.shared.application.idempotency.invocation import Invocation
     from domain_kernel.shared.application.protocols.transaction import Transaction
@@ -389,4 +392,97 @@ async def _held_reads(
     for key in ("reuse", "fresh"):
         with pytest.raises(dk.DispatchDeniedError, match="restored"):
             _ = await offline.propose_alignment(discovery_id=done.discovery_id, idempotency_key=key)
+    assert snapshot_rows(path) == before
+
+
+@pytest.mark.parametrize(
+    "reason", ["permission", "deadline", "alignment", "cancelled", "expired", "pending"]
+)
+async def test_matching_clearance_cannot_override_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reason: str
+) -> None:
+    model, source = await create_discovery_workspace(path=tmp_path, gateway=V23Gateway())
+    path = tmp_path / ".domain-kernel/state.sqlite3"
+    sealed = reason in {"permission", "deadline"}
+
+    async def interrupt(*_args: object, **_kwargs: object) -> Never:
+        raise OSError("interrupted")
+
+    with monkeypatch.context() as patch:
+        if sealed:
+            patch.setattr(AdmissionService, "admit", staticmethod(interrupt))
+        else:
+            patch.setattr(dk.Model, "_align", interrupt)
+        with pytest.raises(OSError, match="interrupted"):
+            _ = await model.discover(sources=[source])
+    (run,) = (await model.list_discovery_runs()).items
+    saved = stored_run(path, run)
+    ledger = saved.ledger
+    assert ledger
+    assert ledger.budget
+    clearance = restored(actor=saved.actor, intent=ledger.intent, policy=ledger.profile.identity)
+
+    async def restore(_self: runs.SqlAlchemyDiscoveryRuns) -> RestoredHold:
+        return clearance
+
+    monkeypatch.setattr(runs.SqlAlchemyDiscoveryRuns, "restoration", restore)
+    pins = AdmissionService.pins
+    tick = 0.0
+    monkeypatch.setattr(execution_clock, "monotonic", lambda: tick)
+
+    def revoked(_self: GuidanceAccess, _reference: str) -> bool:
+        return False
+
+    async def validate(
+        *, transaction: Transaction, draft: dk.DiscoveryDraft, frame: AdmissionFrame
+    ) -> None:
+        nonlocal tick
+        await pins(transaction=transaction, draft=draft, frame=frame)
+        if reason in {"permission", "alignment"}:
+            monkeypatch.setattr(GuidanceAccess, "may_process", revoked)
+        if reason == "deadline":
+            tick = 2400.0
+
+    monkeypatch.setattr(AdmissionService, "pins", staticmethod(validate))
+    if sealed:
+        assert saved.sealed
+        refused = await model.resume_discovery(run_id=run.id)
+        current = stored_run(path, run)
+        assert current.sealed == saved.sealed
+        assert not current.admissions
+        assert refused.failures[0].code == "dispatch_denied"
+    else:
+        await _refuse_alignment(path, model, saved, reason)
+    assert not (await model.list_review_cases()).items
+
+
+async def _refuse_alignment(path: Path, model: dk.Model, saved: DiscoveryRun, reason: str) -> None:
+    ledger = saved.ledger
+    assert ledger
+    assert ledger.budget
+    state = saved.snapshot
+    with closing(sqlite3.connect(database=path)) as conn, conn:
+        if reason == "pending":
+            _ = conn.execute(
+                """INSERT INTO dk_operation (project_id, model_key, operation, request_key,
+                request_hash) VALUES (?, ?, 'pending_model_dispatch', ?, ?)""",
+                (
+                    state.scope.project_id.value,
+                    state.scope.model_id.value,
+                    ledger.index[0].requests[0].id,
+                    "sha256:" + "a" * 64,
+                ),
+            )
+        if reason == "cancelled":
+            saved = replace(saved, snapshot=replace(state, status=dk.RunStatus.CANCELLED))
+        if reason == "expired":
+            budget = replace(ledger.budget, run=replace(ledger.budget.run, remaining=0.0))
+            saved = replace(saved, ledger=replace(ledger, budget=budget))
+        _ = conn.execute(
+            "UPDATE dk_discovery_run SET content=? WHERE id=?",
+            (RecordCodec.encode(value=saved), state.id.value),
+        )
+    before = snapshot_rows(path)
+    with pytest.raises((dk.StaleStateError, dk.DispatchDeniedError)):
+        _ = await model.propose_alignment(discovery_id=saved.admissions[0].frame.draft_id)
     assert snapshot_rows(path) == before

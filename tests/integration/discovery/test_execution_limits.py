@@ -13,6 +13,7 @@ from hypothesis import strategies as st
 from sqlalchemy.ext.asyncio import AsyncSession
 
 import domain_kernel as dk
+from domain_kernel._database import SQLiteUnitOfWorkFactory
 from domain_kernel.discovery.application.policies.dispatch_policy import DispatchPolicy
 from domain_kernel.discovery.application.services.execution_writer import ExecutionWriter
 from domain_kernel.discovery.application.services.request_recorder import RequestRecorder
@@ -471,7 +472,16 @@ async def _observe_handoff(
 
 @pytest.mark.parametrize(
     "reason",
-    ["cancel", "expire", "route", "callback-cancel", "callback-expire", "profile", "capability"],
+    [
+        "cancel",
+        "expire",
+        "route",
+        "callback-cancel",
+        "callback-expire",
+        "profile",
+        "capability",
+        "lookup",
+    ],
 )
 async def test_last_check_keeps_charge_without_entry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reason: str
@@ -526,6 +536,8 @@ async def test_last_check_keeps_charge_without_entry(
         assert observed.limits["inference.max_calls_per_run"].used == 1
         receiver.discovery_profile = "changed" if reason == "profile" else None
         receiver.supports_schema_discovery = reason != "capability"
+        if reason == "lookup":
+            monkeypatch.setattr(Receiver, "supports_schema_discovery", property(_unavailable))
         if reason == "cancel":
             _ = task.cancel()
         else:
@@ -541,6 +553,10 @@ async def test_last_check_keeps_charge_without_entry(
     _verify_refusal(after, observed, receiver, reason)
 
 
+def _unavailable(_self: Receiver) -> bool:
+    raise OSError("PRIVATE-LOOKUP")
+
+
 def _verify_refusal(
     after: dk.DiscoveryHistory, observed: dk.DiscoveryHistory, receiver: Receiver, reason: str
 ) -> None:
@@ -553,7 +569,9 @@ def _verify_refusal(
     assert after.limits
     assert after.limits["inference.max_calls_per_run"].used == 1
     assert attempt.diagnostic
+    assert "PRIVATE-LOOKUP" not in repr(after)
     assert {
+        "lookup": "capability",
         "capability": "capability",
         "profile": "policy",
         "route": "Authorize",
@@ -619,11 +637,7 @@ async def test_restored_hold_needs_both_dispositions(
             )
         assert not held.recovery_decisions
         assert len(receiver.sends) == 1
-    for _ in range(2):
-        fresh = await model.discover(sources=[source], idempotency_key="held")
-        assert not fresh.discovery_id
-        assert not (await model.list_review_cases(run_id=fresh.id)).items
-        assert len(receiver.sends) == 1
+    await _held_keyed_retry(model, source, receiver)
     active = approved
     authorization = await other.record_recovery_decision(
         plan=plan, decision=choice, idempotency_key="replacement"
@@ -1046,3 +1060,65 @@ async def test_release_permission(
             assert not attempt.slot_active
             assert history.limits
             assert history.limits["inference.max_calls_per_run"].used == 1
+
+
+async def test_lease_expires_in_final_authorization(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = datetime.now(UTC)
+    monkeypatch.setattr(SQLiteUnitOfWorkFactory, "_utc_now", staticmethod(lambda: now))
+    receiver = Receiver()
+    receiver.release.set()
+    _, source = await create_discovery_workspace(path=tmp_path, gateway=receiver)
+    check = ExecutionWriter.check_entry
+    checks = 0
+    release_check = 2
+
+    async def checkpoint(self: ExecutionWriter, *, custom: bool = False) -> None:
+        nonlocal checks
+        await check(self, custom=custom)
+        checks += 1
+
+    class Authority:
+        def allows(self, *, access: dk.DataAccess) -> bool:
+            nonlocal now
+            if checks == release_check and access.action is dk.DataAction.PROCESS:
+                now += timedelta(minutes=2)
+            return True
+
+    monkeypatch.setattr(ExecutionWriter, "check_entry", checkpoint)
+    client = dk.Client(
+        actor="editor",
+        config=dk.ClientConfiguration(base_dir=tmp_path, model_gateway=fixture_gateway(receiver)),
+        integrations=dk.ClientIntegrations(data_authority=Authority()),
+    )
+    model = await (await client.get_project(name="recruitment")).get_model(name="locators")
+    with pytest.raises(dk.StaleStateError):
+        _ = await model.discover(sources=[source])
+    assert not receiver.sends
+
+
+async def _held_keyed_retry(model: dk.Model, source: dk.SourceRevision, receiver: Receiver) -> None:
+    fresh = await model.discover(sources=[source], idempotency_key="fresh")
+    assert fresh.failures[0].code == "dispatch_denied"
+    assert not fresh.discovery_id
+    assert not (await model.list_review_cases(run_id=fresh.id)).items
+    assert len(receiver.sends) == 1
+    interrupted: list[dk.DiscoveryRunId] = []
+
+    def stop(progress: dk.DiscoveryProgress) -> None:
+        interrupted.append(progress.run_id)
+        raise OSError("interrupted")
+
+    with pytest.raises(OSError, match="interrupted"):
+        _ = await model.discover(sources=[source], idempotency_key="held", on_progress=stop)
+    (identity,) = interrupted
+    before = await model.get_discovery_run(run_id=identity)
+    assert len(receiver.sends) == 1
+    retry = await model.discover(sources=[source], idempotency_key="held")
+    assert retry.id == identity
+    assert retry.version > before.version
+    assert retry.failures[0].code == "dispatch_denied"
+    assert not retry.discovery_id
+    assert not (await model.list_review_cases(run_id=identity)).items
+    assert len(receiver.sends) == 1

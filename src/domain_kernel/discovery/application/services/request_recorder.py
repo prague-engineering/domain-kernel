@@ -193,7 +193,7 @@ class RequestRecorder:
         """Reject a changed gateway before any reserved request can leave the SDK."""
         try:
             current = self.writer.current_profile()
-        except (MissingCapabilityError, ValueError, TypeError):
+        except (MissingCapabilityError, ValueError, TypeError, OSError):
             raise DispatchDeniedError(
                 message="Restore the structured discovery capability."
             ) from None
@@ -232,6 +232,7 @@ class RequestRecorder:
         _ = self.timeout()
         authorize()
         await self._require_strategy()
+        await self.writer.check_entry()
         timing = self.timeout()
         if self._started is None or self._timing is None:
             raise IdempotencyConflictError

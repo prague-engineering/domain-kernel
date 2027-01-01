@@ -6,6 +6,7 @@ import asyncio
 import sqlite3
 from contextlib import closing, contextmanager
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 from unittest.mock import patch
 
@@ -18,6 +19,9 @@ from domain_kernel._composition import source_runtime
 from domain_kernel._database import SQLiteSettings, SQLiteUnitOfWorkFactory
 from domain_kernel._settings import load_settings
 from domain_kernel.discovery.api.proposal_invocation import ProposalInvocation
+from domain_kernel.discovery.application.commands.resume_discovery_command import (
+    ResumeDiscoveryCommand,
+)
 from domain_kernel.discovery.application.commands.start_discovery_command import (
     StartDiscoveryCommand,
 )
@@ -774,9 +778,14 @@ async def test_restored_custom_entry_uses_host_reconciliation(
 
 
 def _change_entry(
-    monkeypatch: pytest.MonkeyPatch, outcome: str, reader: dk.DiscoveryPipeline
+    monkeypatch: pytest.MonkeyPatch,
+    outcome: str,
+    reader: dk.DiscoveryPipeline,
+    backend: DatabaseBackend,
 ) -> dk.DataAuthority:
     custom = ReaderRecorder.custom
+    now = datetime.now(UTC)
+    monkeypatch.setattr(type(backend.factory()), "_utc_now", staticmethod(lambda: now))
     tick = 0.0
     allowed = True
     hold: RestoredHold | None = None
@@ -792,11 +801,20 @@ def _change_entry(
         nonlocal allowed, tick, hold
         if outcome == "held":
             ledger = self.writer.ledger
-            hold = replace(
-                restored(actor="reviewer", intent=ledger.intent, policy=ledger.profile.identity),
-                receipt=None,
-            )
+            match = restored(actor="reviewer", intent=ledger.intent, policy=ledger.profile.identity)
+            hold = replace(match, receipt=None) if hold is None else match
         await custom(self, owner=owner)
+        if outcome in {"lookup", "lease"}:
+            descriptor = reader.descriptor
+
+            def lookup(_self: object) -> dk.PipelineDescriptor:
+                if outcome == "lookup":
+                    raise OSError("PRIVATE-LOOKUP")
+                nonlocal now
+                now += timedelta(minutes=2)
+                return descriptor
+
+            monkeypatch.setattr(type(reader), "descriptor", property(lookup))
         if outcome == "version":
             monkeypatch.setattr(reader, "descriptor", replace(reader.descriptor, version="2"))
         if outcome == "kinds":
@@ -804,8 +822,7 @@ def _change_entry(
                 reader, "descriptor", replace(reader.descriptor, kinds=(dk.DefinitionKind.UNIT,))
             )
         allowed = outcome != "permission"
-        if outcome == "expired":
-            tick = 600.0
+        tick = 600.0 if outcome == "expired" else 0.0
 
     monkeypatch.setattr(execution_clock, "monotonic", lambda: tick)
     monkeypatch.setattr(runs.SqlAlchemyDiscoveryRuns, "restoration", restore)
@@ -823,13 +840,25 @@ async def _verify_refused(
         saved = await tx.discovery_runs.get(scope=other.scope, run_id=result.id)
         assert not saved.admissions
         assert saved.sealed is None
+    assert "PRIVATE-LOOKUP" not in repr(result)
     (failure,) = result.failures
     assert failure.code in {"stale_state", "dispatch_denied"}
 
 
 @pytest.mark.parametrize(
     "outcome",
-    ["returned", "invalid", "failed", "version", "kinds", "permission", "expired", "held"],
+    [
+        "returned",
+        "invalid",
+        "failed",
+        "version",
+        "kinds",
+        "permission",
+        "expired",
+        "held",
+        "lookup",
+        "lease",
+    ],
 )
 async def test_gateway_free_coordinated_reader(
     database_backend: DatabaseBackend, outcome: str, monkeypatch: pytest.MonkeyPatch
@@ -877,7 +906,7 @@ async def test_gateway_free_coordinated_reader(
         actor="reviewer",
         integrations=dk.ClientIntegrations(
             discovery_pipeline=reader,
-            data_authority=_change_entry(monkeypatch, outcome, reader),
+            data_authority=_change_entry(monkeypatch, outcome, reader, database_backend),
             parsed_source_providers=[
                 dk.ParsedSourceProvider(name="test", resolver=OfflineResolver())
             ],
@@ -908,25 +937,36 @@ async def test_gateway_free_coordinated_reader(
             guidance=model._guidance,  # pyright: ignore[reportPrivateUsage]  # noqa: SLF001
             align=model._align,  # pyright: ignore[reportPrivateUsage]  # noqa: SLF001
         )
-        result = await workflow.discover(
-            command=StartDiscoveryCommand(
-                actor=client.actor,
-                context=await model._interpretation_context(),  # pyright: ignore[reportPrivateUsage]  # noqa: SLF001
-                sources=(original.revision,),
-                additional_instructions=None,
-                prompt_override=None,
-                idempotency_key="warehouse",
-                on_progress=None,
-                schema_options=dk.SchemaDiscoveryOptions(competency_questions=(QUESTION,)),
-            )
+        command = StartDiscoveryCommand(
+            actor=client.actor,
+            context=await model._interpretation_context(),  # pyright: ignore[reportPrivateUsage]  # noqa: SLF001
+            sources=(original.revision,),
+            additional_instructions=None,
+            prompt_override=None,
+            idempotency_key="warehouse",
+            on_progress=None,
+            schema_options=dk.SchemaDiscoveryOptions(competency_questions=(QUESTION,)),
         )
+        if outcome == "lease":
+            with pytest.raises(dk.StaleStateError):
+                _ = await workflow.discover(command=command)
+            assert not entries
+            return
+        result = await workflow.discover(command=command)
         await calibrate(backend=database_backend, active=active, state=result)
         compact.assert_not_called()
         bind.assert_not_called()
-    if outcome in {"version", "kinds", "permission", "expired", "held"}:
+    if outcome not in {"returned", "invalid", "failed"}:
         assert not entries
         await _verify_refused(database_backend, other, result)
-        return
+        if outcome != "held":
+            return
+        result = await workflow.resume(
+            command=ResumeDiscoveryCommand(
+                actor=client.actor, run_id=result.id, idempotency_key=None, on_progress=None
+            )
+        )
+
     (request,) = entries
     (witness,) = witnesses
     (capture,) = request.manifest.captures
@@ -951,7 +991,7 @@ async def test_gateway_free_coordinated_reader(
         reopened=reopened,
         request=request,
         witness=witness,
-        outcome=outcome,
+        outcome="returned" if outcome == "held" else outcome,
         approved=approved,
     )
 

@@ -401,6 +401,8 @@ class ExtractProposalsService(ExtractProposals):
                 )
                 if owner is not None:
                     await AdmissionService.fence(transaction=transaction, owner=owner)
+                    self._guidance.require_processing(owner.run.snapshot.id.value)
+                    owner.clock.require_run(owner.run)
             if owner is not None and admitted is not None:
                 owner.run = admitted
         except BaseException:

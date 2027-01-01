@@ -31,13 +31,11 @@ class ProposalInvocation:
         *, owner: ProposalService, pipeline: DiscoveryPipeline, recorder: ReaderRecorder
     ) -> ProposalSubmission:
         """Observe only one authorized strategy entry and its verified, detached return."""
-        if owner.scope.descriptor != pipeline.descriptor:
-            raise StaleStateError(message="Select the authorized discovery strategy.")
+        ProposalInvocation._require_descriptor(owner=owner, pipeline=pipeline)
         await recorder.custom(owner=owner)
         writer = recorder.writer
-        writer.guidance.require_processing(writer.owner.run.snapshot.id.value)
-        if owner.scope.descriptor != pipeline.descriptor:
-            raise StaleStateError(message="Select the authorized discovery strategy.")
+        ProposalInvocation._require_descriptor(owner=owner, pipeline=pipeline)
+        await writer.check_entry(custom=True)
         _ = DispatchPolicy.timeout(
             ledger=writer.owner.clock.observe(writer.ledger),
             stage=f"{writer.extraction.invocation.idempotency_key}/",
@@ -62,6 +60,16 @@ class ProposalInvocation:
         submission = SubmissionService.sealed(owner=owner)
         await recorder.returned(submission=submission)
         return submission
+
+    @staticmethod
+    def _require_descriptor(*, owner: ProposalService, pipeline: DiscoveryPipeline) -> None:
+        """Translate an unavailable host descriptor before the reader takes control."""
+        try:
+            current = pipeline.descriptor
+        except (OSError, ValueError, TypeError):
+            raise DispatchDeniedError(message="Restore the discovery reader descriptor.") from None
+        if owner.scope.descriptor != current:
+            raise StaleStateError(message="Select the authorized discovery strategy.")
 
     @staticmethod
     def request(*, owner: ProposalService) -> DiscoveryInput:

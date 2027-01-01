@@ -156,6 +156,9 @@ class Reconciliation:
             self._guidance.require_read(prompt=draft.prompt, run_id=draft.run_id)
             self._guidance.require_processing(draft.run_id.value)
             _ = await AdmissionService.require(transaction=transaction, draft=draft)
+            self._guidance.require_processing(draft.run_id.value)
+            if owner is not None:
+                owner.clock.require_run(owner.run)
             claim = await transaction.operations.claim(invocation=invocation, owner=uuid4().hex)
             if isinstance(claim, OperationOutcome):
                 if claim.resource_kind != "alignment":
