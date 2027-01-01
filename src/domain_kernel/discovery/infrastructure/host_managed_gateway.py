@@ -45,7 +45,13 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True, kw_only=True)
 class HostManagedGateway(ModelGateway):
-    """Explicitly entrust generation and transport to host code outside SDK controls."""
+    """Explicitly entrust generation and transport to host code outside SDK controls.
+
+    The host must keep discovery capability and effective configuration
+    observations valid through entry into the wrapped gateway, including
+    intervening checks, or decline the operation before entry. Binding this
+    wrapper does not freeze the host's gateway.
+    """
 
     gateway: ModelGateway = field(repr=False)
     integration_id: str
@@ -107,15 +113,9 @@ class HostManagedGateway(ModelGateway):
             raise DispatchDeniedError(
                 message="Use a managed transport for offline or destination-restricted processing."
             )
-        if not self.access.allows(
-            action=DataAction.PROCESS,
-            category=DataCategory.MODEL_REQUEST,
-            reference=self.integration_id,
-        ):
-            raise DispatchDeniedError(
-                message="Authorize the selected host processor before handoff."
-            )
-        async with EffectGuard.effect_guard(access=self.access, request=request) as frozen:
+
+        def authorize() -> None:
+            """Require live permission for the selected host processor."""
             if not self.access.allows(
                 action=DataAction.PROCESS,
                 category=DataCategory.MODEL_REQUEST,
@@ -124,17 +124,21 @@ class HostManagedGateway(ModelGateway):
                 raise DispatchDeniedError(
                     message="Authorize the selected host processor before handoff."
                 )
+
+        authorize()
+        async with EffectGuard.effect_guard(access=self.access, request=request) as frozen:
             if (
                 not isinstance(self.access, WorkspaceInferenceAccess)
                 or self.access.recorder is None
             ):
+                authorize()
                 # Standalone SDK expiry cancels this await. A host timeout originates inside it.
                 try:
                     return await self.gateway.generate(request=frozen)
                 except TimeoutError:
                     raise InferenceTimeoutError(timeout_seconds=None) from None
             recorder = self.access.recorder
-            timeout = await recorder.release()
+            timeout = await recorder.release(authorize=authorize, process=authorize)
             try:
                 response = await self._coordinated(request=replace(frozen, timeout_seconds=timeout))
             except TruncatedResponseError as error:

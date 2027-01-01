@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from contextlib import contextmanager
@@ -35,6 +36,7 @@ from domain_kernel.shared.application.idempotency.idempotency_conflict_error imp
     IdempotencyConflictError,
 )
 from domain_kernel.shared.domain.codecs.record_codec import RecordCodec
+from domain_kernel.shared.errors.missing_capability_error import MissingCapabilityError
 from domain_kernel.shared.errors.stale_state_error import StaleStateError
 
 if TYPE_CHECKING:
@@ -187,6 +189,24 @@ class RequestRecorder:
             ledger=self.writer.owner.clock.observe(self.writer.ledger), stage=self._stage_key
         )
 
+    async def _require_strategy(self, *, process: Callable[[], None] | None = None) -> None:
+        """Reject a changed gateway before any reserved request can leave the SDK."""
+        try:
+            current = self.writer.current_profile()
+        except (MissingCapabilityError, ValueError, TypeError, OSError):
+            raise DispatchDeniedError(
+                message="Restore the structured discovery capability."
+            ) from None
+        if current != self.writer.profile:
+            raise DispatchDeniedError(message="Restore the original discovery execution policy.")
+        if process is not None:
+            process()
+        task = asyncio.current_task()
+        if task is not None and task.cancelling():
+            # Deliver a host-requested cancellation before settlement awaits the database.
+            await asyncio.sleep(0)
+            raise asyncio.CancelledError
+
     async def handoff(self, *, request: ModelRequest) -> ModelRequest:
         """Check the committed marker, both current leases, stop signal and clocks."""
         self.handed = False
@@ -194,6 +214,7 @@ class RequestRecorder:
         if attempt is None:
             raise IdempotencyConflictError
         await self.writer.check_entry()
+        await self._require_strategy()
         self._timing = self.timeout()
         self._started = monotonic()
         authorized = any(
@@ -206,9 +227,21 @@ class RequestRecorder:
             request_id=attempt.id if authorized else request.request_id,
         )
 
-    async def release(self) -> float | None:
-        """Recheck after the final host callback, right before irrevocable entry."""
+    async def release(
+        self, *, authorize: Callable[[], None], process: Callable[[], None]
+    ) -> float | None:
+        """Bracket the asynchronous fence with current permission for the exact handoff."""
+        authorize()
         await self.writer.check_entry()
+        _ = self.timeout()
+        authorize()
+        await self._require_strategy()
+        await self.writer.check_entry()
+        authorize()
+        await self._require_strategy(process=process)
+        # The host holds the grant through entry. It does not hold the gateway policy.
+        await self._require_strategy()
+        self.writer.require_unexpired()
         timing = self.timeout()
         if self._started is None or self._timing is None:
             raise IdempotencyConflictError

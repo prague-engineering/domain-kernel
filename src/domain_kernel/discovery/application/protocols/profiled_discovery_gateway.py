@@ -13,4 +13,10 @@ class ProfiledDiscoveryGateway(Protocol, metaclass=ABCMeta):
     @property
     @abstractmethod
     def discovery_profile(self) -> str | None:
-        """The workflow's stable execution identity, when it supplies one."""
+        """Report the workflow's execution identity, when supplied.
+
+        Keep the observed profile and effective configuration valid through
+        entry into this discovery operation, including final capability and
+        permission checks. Decline if this cannot be guaranteed. None denotes
+        an absent profile and does not signal refusal.
+        """

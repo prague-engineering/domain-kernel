@@ -12,16 +12,14 @@ from domain_kernel.discovery.application.errors.dispatch_uncertain_error import 
     DispatchUncertainError,
 )
 from domain_kernel.discovery.application.policies.dispatch_policy import DispatchPolicy
-from domain_kernel.discovery.application.policies.recovery_policy import RecoveryPolicy
 from domain_kernel.discovery.application.protocols.discovery_transaction import DiscoveryTransaction
 from domain_kernel.discovery.application.services.admission_service import AdmissionService
-from domain_kernel.discovery.application.services.execution_authority import ExecutionAuthority
 from domain_kernel.shared.application.idempotency.dispatch_identity import dispatch_identity
 from domain_kernel.shared.application.protocols.lease_inspection import LeaseInspection
 from domain_kernel.shared.application.protocols.pending_dispatches import PendingDispatches
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
+    from collections.abc import AsyncGenerator, Callable
 
     from domain_kernel.discovery.application.guidance_access import GuidanceAccess
     from domain_kernel.discovery.application.protocols.extraction_transaction import (
@@ -35,6 +33,7 @@ if TYPE_CHECKING:
     from domain_kernel.discovery.domain.value_objects.execution_profile import ExecutionProfile
     from domain_kernel.discovery.domain.value_objects.invocation_record import InvocationRecord
     from domain_kernel.discovery.domain.value_objects.recovery_receipt import RecoveryReceipt
+    from domain_kernel.shared.application.idempotency.clock import Clock
     from domain_kernel.shared.application.idempotency.invocation import Invocation
     from domain_kernel.shared.application.protocols.unit_of_work_factory import UnitOfWorkFactory
 
@@ -44,11 +43,13 @@ class ExecutionWriter:
     """Hold references to renewable leases, never an open unit of work."""
 
     owner: _Worker
+    lease_clock: Clock
     extraction: _LeasedExtraction
     resources: UnitOfWorkFactory[ExtractionTransaction]
     key: ExecutionKey
     profile: ExecutionProfile
     guidance: GuidanceAccess
+    current_profile: Callable[[], ExecutionProfile]
 
     @property
     def ledger(self) -> ExecutionLedger:
@@ -106,34 +107,29 @@ class ExecutionWriter:
             await tx.discovery_runs.save(run=updated, expected_version=run.snapshot.version)
         self.owner.run = updated
 
+    def require_unexpired(self) -> None:
+        """Check both live grants without yielding control before entry."""
+        AdmissionService.require_unexpired(
+            clock=self.lease_clock, owner=self.owner, leased=self.extraction
+        )
+
     async def check_entry(self, *, custom: bool = False) -> None:
         """Recheck current grants and restored-work authority just before external entry."""
         if custom:
             self.guidance.require_processing(self.owner.run.snapshot.id.value)
         async with self._fenced(resolving=None) as tx:
-            await self._restored(tx=tx, custom=custom)
+            await AdmissionService.require_clearance(tx=tx, run=self.owner.run, custom=custom)
         if custom:
             self.owner.clock.require_run(self.owner.run)
         task = asyncio.current_task()
         if task is not None and task.cancelling():
             raise asyncio.CancelledError
 
-    async def _restored(self, *, tx: DiscoveryTransaction, custom: bool = False) -> None:
-        """Require both the live grant and applicable restoration clearance."""
-        ExecutionAuthority.require_current(self.owner.run)
-        hold = await tx.discovery_runs.restoration()
-        if hold is None:
-            return
-        if not RecoveryPolicy.cleared(run=self.owner.run, hold=hold, custom=custom):
-            raise DispatchDeniedError(
-                message="Resolve the restored workspace hold for this exact run and authority."
-            )
-
     async def _charge(
         self, *, tx: DiscoveryTransaction, pending: Invocation, ledger: ExecutionLedger
     ) -> ExecutionLedger:
         """Serialize marker replacement and grant consumption with the reservation."""
-        await self._restored(tx=tx)
+        await AdmissionService.require_clearance(tx=tx, run=self.owner.run, custom=False)
         request = next(
             item for item in self.current.header.requests if item.id == pending.idempotency_key
         )

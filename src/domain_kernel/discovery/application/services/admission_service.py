@@ -6,12 +6,17 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from domain_kernel.discovery.application.discovery_intent import DiscoveryIntent
+from domain_kernel.discovery.application.dispatch_evidence import DispatchEvidence
+from domain_kernel.discovery.application.errors.dispatch_denied_error import DispatchDeniedError
 from domain_kernel.discovery.application.policies.coordinated_batch_policy import (
     CoordinatedBatchPolicy,
 )
+from domain_kernel.discovery.application.policies.recovery_policy import RecoveryPolicy
 from domain_kernel.discovery.application.protocols.discovery_transaction import DiscoveryTransaction
 from domain_kernel.discovery.application.services.execution_authority import ExecutionAuthority
 from domain_kernel.discovery.application.services.submission_service import SubmissionService
+from domain_kernel.discovery.application.state.execution_clock import ExecutionClock
+from domain_kernel.discovery.domain.enums.run_status import RunStatus
 from domain_kernel.discovery.domain.identifiers.strategy_invocation_id import StrategyInvocationId
 from domain_kernel.discovery.domain.value_objects.admission_frame import AdmissionFrame
 from domain_kernel.discovery.domain.value_objects.proposal_admission import ProposalAdmission
@@ -38,6 +43,7 @@ if TYPE_CHECKING:
     from domain_kernel.discovery.domain.value_objects.issued_evidence import IssuedEvidence
     from domain_kernel.discovery.domain.value_objects.proposal_identity import ProposalIdentity
     from domain_kernel.discovery.domain.value_objects.proposal_submission import ProposalSubmission
+    from domain_kernel.shared.application.idempotency.clock import Clock
     from domain_kernel.shared.application.protocols.transaction import Transaction
 
 
@@ -50,6 +56,23 @@ class AdmissionService:
         return StaleStateError(
             message="Missing or stale coordinated admission. Start authorized discovery."
         )
+
+    @staticmethod
+    def lease_clock(*, transaction: Transaction) -> Clock:
+        """Keep only the operation time source outside the transaction."""
+        inspector = transaction.operations
+        if not isinstance(inspector, LeaseInspection):
+            raise AdmissionService.refusal()
+        return inspector.lease_clock
+
+    @staticmethod
+    def require_unexpired(
+        *, clock: Clock, owner: _Worker, leased: _LeasedExtraction | None = None
+    ) -> None:
+        """Close the interval between the locked checks and the last host callback."""
+        now = clock()
+        if now >= owner.lease.expires_at or (leased is not None and now >= leased.lease.expires_at):
+            raise AdmissionService.refusal()
 
     @staticmethod
     async def fence(*, transaction: Transaction, owner: _Worker) -> None:
@@ -396,6 +419,18 @@ class AdmissionService:
         ), draft
 
     @staticmethod
+    async def require_clearance(
+        *, tx: DiscoveryTransaction, run: DiscoveryRun, custom: bool
+    ) -> None:
+        """Check the current execution grant and restored copy under the same run guard."""
+        ExecutionAuthority.require_current(run)
+        hold = await tx.discovery_runs.restoration()
+        if hold is not None and not RecoveryPolicy.cleared(run=run, hold=hold, custom=custom):
+            raise DispatchDeniedError(
+                message="Resolve the restored workspace hold for this exact run and authority."
+            )
+
+    @staticmethod
     async def admit(
         *, transaction: Transaction, owner: _Worker, draft: DiscoveryDraft, invocation: Invocation
     ) -> tuple[DiscoveryRun, DiscoveryDraft]:
@@ -403,10 +438,12 @@ class AdmissionService:
         tx = await AdmissionService.current(transaction=transaction, owner=owner)
         run = owner.run
         owner.clock.require_run(run)
-        ExecutionAuthority.require_current(run)
         if run.sealed is None or AdmissionService.recover(run=run, invocation=invocation) != draft:
             raise AdmissionService.refusal()
         await AdmissionService.pins(transaction=tx, draft=draft, frame=run.sealed.frame)
+        await AdmissionService.require_clearance(
+            tx=tx, run=run, custom=run.sealed.frame.submission is not None
+        )
         admission, draft = AdmissionService._record(run=run, draft=draft, frame=run.sealed.frame)
         updated = replace(
             run.advance(status=run.snapshot.status),
@@ -418,7 +455,9 @@ class AdmissionService:
         return updated, draft
 
     @staticmethod
-    async def require(*, transaction: Transaction, draft: DiscoveryDraft) -> ProposalAdmission:
+    async def require(
+        *, transaction: Transaction, draft: DiscoveryDraft
+    ) -> tuple[ProposalAdmission, DiscoveryRun]:
         """Check eligibility before claim replay, existing alignment lookup or new effects."""
         if not isinstance(transaction, DiscoveryTransaction):
             raise AdmissionService.refusal()
@@ -435,7 +474,14 @@ class AdmissionService:
             run=run, draft=draft, frame=admission.frame, identity=admission.identity
         ):
             raise AdmissionService.refusal()
-        return admission
+        await AdmissionService.require_clearance(
+            tx=transaction, run=run, custom=admission.frame.submission is not None
+        )
+        if run.snapshot.status is RunStatus.CANCELLED:
+            raise DispatchDeniedError(message="Obtain explicit continuation after cancellation.")
+        await DispatchEvidence.require_complete(transaction=transaction, run=run)
+        ExecutionClock().require_run(run)
+        return admission, run
 
     @staticmethod
     def _authorized(*, run: DiscoveryRun, draft_id: DiscoveryDraftId) -> ProposalAdmission:

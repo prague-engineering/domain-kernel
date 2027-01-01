@@ -222,6 +222,21 @@ explicit processing and transmission grants. For ordinary local storage the
 configured retention and existing workspace permissions apply unless an
 installed authority narrows them. A read grant never enables new capture.
 
+For discovery, a host that returns `True` from `DataAuthority.allows` for
+processing or transmission must keep that grant valid through entry into
+the exact operation, including the SDK's remaining checks. Return `False`
+if the host cannot do so. For example, refuse transmission if the approval
+could expire while the SDK checks processing permission. The SDK cannot
+infer a host's expiry from a Boolean.
+
+Entry means the start of the HTTP send for those bytes and destination,
+the call to the selected host gateway, or the call to the selected reader.
+The grant does not cover completion, a retry or another operation. Answer
+each check independently. The SDK honors a refusal on recheck and does
+not cache grants across operations. Authorization does not establish
+the gateway's capability or profile, the reader's descriptor, remaining
+time, lease ownership or restoration clearance. Those checks still apply.
+
 For an approved external deployment, replace the target and policy, bind the
 new target in the host decision and build a new client.
 
@@ -271,6 +286,31 @@ process isolation, network controls, endpoint forwarding and downstream
 provider retention. Use a restricted process, read-only approved assets,
 bounded resources, private temporary space and denied external egress for
 untrusted parsers and third-party integrations.
+
+### Keep gateway observations valid through discovery entry
+
+For each discovery operation, the host must keep the structured-output
+capability and effective configuration it reports, including the execution
+profile and applicable stage limits, valid through entry into the selected
+gateway's `generate` call. This includes all intervening final checks.
+The same obligation applies to host gateways selected by a staged route or
+called on a replay miss. A replay hit does not call the provider.
+
+For example, if reading the profile takes time, the capability reported
+before that lookup must still hold when execution starts. The reverse also
+applies. If the host cannot maintain either observation, it must decline
+before entry. It can return `False` from `supports_schema_discovery` when
+it cannot ensure a stable configuration. A `None` profile only means the
+gateway supplies no profile. Waiting until `generate` to refuse is too late
+to prevent handoff.
+
+The SDK still checks the effective policy against the run and rejects
+observed capability loss or configuration drift. Binding a host gateway
+does not freeze it. If the host silently changes either observation after
+its last check, the SDK can hand off a request with stale information.
+These obligations end at entry and must be met again on each retry. They
+do not replace the separate authorization, lease, deadline or restoration
+checks and do not apply to a custom reader's descriptor.
 
 ## Protect discovery receipts
 

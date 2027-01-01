@@ -154,6 +154,11 @@ class SqlAlchemyIdempotencyRepository(IdempotencyRepository, LeaseInspection, Pe
             OperationRow.expires_at > OperationMapper.timestamp(time=self._clock()),
         )
 
+    @property
+    @override
+    def lease_clock(self) -> Clock:
+        return self._clock
+
     @override
     async def is_current(self, *, invocation: Invocation, lease: Lease, lock: bool = False) -> bool:
         query = select(OperationRow.request_key, OperationRow.request_hash).where(

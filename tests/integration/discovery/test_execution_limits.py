@@ -13,7 +13,9 @@ from hypothesis import strategies as st
 from sqlalchemy.ext.asyncio import AsyncSession
 
 import domain_kernel as dk
+from domain_kernel._database import SQLiteUnitOfWorkFactory
 from domain_kernel.discovery.application.policies.dispatch_policy import DispatchPolicy
+from domain_kernel.discovery.application.services.execution_writer import ExecutionWriter
 from domain_kernel.discovery.application.services.request_recorder import RequestRecorder
 from domain_kernel.discovery.application.state import execution_clock
 from domain_kernel.discovery.infrastructure.persistence.repositories import (
@@ -43,6 +45,8 @@ pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 class Receiver:
     """Hold only the first call until the independent observer sees the committed attempt."""
 
+    discovery_profile: str | None = None
+    processing_revoked: bool = False
     supports_schema_discovery: bool = True
 
     def __init__(self) -> None:
@@ -467,8 +471,161 @@ async def _observe_handoff(
     return other, result
 
 
+def _gateway_route(route: str, gateway: dk.ModelGateway, tmp_path: Path) -> dk.ModelGateway:
+    if route == "replay":
+        return dk.LocalReplayGateway(
+            path=tmp_path / "private" / "replies.db",
+            profile="controlled",
+            gateway=gateway,
+            retain_responses=True,
+        )
+    if route == "staged":
+        return dk.LangGraphDiscoveryGateway(
+            directory=tmp_path / "journal", gateway=gateway, profile="controlled"
+        )
+    return gateway
+
+
+@pytest.mark.parametrize("route", ["direct", "replay", "staged"])
+@pytest.mark.parametrize("condition", ["held", "decline-capability", "decline-profile"])
+async def test_gateway_observations_through_entry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str, condition: str
+) -> None:
+    tick = 0.0
+    entered: list[float] = []
+    observed: list[str] = []
+    check = ExecutionWriter.check_entry
+    checks = 0
+    final_check = 3
+
+    class Host:
+        @property
+        def supports_schema_discovery(self) -> bool:
+            if checks < final_check:
+                return True
+            observed.append("capability")
+            return condition != "decline-capability"
+
+        @property
+        def discovery_profile(self) -> str:
+            nonlocal tick
+            if checks >= final_check:
+                observed.append("profile")
+                tick = 1.0
+                if condition == "decline-profile":
+                    raise OSError("PRIVATE-CONFIGURATION")
+            return "stable"
+
+        async def generate(self, *, request: dk.ModelRequest) -> dk.ModelResponse:
+            assert request.request_id
+            entered.append(tick)
+            raise TimeoutError
+
+    async def checkpoint(writer: ExecutionWriter, *, custom: bool = False) -> None:
+        nonlocal checks
+        await check(writer, custom=custom)
+        checks += 1
+
+    gateway = _gateway_route(route, Host(), tmp_path)
+    monkeypatch.setattr(execution_clock, "monotonic", lambda: tick)
+    monkeypatch.setattr(ExecutionWriter, "check_entry", checkpoint)
+    model, source = await create_discovery_workspace(path=tmp_path, gateway=gateway)
+    run = await model.discover(sources=[source])
+    history = await model.get_discovery_history(run_id=run.id)
+    assert "capability" in observed
+    if condition != "decline-capability":
+        assert "profile" in observed
+    assert entered == ([1.0] if condition == "held" else [])
+    (attempt,) = history.invocations[0].requests[0].attempts
+    assert history.limits
+    assert history.limits["inference.max_calls_per_run"].used == 1
+    assert not attempt.slot_active
+    if condition != "held":
+        assert attempt.outcome == "denied"
+        assert attempt.handoff == "not_sent"
+        assert not attempt.uncertain
+        assert attempt.diagnostic
+        assert "PRIVATE-CONFIGURATION" not in repr(history)
+
+
+@pytest.mark.parametrize("condition", ["capability", "profile", "refuse", "eligible"])
+async def test_host_processing_through_entry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, condition: str
+) -> None:
+    receiver = Receiver()
+    receiver.release.set()
+    config = dk.ClientConfiguration(base_dir=tmp_path)
+    _, source = await create_discovery_workspace(path=tmp_path, config=config, gateway=receiver)
+    tick = 0.0
+    sampled = False
+    expiry = 1.0
+    check = ExecutionWriter.check_entry
+    checks = 0
+    final_check = 3
+
+    def capability(_gateway: Receiver) -> bool:
+        nonlocal sampled
+        sampled = True
+        return condition != "capability" or tick < expiry
+
+    class Authority:
+        def allows(self, *, access: dk.DataAccess) -> bool:
+            nonlocal tick
+            if sampled and access.action is dk.DataAction.PROCESS:
+                tick = expiry
+                if condition == "profile":
+                    receiver.discovery_profile = "changed"
+                return condition != "refuse"
+            return True
+
+    async def checkpoint(writer: ExecutionWriter, *, custom: bool = False) -> None:
+        nonlocal checks
+        await check(writer, custom=custom)
+        checks += 1
+        if checks == final_check:
+            monkeypatch.setattr(Receiver, "supports_schema_discovery", property(capability))
+
+    monkeypatch.setattr(execution_clock, "monotonic", lambda: tick)
+    monkeypatch.setattr(ExecutionWriter, "check_entry", checkpoint)
+    client = dk.Client(
+        actor="editor",
+        config=config.model_copy(update={"model_gateway": fixture_gateway(receiver)}),
+        integrations=dk.ClientIntegrations(data_authority=Authority()),
+    )
+    model = await (await client.get_project(name="recruitment")).get_model(name="locators")
+    run = await model.discover(sources=[source])
+    history = await model.get_discovery_history(run_id=run.id)
+    assert tick == expiry
+    assert len(receiver.sends) == int(condition == "eligible")
+    if condition != "eligible":
+        (attempt,) = history.invocations[0].requests[0].attempts
+        assert attempt.outcome == "denied"
+        assert attempt.handoff == "not_sent"
+        assert not attempt.uncertain
+        assert not attempt.slot_active
+        assert history.limits
+        assert history.limits["inference.max_calls_per_run"].used == 1
+        assert attempt.diagnostic
+        assert {"capability": "capability", "profile": "policy", "refuse": "Authorize"}[
+            condition
+        ] in attempt.diagnostic
+
+
 @pytest.mark.parametrize(
-    "reason", ["cancel", "expire", "route", "callback-cancel", "callback-expire"]
+    "reason",
+    [
+        "cancel",
+        "expire",
+        "route",
+        "callback-cancel",
+        "callback-expire",
+        "profile-revocation",
+        "final-capability",
+        "final-profile",
+        "profile",
+        "capability",
+        "lookup",
+    ],
 )
 async def test_last_check_keeps_charge_without_entry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reason: str
@@ -495,7 +652,7 @@ async def test_last_check_keeps_charge_without_entry(
                     _ = current.cancel()
             return not (
                 committed.is_set()
-                and reason == "route"
+                and (reason == "route" or receiver.processing_revoked)
                 and access.action is dk.DataAction.PROCESS
                 and access.category is dk.DataCategory.MODEL_REQUEST
             )
@@ -505,6 +662,7 @@ async def test_last_check_keeps_charge_without_entry(
         _ = await release.wait()
         return await handoff(self, request=request)
 
+    _change_gateway_at_release(monkeypatch, receiver, reason)
     monkeypatch.setattr(RequestRecorder, "handoff", pause)
     client = dk.Client(
         actor="editor",
@@ -521,6 +679,10 @@ async def test_last_check_keeps_charge_without_entry(
         assert observed.limits
         assert observed.limits["inference.max_concurrent_calls"].remaining == 0
         assert observed.limits["inference.max_calls_per_run"].used == 1
+        receiver.discovery_profile = "changed" if reason == "profile" else None
+        receiver.supports_schema_discovery = reason != "capability"
+        if reason == "lookup":
+            monkeypatch.setattr(Receiver, "supports_schema_discovery", property(_unavailable))
         if reason == "cancel":
             _ = task.cancel()
         else:
@@ -533,6 +695,41 @@ async def test_last_check_keeps_charge_without_entry(
         else:
             _ = await task
     after = await other.get_discovery_history(run_id=saved.id)
+    _verify_refusal(after, observed, receiver, reason)
+
+
+def _change_gateway_at_release(
+    monkeypatch: pytest.MonkeyPatch, receiver: Receiver, reason: str
+) -> None:
+    check = ExecutionWriter.check_entry
+    checks = 0
+    final_check = 3
+
+    def profile(gateway: Receiver) -> None:
+        gateway.processing_revoked = True
+
+    async def checkpoint(self: ExecutionWriter, *, custom: bool = False) -> None:
+        nonlocal checks
+        await check(self, custom=custom)
+        checks += 1
+        if checks == final_check:
+            if reason == "profile-revocation":
+                monkeypatch.setattr(Receiver, "discovery_profile", property(profile))
+            if reason == "final-capability":
+                receiver.supports_schema_discovery = False
+            if reason == "final-profile":
+                receiver.discovery_profile = "changed"
+
+    monkeypatch.setattr(ExecutionWriter, "check_entry", checkpoint)
+
+
+def _unavailable(_self: Receiver) -> bool:
+    raise OSError("PRIVATE-LOOKUP")
+
+
+def _verify_refusal(
+    after: dk.DiscoveryHistory, observed: dk.DiscoveryHistory, receiver: Receiver, reason: str
+) -> None:
     (attempt,) = after.invocations[0].requests[0].attempts
     assert attempt.id == observed.invocations[0].requests[0].attempts[0].id
     assert not receiver.sends
@@ -542,9 +739,16 @@ async def test_last_check_keeps_charge_without_entry(
     assert after.limits
     assert after.limits["inference.max_calls_per_run"].used == 1
     assert attempt.diagnostic
-    assert {"route": "Authorize", "expire": "expired", "cancel": "Cancelled"}[
-        reason.removeprefix("callback-")
-    ] in attempt.diagnostic
+    assert "PRIVATE-LOOKUP" not in repr(after)
+    assert {
+        "lookup": "capability",
+        "capability": "capability",
+        "profile": "policy",
+        "route": "Authorize",
+        "profile-revocation": "Authorize",
+        "expire": "expired",
+        "cancel": "Cancelled",
+    }[reason.removeprefix("callback-").removeprefix("final-")] in attempt.diagnostic
     if reason.endswith("cancel"):
         assert after.status is dk.RunStatus.CANCELLED
         assert after.recovery[0].next_action is dk.RecoveryAction.STOP_RUN
@@ -576,7 +780,12 @@ async def test_restored_hold_needs_both_dispositions(
         return active
 
     monkeypatch.setattr(runs.SqlAlchemyDiscoveryRuns, "restoration", restoration)
+    assert approved.binding
     for held_copy in (
+        restored(actor="other", intent=history.intent, policy=history.policy),
+        restored(actor="editor", intent="other", policy=history.policy),
+        restored(actor="editor", intent=history.intent, policy="other"),
+        replace(approved, binding=replace(approved.binding, revision=2)),
         replace(approved, receipt=None),
         replace(approved, destination="other"),
         replace(approved, origin="other"),
@@ -599,6 +808,7 @@ async def test_restored_hold_needs_both_dispositions(
             )
         assert not held.recovery_decisions
         assert len(receiver.sends) == 1
+    await _held_keyed_retry(model, source, receiver)
     active = approved
     authorization = await other.record_recovery_decision(
         plan=plan, decision=choice, idempotency_key="replacement"
@@ -961,3 +1171,151 @@ async def test_generated_recovery_traces_share_the_slot_and_count(tmp_path: Path
             assert sum(item.slot_active for item in updated.attempts) <= 1
 
     trace()
+
+
+@pytest.mark.parametrize(
+    ("checkpoint_number", "action"),
+    [(n, a) for n in (2, 3) for a in (dk.DataAction.PROCESS, dk.DataAction.TRANSMIT, None)]
+    + [(3, "after-transmit"), (3, "through-entry"), (3, "cannot-hold")],
+)
+async def test_release_permission(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    action: dk.DataAction | str | None,
+    checkpoint_number: int,
+) -> None:
+    received: list[bytes] = []
+    observed = False
+    tick = 0.0
+    monkeypatch.setattr(execution_clock, "monotonic", lambda: tick)
+    check = ExecutionWriter.check_entry
+
+    async def receive(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        if data := await reader.read(1024):
+            received.append(data)
+        writer.close()
+
+    class Authority:
+        def allows(self, *, access: dk.DataAccess) -> bool:
+            nonlocal observed, tick
+            if (
+                action in {"after-transmit", "through-entry", "cannot-hold"}
+                and len(received_checks) == checkpoint_number
+                and access.destination is not None
+            ):
+                if access.action is dk.DataAction.TRANSMIT:
+                    observed = True
+                    return action != "cannot-hold"
+                if observed and access.action is dk.DataAction.PROCESS:
+                    tick = 1.0
+                    return action != "after-transmit"
+                return True
+            return not (observed and access.action is action and access.destination is not None)
+
+    async def checkpoint(self: ExecutionWriter, *, custom: bool = False) -> None:
+        nonlocal observed
+        await check(self, custom=custom)
+        if (
+            action not in {"after-transmit", "through-entry", "cannot-hold"}
+            and len(received_checks) + 1 == checkpoint_number
+        ):
+            observed = True
+        received_checks.append(custom)
+
+    received_checks: list[bool] = []
+    _, source = await create_discovery_workspace(path=tmp_path, gateway=None)
+    async with await asyncio.start_server(receive, host="127.0.0.1", port=0) as server:
+        destination = dk.InferenceDestination(
+            url=f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/send", deployment="test"
+        )
+        client = dk.Client(
+            actor="editor",
+            config=dk.ClientConfiguration(
+                base_dir=tmp_path,
+                model_gateway=dk.ManagedInferenceGateway(
+                    destination=destination, api_key="fixture"
+                ),
+                inference=dk.InferencePolicy(
+                    authorized_local_destinations=(destination,), allow_loopback_http=True
+                ),
+            ),
+            integrations=dk.ClientIntegrations(data_authority=Authority()),
+        )
+        assert client.inspect_configuration().inference.permitted_destinations == (destination,)
+        model = await (await client.get_project(name="recruitment")).get_model(name="locators")
+        monkeypatch.setattr(ExecutionWriter, "check_entry", checkpoint)
+        run = await model.discover(sources=[source])
+        history = await model.get_discovery_history(run_id=run.id)
+        assert observed
+        assert tick == float(action in {"after-transmit", "through-entry"})
+        assert len(received) == int(action in {None, "through-entry"})
+        (attempt,) = history.invocations[0].requests[0].attempts
+        if action and action != "through-entry":
+            assert attempt.outcome == "denied"
+            assert attempt.handoff == "not_sent"
+            assert not attempt.uncertain
+            assert not attempt.slot_active
+            assert history.limits
+            assert history.limits["inference.max_calls_per_run"].used == 1
+
+
+@pytest.mark.parametrize("release_check", [2, 3])
+async def test_lease_expires_in_final_authorization(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, release_check: int
+) -> None:
+    now = datetime.now(UTC)
+    monkeypatch.setattr(SQLiteUnitOfWorkFactory, "_utc_now", staticmethod(lambda: now))
+    receiver = Receiver()
+    receiver.release.set()
+    _, source = await create_discovery_workspace(path=tmp_path, gateway=receiver)
+    check = ExecutionWriter.check_entry
+    checks = 0
+
+    async def checkpoint(self: ExecutionWriter, *, custom: bool = False) -> None:
+        nonlocal checks
+        await check(self, custom=custom)
+        checks += 1
+
+    class Authority:
+        def allows(self, *, access: dk.DataAccess) -> bool:
+            nonlocal now
+            if checks == release_check and access.action is dk.DataAction.PROCESS:
+                now += timedelta(minutes=2)
+            return True
+
+    monkeypatch.setattr(ExecutionWriter, "check_entry", checkpoint)
+    client = dk.Client(
+        actor="editor",
+        config=dk.ClientConfiguration(base_dir=tmp_path, model_gateway=fixture_gateway(receiver)),
+        integrations=dk.ClientIntegrations(data_authority=Authority()),
+    )
+    model = await (await client.get_project(name="recruitment")).get_model(name="locators")
+    with pytest.raises(dk.StaleStateError):
+        _ = await model.discover(sources=[source])
+    assert not receiver.sends
+
+
+async def _held_keyed_retry(model: dk.Model, source: dk.SourceRevision, receiver: Receiver) -> None:
+    fresh = await model.discover(sources=[source], idempotency_key="fresh")
+    assert fresh.failures[0].code == "dispatch_denied"
+    assert not fresh.discovery_id
+    assert not (await model.list_review_cases(run_id=fresh.id)).items
+    assert len(receiver.sends) == 1
+    interrupted: list[dk.DiscoveryRunId] = []
+
+    def stop(progress: dk.DiscoveryProgress) -> None:
+        interrupted.append(progress.run_id)
+        raise OSError("interrupted")
+
+    with pytest.raises(OSError, match="interrupted"):
+        _ = await model.discover(sources=[source], idempotency_key="held", on_progress=stop)
+    (identity,) = interrupted
+    before = await model.get_discovery_run(run_id=identity)
+    assert len(receiver.sends) == 1
+    retry = await model.discover(sources=[source], idempotency_key="held")
+    assert retry.id == identity
+    assert retry.version > before.version
+    assert retry.failures[0].code == "dispatch_denied"
+    assert not retry.discovery_id
+    assert not (await model.list_review_cases(run_id=identity)).items
+    assert len(receiver.sends) == 1
