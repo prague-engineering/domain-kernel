@@ -457,6 +457,7 @@ See the [benchmark documentation](benchmarks/README.md) for the existing evaluat
 | [Configuration recipes](examples/config/README.md) | Configure storage, document processing and model providers. |
 | [Benchmarks](benchmarks/README.md) | Understand and reproduce supported evaluation workflows. |
 | [Contributing](CONTRIBUTING.md) | Set up a development environment and contribute to the project. |
+| [Factory quick reference](docs/factory.md) | Follow an admitted issue from a frozen contract through independent review and merge. |
 
 ## Development
 

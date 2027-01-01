@@ -1,5 +1,5 @@
 name = "factory_planner"
-description = "Plan or check a Domain Kernel factory contract for Atlas."
+description = "Plan or check a Domain Kernel factory contract for Domain."
 model = "gpt-6.3-astra"
-model_reasoning_effort = "xhigh"
-developer_instructions = "Follow $software-factory as the read-only planner. Return the contract, proposed split or blocker to Atlas. Do not implement."
+model_reasoning_effort = "high"
+developer_instructions = "Follow $software-factory as the read-only planner. Map focused local checks, equivalent CI jobs and local commands for gaps. Return the contract, proposed split or blocker to Domain. Do not implement."
