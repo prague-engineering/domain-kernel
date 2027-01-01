@@ -104,6 +104,9 @@ if TYPE_CHECKING:
     from domain_kernel.discovery.application.commands.extract_proposals_command import (
         ExtractProposalsCommand,
     )
+    from domain_kernel.discovery.application.protocols.coordinated_strategy import (
+        CoordinatedStrategy,
+    )
     from domain_kernel.discovery.application.protocols.extraction_transaction import (
         ExtractionTransaction,
     )
@@ -137,11 +140,13 @@ class ExtractProposalsService(ExtractProposals):
         self,
         *,
         settings: ExtractionSettings,
+        custom: CoordinatedStrategy | None = None,
         evidence: ReadDiscoveryEvidence,
         resources: UnitOfWorkFactory[ExtractionTransaction],
     ) -> None:
         """Bind the original client's gateway and repositories."""
         self._settings = settings
+        self._custom = custom
         self._guidance = GuidanceAccess(actor=settings.actor, authority=settings.authority)
         self._evidence = evidence
         self._resources = resources
@@ -163,6 +168,7 @@ class ExtractProposalsService(ExtractProposals):
                 max_proposals=proposals,
                 max_output_bytes=output,
             ),
+            custom=self._custom,
             evidence=self._evidence,
             resources=self._resources,
         )
@@ -175,6 +181,8 @@ class ExtractProposalsService(ExtractProposals):
     @override
     def require_discovery(self) -> None:
         """Reject gateways that cannot accept structured discovery requests."""
+        if self._custom is not None:
+            return
         gateway = self._settings.gateway
         if (
             not isinstance(gateway, SchemaDiscoveryGateway)
@@ -241,7 +249,9 @@ class ExtractProposalsService(ExtractProposals):
             "delivery",
             (
                 SchemaDiscoveryPolicy.SCHEMA_V23,
-                self.history.profile(),
+                self.history.profile()
+                if policy.descriptor is None
+                else RecordCodec.to_value(value=policy.descriptor),
                 self.history.routing(),
                 attempts,
                 RecordCodec.to_value(value=limits),
@@ -628,7 +638,7 @@ class ExtractProposalsService(ExtractProposals):
             await transaction.extraction.reserve(intent=intent)
 
         if request.schema_version == SchemaDiscoveryPolicy.SCHEMA_V23:
-            if request.schema_sources is not None:
+            if request.schema_sources is not None and self._custom is None:
                 if recorder is not None and recorder.entered:
                     leased.issued = CoordinatedBatchPolicy.restore(
                         intent=intent, inputs=inputs, saved=recorder.writer.current.issued
@@ -689,6 +699,8 @@ class ExtractProposalsService(ExtractProposals):
 
         if recorder is None:
             raise AdmissionService.refusal()
+        if self._custom is not None:
+            return await self._custom.execute(recorder=recorder, settings=self._settings)
         await recorder.compact(intent=intent)
         attempts = int(
             DispatchPolicy.limits(recorder.writer.ledger)["discovery.max_attempts"].effective or 0
@@ -1032,6 +1044,8 @@ class ExtractProposalsService(ExtractProposals):
         gateway = (
             self._settings.gateway if recorder is None else self.history.bind(recorder=recorder)
         )
+        if gateway is None:
+            raise MissingCapabilityError(message="Configure a model gateway to extract proposals.")
         try:
             async with asyncio.timeout(delay=request.timeout_seconds if recorder is None else None):
                 response = await gateway.generate(request=request)

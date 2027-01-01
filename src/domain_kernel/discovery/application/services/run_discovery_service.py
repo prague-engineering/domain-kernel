@@ -30,6 +30,7 @@ from domain_kernel.discovery.application.protocols.extraction_transaction import
 from domain_kernel.discovery.application.protocols.run_discovery import RunDiscovery
 from domain_kernel.discovery.application.requests.extraction_request import ExtractionRequest
 from domain_kernel.discovery.application.services.execution_authority import ExecutionAuthority
+from domain_kernel.discovery.application.state.evidence_lease import EvidenceLease
 from domain_kernel.discovery.application.state.worker import _Worker
 from domain_kernel.discovery.domain.enums.run_status import RunStatus
 from domain_kernel.discovery.domain.identifiers.discovery_run_id import DiscoveryRunId
@@ -1128,17 +1129,20 @@ class RunDiscoveryService(RunDiscovery):
 
     async def _wait[T](self, *, worker: _Worker, work: Coroutine[object, object, T]) -> T:
         """Await work outside the transaction while renewing the run lease."""
+        lease = EvidenceLease(
+            resources=self._resources, operation=worker.invocation, lease=worker.lease
+        )
 
         async def renew() -> None:
-            """Renew the current lease in a short transaction before it expires."""
-            async with self._transaction() as transaction:
-                updated = await transaction.operations.renew(
-                    invocation=worker.invocation, lease=worker.lease
-                )
+            """Rotate the same fence inspected by any live evidence reader."""
+            await lease.renew()
+            worker.lease = lease.current
 
-            worker.lease = updated
-
-        return await LeaseRenewal.run(work=work, renew=renew, interval=_HEARTBEAT_SECONDS)
+        worker.evidence_lease = lease
+        try:
+            return await LeaseRenewal.run(work=work, renew=renew, interval=_HEARTBEAT_SECONDS)
+        finally:
+            worker.evidence_lease = None
 
     async def _finish(self, *, worker: _Worker) -> None:
         """Derive the terminal discovery status and save the last checkpoint."""

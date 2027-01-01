@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, final, overload
 
 from domain_kernel._composition import open_models
+from domain_kernel.discovery.api.coordinated_reader import CoordinatedReader
 from domain_kernel.discovery.application.factories.discovery_resources import DiscoveryResources
 from domain_kernel.discovery.application.services.extract_proposals_service import (
     ExtractProposalsService,
@@ -195,12 +196,18 @@ class Project:
         async with open_models(resources=self._resources, project_id=self.id) as models:
             return await models.list(limit=limit, cursor=cursor)
 
-    def _extraction(self) -> ExtractProposals | None:
-        if self._extraction_settings is None:
+    def _extraction(self, *, coordinated: bool = False) -> ExtractProposals | None:
+        settings = self._extraction_settings
+        if settings is None or (settings.gateway is None and not coordinated):
             return None
+        sources = self._sources()
+        custom = None
+        if self._discovery_pipeline is not None:
+            custom = CoordinatedReader(pipeline=self._discovery_pipeline, sources=sources)
         return ExtractProposalsService(
-            settings=self._extraction_settings,
-            evidence=self._sources().iter_evidence,
+            settings=settings,
+            custom=custom,
+            evidence=sources.iter_evidence,
             resources=DiscoveryResources(resources=self._resources).extraction,
         )
 
