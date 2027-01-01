@@ -16,10 +16,12 @@ may omit it and skip the explainer steps below.
 
 1. Domain checks prerequisites and assigns a fresh T3 Code thread per role.
    The read-only planner drafts a [contract](../.agents/skills/software-factory/assets/contract.md)
-   with 3–7 observable criteria and a command for each. Domain freezes it.
+   with 3–7 observable criteria and a command for each. Map focused local
+   checks, CI jobs and local commands for gaps before Domain freezes it.
 2. For behavior changes, the implementer starts with a failing test.
-   The implementer commits the smallest change that meets the contract
-   and sends Domain the first commit SHA and a
+   The implementer runs focused acceptance and regression checks, commits
+   the smallest change that meets the contract and sends Domain
+   the first commit SHA and a
    [change explainer](../.agents/skills/software-factory/assets/change-explainer.md).
    See the [filled example](factory-explainer-example.md).
 3. Domain runs the [pre-PR checks](../CONTRIBUTING.md#repository-wide-checks)
@@ -27,15 +29,19 @@ may omit it and skip the explainer steps below.
    Put the explainer first, then a new `##` section for the frozen contract,
    status and checks. Keep the same PR and refresh the explainer after fixes.
 4. For the PR gate, Domain verifies each criterion, required checks and CI
-   on the PR head.
+   on the PR head. Use successful CI on that exact SHA for the full SDK suite
+   and other equivalent checks instead of repeating them locally. Record the
+   SHA, job links, results and coverage in the PR. Run uncovered checks locally,
+   including missing backends or configurations. Record commands and results.
+   Local results cannot replace required CI.
    **Scoped results are provisional** until the full suite passes on `main`.
    Fail loudly on unmapped files or unknown impact. List checked, reused and
    skipped work with reasons. Never skip silently.
 5. The independent, read-only reviewer judges the diff and evidence only
    against the frozen contract. Compare the explainer with the diff.
    Flag silent-failure risks even if all criteria pass.
-   The implementer fixes only blockers. Domain reruns affected checks, requests
-   review of the new head and files follow-ups separately.
+   The implementer fixes only blockers. Domain reruns affected local checks,
+   verifies CI and requests review on the new head. File follow-ups separately.
 6. Before marking ready, Domain runs the [checker](../development/change_explainer.py)
    on the current description from a file or standard input. It checks the
    opening, headings, labels and 600-word limit. Require all criteria, checks,

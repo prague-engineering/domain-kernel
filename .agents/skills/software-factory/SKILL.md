@@ -61,6 +61,21 @@ is unavailable. Only threads waiting on something stay open.
 5. **Domain** — Approve splits and contracts. Freeze the approved contract
    before coding. Escalate changed requirements to a maintainer without editing it.
 
+## Plan verification once
+
+The planner maps each required check to a focused local command or a CI job
+and names the local command for any coverage gap. Keep focused acceptance
+and regression checks local. Always run pre-commit and retain independent
+acceptance and review.
+
+For the full SDK suite and other checks that CI covers, use successful CI
+on the exact candidate SHA instead of repeating the same work locally.
+Domain records the SHA, job link, result and which checks it covers in the
+PR. Compare scope, configuration, backends and matrix entries. Run uncovered
+checks locally and record the commands and results. Leave planned CI checks
+pending while they run. Never count skipped, failed or stale jobs as passes.
+A local pass cannot replace required CI.
+
 ## Deliver the PR
 
 1. **`factory_implementer`** — For behavior changes, write a failing test
@@ -88,9 +103,10 @@ is unavailable. Only threads waiting on something stay open.
    criterion, scope boundary or required guarantee. Return the head SHA and
    [findings](../general-engineering-standards/references/agent-workflow.md#ge-101--precedence-and-execution-mode).
    Classify other findings as **FOLLOW-UP**.
-5. **Domain** — Send only blockers for correction. Rerun affected checks
-   and obtain independent review of the new head. Limit rechecks to prior
-   blockers and regressions from fixes, including explainer drift. Under the
+5. **Domain** — Send only blockers for correction. Reapply the verification plan
+   to the new head, rerun affected local checks and obtain independent
+   review. Limit rechecks to prior blockers and regressions from fixes,
+   including explainer drift. Under the
    standing grant, file follow-ups directly as issues with appropriate labels,
    never `ready-for-agent`. Never fix follow-ups in this PR. Apply the
    [tracker rules](../../../docs/agents/issue-tracker.md) and
