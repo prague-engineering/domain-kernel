@@ -13,7 +13,7 @@ Start with the [factory quick reference](../../../docs/factory.md).
 
 Every PR must open with a [change explainer](../../../CONTRIBUTING.md#change-explainer).
 A missing or misleading explainer is a **BLOCKER** on every PR. Only the
-[two temporary exceptions](../../../CONTRIBUTING.md#temporary-explainer-exceptions)
+[Pillow dependency bump](../../../CONTRIBUTING.md#temporary-explainer-exception)
 may omit it and skip its check. This exception also applies to handoffs and retries.
 
 ## Assign one role per thread

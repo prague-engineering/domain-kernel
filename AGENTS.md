@@ -63,7 +63,7 @@ is off by default. Installation grants no permission to record or share feedback
 
 Start every PR with a [change explainer](CONTRIBUTING.md#change-explainer)
 of at most 600 words. A missing or misleading explainer blocks review approval.
-Only the [two temporary exceptions](CONTRIBUTING.md#temporary-explainer-exceptions)
+Only the [Pillow dependency bump](CONTRIBUTING.md#temporary-explainer-exception)
 may omit it and skip its check.
 
 ### Software factory

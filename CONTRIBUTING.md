@@ -420,17 +420,13 @@ Keep the explainer current after fixes. Put extra details under a new `##` headi
 Run `uv run --locked python -m development.change_explainer < pr-body.md` on
 the current description to check its structure and length. Reviewers compare
 the explainer with the diff. A missing or misleading explainer blocks every PR
-under the existing review process, subject only to the exceptions below.
+under the existing review process, subject only to the exception below.
 
-#### Temporary explainer exceptions
+#### Temporary explainer exception
 
-Only these two PRs may omit the explainer and skip its format check:
-
-- The minimatch dependency bump for [issue #167](https://github.com/prague-engineering/domain-kernel/issues/167).
-- The Pillow dependency bump for `GHSA-rr9w-vmjp-9cg9`.
-
-No other dependency bump qualifies. All other review requirements still apply.
-Remove each exception when its bump lands and delete this list after both land.
+Only the Pillow dependency bump for [issue #168](https://github.com/prague-engineering/domain-kernel/issues/168)
+(`GHSA-rr9w-vmjp-9cg9`) may omit the explainer and skip its format check.
+All other review requirements still apply. Remove this exception when the bump lands.
 
 ### What to cover
 

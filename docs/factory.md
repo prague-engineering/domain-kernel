@@ -9,7 +9,7 @@ A maintainer's
 Every PR, including ordinary contributions, must open with a
 [change explainer](../CONTRIBUTING.md#change-explainer) of at most 600 words.
 Reviewers block any PR with a missing or misleading explainer. Only the
-[two temporary exceptions](../CONTRIBUTING.md#temporary-explainer-exceptions)
+[Pillow dependency bump](../CONTRIBUTING.md#temporary-explainer-exception)
 may omit it and skip the explainer steps below.
 
 ## From issue to merge

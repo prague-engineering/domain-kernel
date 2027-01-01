@@ -91,3 +91,26 @@ def test_command_rejects_invalid_stdin(
 
     assert main([]) == 1
     assert "must be the first section" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("opening", "closing"),
+    [("```markdown", "```"), ("~~~~", "~~~~"), ("<!--", "-->")],
+)
+def test_literal_heading_does_not_end_the_explainer(
+    template: str, opening: str, closing: str
+) -> None:
+    body = f"{template}\n{opening}\n## Sample\n{closing}\n"
+    body += "word " * (601 - len(words(body)))
+
+    assert check(body + "\n## Checks\nMore evidence") == ["Explainer has 601 words (limit 600)"]
+
+
+@pytest.mark.parametrize(("opening", "closing"), [("<!--", "-->"), ("```", "```"), ("~~~", "~~~")])
+def test_hidden_content_cannot_supply_required_structure(
+    template: str, opening: str, closing: str
+) -> None:
+    body = template.replace("### How it works", f"{opening}\n### How it works\n{closing}")
+    body = body.replace("**Follow-ups:**", f"{opening}\n**Follow-ups:**\n{closing}\n")
+
+    assert check(body) == ["Missing heading: How it works", "Missing label: Follow-ups"]
