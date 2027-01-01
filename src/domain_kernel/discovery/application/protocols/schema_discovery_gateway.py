@@ -13,4 +13,9 @@ class SchemaDiscoveryGateway(Protocol, metaclass=ABCMeta):
     @property
     @abstractmethod
     def supports_schema_discovery(self) -> bool:
-        """Whether the gateway understands versioned schema requests."""
+        """Report support for versioned schema requests.
+
+        For discovery, return True only if support and the effective
+        configuration can hold through entry into this exact operation,
+        including final checks. Otherwise return False.
+        """

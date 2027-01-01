@@ -471,6 +471,83 @@ async def _observe_handoff(
     return other, result
 
 
+def _gateway_route(route: str, gateway: dk.ModelGateway, tmp_path: Path) -> dk.ModelGateway:
+    if route == "replay":
+        return dk.LocalReplayGateway(
+            path=tmp_path / "private" / "replies.db",
+            profile="controlled",
+            gateway=gateway,
+            retain_responses=True,
+        )
+    if route == "staged":
+        return dk.LangGraphDiscoveryGateway(
+            directory=tmp_path / "journal", gateway=gateway, profile="controlled"
+        )
+    return gateway
+
+
+@pytest.mark.parametrize("route", ["direct", "replay", "staged"])
+@pytest.mark.parametrize("condition", ["held", "decline-capability", "decline-profile"])
+async def test_gateway_observations_through_entry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str, condition: str
+) -> None:
+    tick = 0.0
+    entered: list[float] = []
+    observed: list[str] = []
+    check = ExecutionWriter.check_entry
+    checks = 0
+    final_check = 3
+
+    class Host:
+        @property
+        def supports_schema_discovery(self) -> bool:
+            if checks < final_check:
+                return True
+            observed.append("capability")
+            return condition != "decline-capability"
+
+        @property
+        def discovery_profile(self) -> str:
+            nonlocal tick
+            if checks >= final_check:
+                observed.append("profile")
+                tick = 1.0
+                if condition == "decline-profile":
+                    raise OSError("PRIVATE-CONFIGURATION")
+            return "stable"
+
+        async def generate(self, *, request: dk.ModelRequest) -> dk.ModelResponse:
+            assert request.request_id
+            entered.append(tick)
+            raise TimeoutError
+
+    async def checkpoint(writer: ExecutionWriter, *, custom: bool = False) -> None:
+        nonlocal checks
+        await check(writer, custom=custom)
+        checks += 1
+
+    gateway = _gateway_route(route, Host(), tmp_path)
+    monkeypatch.setattr(execution_clock, "monotonic", lambda: tick)
+    monkeypatch.setattr(ExecutionWriter, "check_entry", checkpoint)
+    model, source = await create_discovery_workspace(path=tmp_path, gateway=gateway)
+    run = await model.discover(sources=[source])
+    history = await model.get_discovery_history(run_id=run.id)
+    assert "capability" in observed
+    if condition != "decline-capability":
+        assert "profile" in observed
+    assert entered == ([1.0] if condition == "held" else [])
+    (attempt,) = history.invocations[0].requests[0].attempts
+    assert history.limits
+    assert history.limits["inference.max_calls_per_run"].used == 1
+    assert not attempt.slot_active
+    if condition != "held":
+        assert attempt.outcome == "denied"
+        assert attempt.handoff == "not_sent"
+        assert not attempt.uncertain
+        assert attempt.diagnostic
+        assert "PRIVATE-CONFIGURATION" not in repr(history)
+
+
 @pytest.mark.parametrize("condition", ["capability", "profile", "refuse", "eligible"])
 async def test_host_processing_through_entry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, condition: str

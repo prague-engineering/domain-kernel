@@ -45,7 +45,13 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True, kw_only=True)
 class HostManagedGateway(ModelGateway):
-    """Explicitly entrust generation and transport to host code outside SDK controls."""
+    """Explicitly entrust generation and transport to host code outside SDK controls.
+
+    The host must keep discovery capability and effective configuration
+    observations valid through entry into the wrapped gateway, including
+    intervening checks, or decline the operation before entry. Binding this
+    wrapper does not freeze the host's gateway.
+    """
 
     gateway: ModelGateway = field(repr=False)
     integration_id: str

@@ -12,7 +12,16 @@ if TYPE_CHECKING:
 
 @runtime_checkable
 class ModelGateway(Protocol, metaclass=ABCMeta):
-    """A host-owned gateway that accepts the SDK's detached request."""
+    """A host-owned gateway that accepts the SDK's detached request.
+
+    For discovery, the host must keep observed structured-output support and
+    effective configuration, including the profile, valid through entry into
+    this exact call to `generate`. This includes intervening final checks,
+    even when another lookup is slow. Decline the operation before entry if
+    either observation cannot be maintained. The same rule applies to host
+    gateways behind replay and staged routes. It grants no data access and
+    does not carry over to another call or retry.
+    """
 
     @abstractmethod
     async def generate(self, *, request: ModelRequest) -> ModelResponse:

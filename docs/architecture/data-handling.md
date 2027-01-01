@@ -287,6 +287,31 @@ provider retention. Use a restricted process, read-only approved assets,
 bounded resources, private temporary space and denied external egress for
 untrusted parsers and third-party integrations.
 
+### Keep gateway observations valid through discovery entry
+
+For each discovery operation, the host must keep the structured-output
+capability and effective configuration it reports, including the execution
+profile and applicable stage limits, valid through entry into the selected
+gateway's `generate` call. This includes all intervening final checks.
+The same obligation applies to host gateways selected by a staged route or
+called on a replay miss. A replay hit does not call the provider.
+
+For example, if reading the profile takes time, the capability reported
+before that lookup must still hold when execution starts. The reverse also
+applies. If the host cannot maintain either observation, it must decline
+before entry. It can return `False` from `supports_schema_discovery` when
+it cannot ensure a stable configuration. A `None` profile only means the
+gateway supplies no profile. Waiting until `generate` to refuse is too late
+to prevent handoff.
+
+The SDK still checks the effective policy against the run and rejects
+observed capability loss or configuration drift. Binding a host gateway
+does not freeze it. If the host silently changes either observation after
+its last check, the SDK can hand off a request with stale information.
+These obligations end at entry and must be met again on each retry. They
+do not replace the separate authorization, lease, deadline or restoration
+checks and do not apply to a custom reader's descriptor.
+
 ## Protect discovery receipts
 
 Coordinated discovery keeps [structural request history](discovery-and-reconciliation.md#inspect-a-possible-send)
