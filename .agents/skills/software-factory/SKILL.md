@@ -18,11 +18,15 @@ may omit it and skip its check. This exception also applies to handoffs and retr
 
 ## Assign one role per thread
 
-Domain launches a fresh Codex thread per assignment in T3 Code. Set
-`gpt-6.3-astra` and `reasoningEffort` explicitly. Use `medium` for
-`factory_implementer`, `xhigh` for `factory_retry` and at least `xhigh` for
-planning and review. The [role files](../../../.codex/agents/) configure
-native Codex subagents.
+Domain launches a fresh Codex thread per assignment in T3 Code.
+Select `gpt-6.3-astra` and set `reasoningEffort` explicitly.
+
+- Use `high` for `factory_planner` and `factory_reviewer`, including every
+  review round.
+- Use `medium` for `factory_implementer`, `factory_retry` and all other roles,
+  including blocker fixes.
+
+The [role files](../../../.codex/agents/) configure native Codex subagents only.
 
 Pass the role, `$software-factory`, base and head SHAs, remaining limits and
 relevant evidence. Give the planner the issue and later threads the frozen

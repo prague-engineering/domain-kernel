@@ -1,5 +1,5 @@
 name = "factory_planner"
 description = "Plan or check a Domain Kernel factory contract for Domain."
 model = "gpt-6.3-astra"
-model_reasoning_effort = "xhigh"
+model_reasoning_effort = "high"
 developer_instructions = "Follow $software-factory as the read-only planner. Return the contract, proposed split or blocker to Domain. Do not implement."
