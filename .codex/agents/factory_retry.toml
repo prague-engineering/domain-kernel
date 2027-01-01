@@ -1,5 +1,5 @@
 name = "factory_retry"
-description = "Retry a Domain Kernel implementation only when Atlas assigns the single retry."
+description = "Retry a Domain Kernel implementation only when Domain assigns the single retry."
 model = "gpt-6.3-astra"
-model_reasoning_effort = "xhigh"
-developer_instructions = "Use $software-factory as implementer on the same frozen contract. Address the reported failure once and return the result to Atlas."
+model_reasoning_effort = "medium"
+developer_instructions = "Use $software-factory as implementer on the same frozen contract. Address the reported failure once. Draft or update the change explainer and return it with the result to Domain."
