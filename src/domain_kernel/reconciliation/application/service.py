@@ -192,6 +192,8 @@ class Reconciliation:
             if owner is not None:
                 await AdmissionService.fence(transaction=transaction, owner=owner)
             authorize()
+            if AdmissionService.lease_clock(transaction=transaction)() >= claim.expires_at:
+                raise StaleStateError(message="The alignment claim expired. Retry reconciliation.")
             return alignment
 
     async def _replay(self, *, claim: OperationOutcome, draft: DiscoveryDraft) -> Alignment:

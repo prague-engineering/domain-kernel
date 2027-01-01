@@ -132,7 +132,7 @@ class HostManagedGateway(ModelGateway):
                 except TimeoutError:
                     raise InferenceTimeoutError(timeout_seconds=None) from None
             recorder = self.access.recorder
-            timeout = await recorder.release(authorize=authorize)
+            timeout = await recorder.release(authorize=authorize, process=authorize)
             try:
                 response = await self._coordinated(request=replace(frozen, timeout_seconds=timeout))
             except TruncatedResponseError as error:

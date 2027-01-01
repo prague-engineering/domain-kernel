@@ -46,6 +46,7 @@ class Receiver:
     """Hold only the first call until the independent observer sees the committed attempt."""
 
     discovery_profile: str | None = None
+    processing_revoked: bool = False
     supports_schema_discovery: bool = True
 
     def __init__(self) -> None:
@@ -478,6 +479,7 @@ async def _observe_handoff(
         "route",
         "callback-cancel",
         "callback-expire",
+        "profile-revocation",
         "final-capability",
         "final-profile",
         "profile",
@@ -510,7 +512,7 @@ async def test_last_check_keeps_charge_without_entry(
                     _ = current.cancel()
             return not (
                 committed.is_set()
-                and reason == "route"
+                and (reason == "route" or receiver.processing_revoked)
                 and access.action is dk.DataAction.PROCESS
                 and access.category is dk.DataCategory.MODEL_REQUEST
             )
@@ -563,11 +565,16 @@ def _change_gateway_at_release(
     checks = 0
     final_check = 3
 
+    def profile(gateway: Receiver) -> None:
+        gateway.processing_revoked = True
+
     async def checkpoint(self: ExecutionWriter, *, custom: bool = False) -> None:
         nonlocal checks
         await check(self, custom=custom)
         checks += 1
         if checks == final_check:
+            if reason == "profile-revocation":
+                monkeypatch.setattr(Receiver, "discovery_profile", property(profile))
             if reason == "final-capability":
                 receiver.supports_schema_discovery = False
             if reason == "final-profile":
@@ -598,6 +605,7 @@ def _verify_refusal(
         "capability": "capability",
         "profile": "policy",
         "route": "Authorize",
+        "profile-revocation": "Authorize",
         "expire": "expired",
         "cancel": "Cancelled",
     }[reason.removeprefix("callback-").removeprefix("final-")] in attempt.diagnostic
@@ -1025,12 +1033,15 @@ async def test_generated_recovery_traces_share_the_slot_and_count(tmp_path: Path
     trace()
 
 
-@pytest.mark.parametrize("checkpoint_number", [2, 3])
-@pytest.mark.parametrize("action", [dk.DataAction.PROCESS, dk.DataAction.TRANSMIT, None])
+@pytest.mark.parametrize(
+    ("checkpoint_number", "action"),
+    [(n, a) for n in (2, 3) for a in (dk.DataAction.PROCESS, dk.DataAction.TRANSMIT, None)]
+    + [(3, "after-transmit")],
+)
 async def test_release_permission(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    action: dk.DataAction | None,
+    action: dk.DataAction | str | None,
     checkpoint_number: int,
 ) -> None:
     received: list[bytes] = []
@@ -1044,12 +1055,19 @@ async def test_release_permission(
 
     class Authority:
         def allows(self, *, access: dk.DataAccess) -> bool:
+            nonlocal revoked
+            if action == "after-transmit" and len(received_checks) == checkpoint_number:
+                if access.action is dk.DataAction.TRANSMIT:
+                    revoked = True
+                return not (
+                    revoked and access.action is dk.DataAction.PROCESS and access.destination
+                )
             return not (revoked and access.action is action and access.destination is not None)
 
     async def checkpoint(self: ExecutionWriter, *, custom: bool = False) -> None:
         nonlocal revoked
         await check(self, custom=custom)
-        if len(received_checks) + 1 == checkpoint_number:
+        if action != "after-transmit" and len(received_checks) + 1 == checkpoint_number:
             revoked = True
         received_checks.append(custom)
 

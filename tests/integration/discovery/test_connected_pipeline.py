@@ -848,6 +848,16 @@ def _after_custom_check(
         await check(writer, custom=custom)
         if outcome == "final-permission":
             authority.allowed = False
+        if outcome == "callback-version":
+
+            def change(*, access: dk.DataAccess) -> bool:
+                if access.action is dk.DataAction.PROCESS:
+                    monkeypatch.setattr(
+                        reader, "descriptor", replace(reader.descriptor, version="2")
+                    )
+                return True
+
+            monkeypatch.setattr(authority, "allows", change)
         if outcome == "final-version":
             monkeypatch.setattr(reader, "descriptor", replace(reader.descriptor, version="2"))
 
@@ -877,6 +887,7 @@ async def _verify_refused(
         "failed",
         "version",
         "final-version",
+        "callback-version",
         "final-permission",
         "kinds",
         "permission",

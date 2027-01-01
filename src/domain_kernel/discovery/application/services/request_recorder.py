@@ -189,7 +189,7 @@ class RequestRecorder:
             ledger=self.writer.owner.clock.observe(self.writer.ledger), stage=self._stage_key
         )
 
-    async def _require_strategy(self) -> None:
+    async def _require_strategy(self, *, process: Callable[[], None] | None = None) -> None:
         """Reject a changed gateway before any reserved request can leave the SDK."""
         try:
             current = self.writer.current_profile()
@@ -199,6 +199,8 @@ class RequestRecorder:
             ) from None
         if current != self.writer.profile:
             raise DispatchDeniedError(message="Restore the original discovery execution policy.")
+        if process is not None:
+            process()
         task = asyncio.current_task()
         if task is not None and task.cancelling():
             # Deliver a host-requested cancellation before settlement awaits the database.
@@ -225,7 +227,9 @@ class RequestRecorder:
             request_id=attempt.id if authorized else request.request_id,
         )
 
-    async def release(self, *, authorize: Callable[[], None]) -> float | None:
+    async def release(
+        self, *, authorize: Callable[[], None], process: Callable[[], None]
+    ) -> float | None:
         """Bracket the asynchronous fence with current permission for the exact handoff."""
         authorize()
         await self.writer.check_entry()
@@ -234,7 +238,7 @@ class RequestRecorder:
         await self._require_strategy()
         await self.writer.check_entry()
         authorize()
-        await self._require_strategy()
+        await self._require_strategy(process=process)
         self.writer.require_unexpired()
         timing = self.timeout()
         if self._started is None or self._timing is None:

@@ -38,6 +38,7 @@ class ProposalInvocation:
         await writer.check_entry(custom=True)
         ProposalInvocation._require_descriptor(owner=owner, pipeline=pipeline)
         writer.guidance.require_processing(writer.owner.run.snapshot.id.value)
+        ProposalInvocation._require_descriptor(owner=owner, pipeline=pipeline)
         writer.require_unexpired()
         _ = DispatchPolicy.timeout(
             ledger=writer.owner.clock.observe(writer.ledger),

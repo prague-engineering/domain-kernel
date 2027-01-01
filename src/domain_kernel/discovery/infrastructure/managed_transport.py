@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
+from domain_kernel.data_handling import DataAction, DataCategory
 from domain_kernel.discovery.application.errors.dispatch_denied_error import DispatchDeniedError
 from domain_kernel.discovery.application.errors.dispatch_uncertain_error import (
     DispatchUncertainError,
@@ -48,6 +49,16 @@ class Release:
                 message="Use a client or supply a private InferenceAccess.state_directory."
             )
 
+    def _require_processing(self) -> None:
+        """Recheck the exact bytes and destination after transmission and profile decisions."""
+        if not self.access.allows(
+            action=DataAction.PROCESS,
+            category=DataCategory.MODEL_REQUEST,
+            destination=self.handoff.destination,
+            content=self.handoff.content,
+        ):
+            raise DispatchDeniedError(message="Approve processing of this entire request.")
+
     async def trace(self, event: str, info: dict[str, object]) -> None:
         """Httpcore reports this connection before any HTTP header or body is sent."""
         if event == "connection.connect_tcp.complete":
@@ -84,7 +95,9 @@ class Release:
             if self.recorder is None:
                 authorize()
             else:
-                _ = await self.recorder.release(authorize=authorize)
+                _ = await self.recorder.release(
+                    authorize=authorize, process=self._require_processing
+                )
             self.released = True
 
     async def post(

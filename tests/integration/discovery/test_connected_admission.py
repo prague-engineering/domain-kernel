@@ -545,3 +545,41 @@ async def test_direct_deadline_after_permission(
     with pytest.raises(dk.DispatchDeniedError, match="expired"):
         _ = await model.propose_alignment(discovery_id=done.discovery_id, idempotency_key=key)
     assert snapshot_rows(path) == before
+
+
+@pytest.mark.parametrize("existing", [False, True])
+async def test_direct_claim_expires_during_final_permission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, existing: bool
+) -> None:
+    now = datetime.now(UTC)
+    monkeypatch.setattr(SQLiteUnitOfWorkFactory, "_utc_now", staticmethod(lambda: now))
+    model, source = await create_discovery_workspace(path=tmp_path, gateway=V23Gateway())
+
+    async def interrupt(*_args: object, **_kwargs: object) -> Never:
+        raise OSError("interrupted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(dk.Model, "_align", interrupt)
+        with pytest.raises(OSError, match="interrupted"):
+            _ = await model.discover(sources=[source])
+    (run,) = (await model.list_discovery_runs()).items
+    path = tmp_path / ".domain-kernel/state.sqlite3"
+    draft = stored_run(path, run).admissions[0].frame.draft_id
+    if existing:
+        _ = await model.propose_alignment(discovery_id=draft)
+    before = snapshot_rows(path)
+    calls = 0
+    final_check = 3 if existing else 4
+
+    def expire(_self: GuidanceAccess, _reference: str) -> bool:
+        nonlocal now, calls
+        calls += 1
+        if calls == final_check:
+            now += timedelta(seconds=61)
+        return True
+
+    monkeypatch.setattr(GuidanceAccess, "may_process", expire)
+    with pytest.raises(dk.StaleStateError):
+        _ = await model.propose_alignment(discovery_id=draft, idempotency_key="fresh")
+    assert calls == final_check
+    assert snapshot_rows(path) == before
