@@ -68,9 +68,8 @@ may omit it and skip its check.
 
 ### Software factory
 
-Start with the [factory quick reference](docs/factory.md). Domain (Grok Bot)
-controls the factory and acts only when a maintainer asks. No proactive checks or
-monitoring. A maintainer's `ready-for-agent` label is the standing grant for that
+Start with the [factory quick reference](docs/factory.md). Domain controls the
+factory. A maintainer's `ready-for-agent` label is the standing grant for that
 issue. The planner drafts the contract, Domain freezes it, and the implementer
 writes tests first for behavior changes. Domain opens a draft PR with the
 explainer first and runs the PR gate. Independent review against the frozen

@@ -9,9 +9,7 @@ description: >-
 # Software factory
 
 Start with the [factory quick reference](../../../docs/factory.md).
-**Domain (Grok Bot)** controls the outer loop of Domain Kernel's software
-factory. Domain acts only when a maintainer asks. Do not check for work or monitor
-issues or PRs proactively.
+**Domain** controls the outer loop of Domain Kernel's software factory.
 
 Every PR must open with a [change explainer](../../../CONTRIBUTING.md#change-explainer).
 A missing or misleading explainer is a **BLOCKER** on every PR. Only the

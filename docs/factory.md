@@ -1,7 +1,6 @@
 # Factory quick reference
 
-**Domain (Grok Bot)** runs the outer loop of Domain Kernel's software factory.
-Domain acts only when a maintainer asks. No proactive checks or monitoring.
+**Domain** runs the outer loop of Domain Kernel's software factory.
 A maintainer's
 [`ready-for-agent` label](agents/triage-labels.md) authorizes work on that issue.
 
