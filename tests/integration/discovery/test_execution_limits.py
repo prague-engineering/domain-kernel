@@ -471,6 +471,69 @@ async def _observe_handoff(
     return other, result
 
 
+@pytest.mark.parametrize("condition", ["capability", "profile", "refuse", "eligible"])
+async def test_host_processing_through_entry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, condition: str
+) -> None:
+    receiver = Receiver()
+    receiver.release.set()
+    config = dk.ClientConfiguration(base_dir=tmp_path)
+    _, source = await create_discovery_workspace(path=tmp_path, config=config, gateway=receiver)
+    tick = 0.0
+    sampled = False
+    expiry = 1.0
+    check = ExecutionWriter.check_entry
+    checks = 0
+    final_check = 3
+
+    def capability(_gateway: Receiver) -> bool:
+        nonlocal sampled
+        sampled = True
+        return condition != "capability" or tick < expiry
+
+    class Authority:
+        def allows(self, *, access: dk.DataAccess) -> bool:
+            nonlocal tick
+            if sampled and access.action is dk.DataAction.PROCESS:
+                tick = expiry
+                if condition == "profile":
+                    receiver.discovery_profile = "changed"
+                return condition != "refuse"
+            return True
+
+    async def checkpoint(writer: ExecutionWriter, *, custom: bool = False) -> None:
+        nonlocal checks
+        await check(writer, custom=custom)
+        checks += 1
+        if checks == final_check:
+            monkeypatch.setattr(Receiver, "supports_schema_discovery", property(capability))
+
+    monkeypatch.setattr(execution_clock, "monotonic", lambda: tick)
+    monkeypatch.setattr(ExecutionWriter, "check_entry", checkpoint)
+    client = dk.Client(
+        actor="editor",
+        config=config.model_copy(update={"model_gateway": fixture_gateway(receiver)}),
+        integrations=dk.ClientIntegrations(data_authority=Authority()),
+    )
+    model = await (await client.get_project(name="recruitment")).get_model(name="locators")
+    run = await model.discover(sources=[source])
+    history = await model.get_discovery_history(run_id=run.id)
+    assert tick == expiry
+    assert len(receiver.sends) == int(condition == "eligible")
+    if condition != "eligible":
+        (attempt,) = history.invocations[0].requests[0].attempts
+        assert attempt.outcome == "denied"
+        assert attempt.handoff == "not_sent"
+        assert not attempt.uncertain
+        assert not attempt.slot_active
+        assert history.limits
+        assert history.limits["inference.max_calls_per_run"].used == 1
+        assert attempt.diagnostic
+        assert {"capability": "capability", "profile": "policy", "refuse": "Authorize"}[
+            condition
+        ] in attempt.diagnostic
+
+
 @pytest.mark.parametrize(
     "reason",
     [
@@ -1036,7 +1099,7 @@ async def test_generated_recovery_traces_share_the_slot_and_count(tmp_path: Path
 @pytest.mark.parametrize(
     ("checkpoint_number", "action"),
     [(n, a) for n in (2, 3) for a in (dk.DataAction.PROCESS, dk.DataAction.TRANSMIT, None)]
-    + [(3, "after-transmit")],
+    + [(3, "after-transmit"), (3, "through-entry"), (3, "cannot-hold")],
 )
 async def test_release_permission(
     tmp_path: Path,
@@ -1045,7 +1108,9 @@ async def test_release_permission(
     checkpoint_number: int,
 ) -> None:
     received: list[bytes] = []
-    revoked = False
+    observed = False
+    tick = 0.0
+    monkeypatch.setattr(execution_clock, "monotonic", lambda: tick)
     check = ExecutionWriter.check_entry
 
     async def receive(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -1055,20 +1120,29 @@ async def test_release_permission(
 
     class Authority:
         def allows(self, *, access: dk.DataAccess) -> bool:
-            nonlocal revoked
-            if action == "after-transmit" and len(received_checks) == checkpoint_number:
+            nonlocal observed, tick
+            if (
+                action in {"after-transmit", "through-entry", "cannot-hold"}
+                and len(received_checks) == checkpoint_number
+                and access.destination is not None
+            ):
                 if access.action is dk.DataAction.TRANSMIT:
-                    revoked = True
-                return not (
-                    revoked and access.action is dk.DataAction.PROCESS and access.destination
-                )
-            return not (revoked and access.action is action and access.destination is not None)
+                    observed = True
+                    return action != "cannot-hold"
+                if observed and access.action is dk.DataAction.PROCESS:
+                    tick = 1.0
+                    return action != "after-transmit"
+                return True
+            return not (observed and access.action is action and access.destination is not None)
 
     async def checkpoint(self: ExecutionWriter, *, custom: bool = False) -> None:
-        nonlocal revoked
+        nonlocal observed
         await check(self, custom=custom)
-        if action != "after-transmit" and len(received_checks) + 1 == checkpoint_number:
-            revoked = True
+        if (
+            action not in {"after-transmit", "through-entry", "cannot-hold"}
+            and len(received_checks) + 1 == checkpoint_number
+        ):
+            observed = True
         received_checks.append(custom)
 
     received_checks: list[bool] = []
@@ -1095,10 +1169,11 @@ async def test_release_permission(
         monkeypatch.setattr(ExecutionWriter, "check_entry", checkpoint)
         run = await model.discover(sources=[source])
         history = await model.get_discovery_history(run_id=run.id)
-        assert revoked
-        assert len(received) == int(action is None)
+        assert observed
+        assert tick == float(action in {"after-transmit", "through-entry"})
+        assert len(received) == int(action in {None, "through-entry"})
         (attempt,) = history.invocations[0].requests[0].attempts
-        if action:
+        if action and action != "through-entry":
             assert attempt.outcome == "denied"
             assert attempt.handoff == "not_sent"
             assert not attempt.uncertain

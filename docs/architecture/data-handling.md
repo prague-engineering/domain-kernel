@@ -222,6 +222,21 @@ explicit processing and transmission grants. For ordinary local storage the
 configured retention and existing workspace permissions apply unless an
 installed authority narrows them. A read grant never enables new capture.
 
+For discovery, a host that returns `True` from `DataAuthority.allows` for
+processing or transmission must keep that grant valid through entry into
+the exact operation, including the SDK's remaining checks. Return `False`
+if the host cannot do so. For example, refuse transmission if the approval
+could expire while the SDK checks processing permission. The SDK cannot
+infer a host's expiry from a Boolean.
+
+Entry means the start of the HTTP send for those bytes and destination,
+the call to the selected host gateway, or the call to the selected reader.
+The grant does not cover completion, a retry or another operation. Answer
+each check independently. The SDK honors a refusal on recheck and does
+not cache grants across operations. Authorization does not establish
+the gateway's capability or profile, the reader's descriptor, remaining
+time, lease ownership or restoration clearance. Those checks still apply.
+
 For an approved external deployment, replace the target and policy, bind the
 new target in the host decision and build a new client.
 

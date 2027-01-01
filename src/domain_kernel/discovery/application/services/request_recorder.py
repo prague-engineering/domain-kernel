@@ -239,6 +239,8 @@ class RequestRecorder:
         await self.writer.check_entry()
         authorize()
         await self._require_strategy(process=process)
+        # The host holds the grant through entry. It does not hold the gateway policy.
+        await self._require_strategy()
         self.writer.require_unexpired()
         timing = self.timeout()
         if self._started is None or self._timing is None:

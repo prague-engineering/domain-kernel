@@ -36,7 +36,7 @@ class DataCategory(StrEnum):
 
 
 class DataAction(StrEnum):
-    """Independent rights. A grant is good for one check only."""
+    """Independent rights. A grant cannot be reused for another operation."""
 
     PROCESS = "process"
     RETAIN = "retain"
@@ -61,7 +61,14 @@ class DataAuthority(Protocol):
     """A trusted host callback must return an explicit current grant."""
 
     def allows(self, *, access: DataAccess) -> bool:
-        """Decide access without persisting the supplied content."""
+        """Decide this access without persisting the supplied content.
+
+        For discovery handoff or reader entry, return True only if this exact
+        processing or transmission grant will hold through entry, including
+        intervening SDK checks. Otherwise return False. Answer each recheck
+        independently. A grant covers no other operation or retry and makes
+        no promise about gateway capabilities or the reader descriptor.
+        """
         ...
 
 

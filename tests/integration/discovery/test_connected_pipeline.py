@@ -836,6 +836,31 @@ class _ReaderAuthority:
         return self.allowed or access.action is not dk.DataAction.PROCESS
 
 
+def _slow_descriptor(
+    monkeypatch: pytest.MonkeyPatch,
+    reader: dk.DiscoveryPipeline,
+    authority: _ReaderAuthority,
+    outcome: str,
+) -> None:
+    descriptor = reader.descriptor
+    granted = False
+
+    def grant(*, access: dk.DataAccess) -> bool:
+        nonlocal granted
+        if access.action is dk.DataAction.PROCESS:
+            granted = outcome == "through-entry"
+            return granted
+        return True
+
+    def lookup(_reader: object) -> dk.PipelineDescriptor:
+        if granted:
+            monkeypatch.setattr(execution_clock, "monotonic", lambda: 1.0)
+        return descriptor
+
+    monkeypatch.setattr(authority, "allows", grant)
+    monkeypatch.setattr(type(reader), "descriptor", property(lookup))
+
+
 def _after_custom_check(
     monkeypatch: pytest.MonkeyPatch,
     outcome: str,
@@ -848,6 +873,8 @@ def _after_custom_check(
         await check(writer, custom=custom)
         if outcome == "final-permission":
             authority.allowed = False
+        if outcome in {"through-entry", "cannot-hold"}:
+            _slow_descriptor(monkeypatch, reader, authority, outcome)
         if outcome == "callback-version":
 
             def change(*, access: dk.DataAccess) -> bool:
@@ -888,6 +915,8 @@ async def _verify_refused(
         "version",
         "final-version",
         "callback-version",
+        "through-entry",
+        "cannot-hold",
         "final-permission",
         "kinds",
         "permission",
@@ -913,6 +942,8 @@ async def test_gateway_free_coordinated_reader(
 
         async def discover(self, *, request: dk.DiscoveryInput) -> dk.ProposalBatch:
             entries.append(request)
+            if outcome == "through-entry":
+                assert execution_clock.ExecutionClock().tick == 1.0
             assert not active
             current = await other.get_discovery_history(run_id=request.manifest.run_id)
             (observed,) = current.invocations
@@ -993,7 +1024,7 @@ async def test_gateway_free_coordinated_reader(
         await calibrate(backend=database_backend, active=active, state=result)
         compact.assert_not_called()
         bind.assert_not_called()
-    if outcome not in {"returned", "invalid", "failed"}:
+    if outcome not in {"returned", "invalid", "failed", "through-entry"}:
         assert not entries
         await _verify_refused(database_backend, other, result)
         if outcome != "held":
@@ -1028,7 +1059,7 @@ async def test_gateway_free_coordinated_reader(
         reopened=reopened,
         request=request,
         witness=witness,
-        outcome="returned" if outcome == "held" else outcome,
+        outcome="returned" if outcome in {"held", "through-entry"} else outcome,
         approved=approved,
     )
 
