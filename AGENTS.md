@@ -68,6 +68,10 @@ may omit it and skip its check.
 
 ### Software factory
 
+The [same-parent path](docs/factory-parent.md) is offline and on hold
+pending explicit authorization. Only that path changes sequencing. Keep
+individual admission, frozen contracts, evidence, limits and merge rules.
+
 Start with the [factory quick reference](docs/factory.md). Domain controls the
 factory. A maintainer's `ready-for-agent` label is the standing grant for that
 issue. The planner drafts the contract, Domain freezes it, and the implementer

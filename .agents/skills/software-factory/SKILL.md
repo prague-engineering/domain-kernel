@@ -42,6 +42,20 @@ is unavailable. Only threads waiting on something stay open.
 
 ## Admit and plan
 
+The [same-parent path](../../../docs/factory-parent.md) is offline and on hold
+pending explicit authorization. Only that path changes sequencing. Keep
+individual admission, frozen contracts, evidence, limits and merge rules.
+
+For an authorized group, pass the ordered children, owners, prerequisite
+evidence, current integration SHA and remaining review rounds to each role.
+The planner maps child criteria to the parent check. Implementers hand off
+distinct commits. Domain may start local child review before CI and allow
+one eligible child ahead after focused checks. Use one branch and one draft
+to main with coalesced checkpoints. Isolate fixes and revalidate affected
+descendants. Reserve combined review within the three-round limit. Require
+full final CI, all child criteria, independent combined review and parent
+acceptance. Use the same Astra efforts and thread cleanup as above.
+
 1. **Domain** — Select an open issue that a maintainer labeled
    [ready-for-agent](../../../docs/agents/triage-labels.md). The label grants
    standing authorization for implementation, local commits, pushes to the

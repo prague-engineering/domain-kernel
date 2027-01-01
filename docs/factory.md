@@ -14,6 +14,10 @@ may omit it and skip the explainer steps below.
 
 ## From issue to merge
 
+The [same-parent path](factory-parent.md) is offline and on hold
+pending explicit authorization. Only that path changes sequencing. Keep
+individual admission, frozen contracts, evidence, limits and merge rules.
+
 1. Domain checks prerequisites and assigns a fresh T3 Code thread per role.
    The read-only planner drafts a [contract](../.agents/skills/software-factory/assets/contract.md)
    with 3–7 observable criteria and a command for each. Map focused local
