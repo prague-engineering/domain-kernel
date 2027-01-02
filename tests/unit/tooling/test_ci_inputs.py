@@ -167,3 +167,16 @@ def test_required_quality_checks_reject_any_incomplete_sdk_job() -> None:
     script = str(gate["run"])
     for dependency in needs:
         assert "test '${{ needs." + dependency + ".result }}' = success" in script
+
+
+def test_unconditional_dependency_security() -> None:
+    raw = (ROOT / ".github/workflows/ci.yml").read_text()
+    jobs = _Workflow.model_validate(yaml.safe_load(raw)).jobs
+    assert jobs["security"].steps[-1] == {
+        "name": "Audit locked dependencies",
+        "run": "uv audit --locked",
+    }
+    assert "DK_PR173_PILLOW" not in raw
+    assert "security" in (jobs["quality"].needs or [])
+    section = raw.split("\n  security:", 1)[1].split("\n  docs:", 1)[0]
+    assert all(key not in section for key in ("permissions:", "outputs:", "if:", "GH_TOKEN"))

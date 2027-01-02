@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timedelta
 from http import HTTPStatus
 from http.client import HTTPSConnection
 from typing import TYPE_CHECKING
@@ -12,6 +12,7 @@ from urllib.parse import quote
 
 from pydantic import BaseModel, Field
 
+from development.consumer_install import pillow
 from development.consumer_install.policy import DependencyPolicy
 
 if TYPE_CHECKING:
@@ -21,9 +22,34 @@ if TYPE_CHECKING:
 class RegistryFile(BaseModel):
     """Selected distribution metadata as returned by the registry."""
 
+    yanked: bool | None = None
     filename: str
     upload_time_iso_8601: datetime | None = None
     digests: dict[str, str]
+
+    def verified(self, *, selection: Selection) -> bool:
+        """Bind the full timestamp even when a substituted record would appear old enough."""
+        return (
+            selection.name == "pillow"
+            and selection.version == "13.1.0"
+            and selection.filename == self.filename
+            and self.yanked is False
+            and (self.filename, self.digests.get("sha256"), self.upload_time_iso_8601)
+            in pillow.APPROVED
+        )
+
+    def authorized(
+        self, *, profile: str, selection: Selection, evaluated: datetime, now: datetime
+    ) -> bool:
+        """Never revive an expired authorization by replaying an earlier report."""
+        uploaded = self.upload_time_iso_8601
+        return (
+            pillow.cutoff(profile=profile, started=evaluated)
+            and selection.role == "transitive"
+            and self.verified(selection=selection)
+            and uploaded is not None
+            and uploaded <= evaluated <= now < min(uploaded + timedelta(days=7), pillow.STOP)
+        )
 
 
 class _Release(BaseModel):
@@ -122,17 +148,32 @@ class AdvisoryAudit:
 
     @staticmethod
     def ages(
-        *, selections: tuple[Selection, ...], files: tuple[RegistryFile, ...], clock: datetime
+        *,
+        selections: tuple[Selection, ...],
+        files: tuple[RegistryFile, ...],
+        clock: datetime,
+        profile: str,
+        now: datetime,
     ) -> list[dict[str, object]]:
         """Cross-check selected file dates independently of uv's own cutoff."""
-        return [
-            {
-                **s.model_dump(),
-                "uploaded": f.upload_time_iso_8601.isoformat() if f.upload_time_iso_8601 else None,
-                "registry_sha256": f.digests["sha256"],
-                "eligible": DependencyPolicy.eligible(
-                    uploaded_at=f.upload_time_iso_8601, evaluated_at=clock, role=s.role
-                ),
-            }
-            for s, f in zip(selections, files, strict=True)
-        ]
+        ages: list[dict[str, object]] = []
+        for s, f in zip(selections, files, strict=True):
+            uploaded = f.upload_time_iso_8601
+            ordinary = DependencyPolicy.eligible(
+                uploaded_at=uploaded, evaluated_at=clock, role=s.role
+            )
+            if s.name == "pillow" and s.version == "13.1.0":
+                ordinary = ordinary and f.verified(selection=s)
+            early = not ordinary and f.authorized(
+                profile=profile, selection=s, evaluated=clock, now=now
+            )
+            ages.append(
+                {
+                    **s.model_dump(),
+                    "uploaded": uploaded.isoformat() if uploaded else None,
+                    "registry_sha256": f.digests["sha256"],
+                    "eligible": ordinary or early,
+                    "early": early,
+                }
+            )
+        return ages
