@@ -33,8 +33,8 @@ class ExtractProposals(Protocol, metaclass=ABCMeta):
         ...
 
     @abstractmethod
-    def require_discovery(self) -> None:
-        """Reject gateways that cannot accept structured discovery requests."""
+    def require_discovery(self, *, reinvocation: bool = False) -> None:
+        """Check the selected reader declaration or structured gateway capability."""
         ...
 
     @property

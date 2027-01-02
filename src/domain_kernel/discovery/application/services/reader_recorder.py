@@ -49,7 +49,7 @@ class ReaderRecorder:
     def entered(self) -> bool:
         """A missing entry is distinct from a reader that returned nothing."""
         rows = self.writer.ledger.invocations
-        return bool(rows and rows[-1].key == self.writer.extraction.invocation.idempotency_key)
+        return bool(rows and rows[-1].key == self.writer.reader_key)
 
     async def compact(self, *, intent: ExtractionIntent) -> None:
         """Recover exactly the same ordered evidence issuance across worker takeover."""
@@ -122,7 +122,8 @@ class ReaderRecorder:
                 run=self.writer.owner.run, reader=prior, ledger=ledger
             )
             if (
-                not prior.declares_safe
+                prior.id != self.writer.current.header.id
+                or not prior.declares_safe
                 or owner.scope.descriptor != prior.descriptor
                 or prior.policy != self.writer.profile.identity
                 or owner.scope.manifest.invocation_id.value != plan.planned_attempt_id
@@ -147,8 +148,7 @@ class ReaderRecorder:
         manifest = scope.manifest
         descriptor = scope.descriptor
         if (
-            self.entered
-            or manifest.run_id != writer.owner.run.snapshot.id
+            manifest.run_id != writer.owner.run.snapshot.id
             or owner.reader.freeze().context
             != SubmissionService.context(
                 run=writer.owner.run, descriptor=descriptor, approved=scope.context
@@ -156,11 +156,14 @@ class ReaderRecorder:
         ):
             raise AdmissionService.refusal()
         rows = writer.ledger.invocations
-        self.started = monotonic()
+        grant = self._custom_grant(owner=owner)
+        if self.entered != (grant is not None):
+            raise AdmissionService.refusal()
+        started = monotonic()
         await writer.save(
-            verified=self._custom_grant(owner=owner),
+            verified=grant,
             record=InvocationRecord(
-                key=writer.extraction.invocation.idempotency_key,
+                key=grant.plan.planned_attempt_id if grant else writer.reader_key,
                 issued=(),
                 header=ReaderInvocation(
                     policy=writer.profile.identity,
@@ -189,7 +192,7 @@ class ReaderRecorder:
                 ),
             ),
         )
-
+        self.started = started
         await writer.check_entry(custom=True)
 
     async def returned(self, *, submission: ProposalSubmission) -> None:

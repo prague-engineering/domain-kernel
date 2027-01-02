@@ -60,11 +60,18 @@ class ExecutionWriter:
         return ledger
 
     @property
+    def reader_key(self) -> str:
+        """Keep repeat checkpoints distinct under the same extraction lease."""
+        return AdmissionService.reader_key(
+            run=self.owner.run, key=self.extraction.invocation.idempotency_key
+        )
+
+    @property
     def current(self) -> InvocationRecord:
         """Select the original reader independently of the current worker token."""
         if self.ledger.invocations:
             item = self.ledger.invocations[-1]
-            if item.key == self.extraction.invocation.idempotency_key:
+            if item.key == self.reader_key:
                 return item
         raise AdmissionService.refusal()
 
@@ -163,9 +170,14 @@ class ExecutionWriter:
         run = self.owner.run
         ledger = self.ledger
         rows = ledger.invocations
-        if record.key != self.extraction.invocation.idempotency_key or (
-            pending is not None and resolving is not None
+        key = self.reader_key
+        if (
+            verified is not None
+            and record.header.boundary == "custom"
+            and record.header.id.value == verified.plan.planned_attempt_id
         ):
+            key = verified.plan.planned_attempt_id
+        if record.key != key or (pending is not None and resolving is not None):
             raise AdmissionService.refusal()
         if rows and rows[-1].key == record.key:
             if rows[-1].header.id != record.header.id:
