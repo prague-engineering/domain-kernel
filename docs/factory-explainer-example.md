@@ -5,8 +5,7 @@ using [issue #89](https://github.com/prague-engineering/domain-kernel/issues/89)
 and [merged PR #159](https://github.com/prague-engineering/domain-kernel/pull/159).
 The [design](evidence/dk1-017-scoring-design.md) and
 [verification record](evidence/dk1-017-scoring.md) document the original work.
-Start every PR description at the heading below, except for the
-[Pillow dependency bump](../CONTRIBUTING.md#temporary-explainer-exception).
+Start every PR description at the heading below.
 
 ## Change explainer — DK1-017 · PR #159
 

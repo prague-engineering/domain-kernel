@@ -14,11 +14,13 @@ from typing import TYPE_CHECKING, Final
 
 from packaging.utils import canonicalize_name
 
+from development.consumer_install import pillow
 from development.consumer_install.matrix import ROOT
 from development.installed_package import InstalledPackage
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
+    from datetime import datetime
 
     from development.consumer_install.matrix import InstallationRow
 
@@ -142,7 +144,9 @@ class IndependentInstaller:
 
         return [[clean(arg) for arg in command] for command in self.commands]
 
-    def install(self, *, spec: str, log: Path, index: str | None = None) -> InstalledPackage:
+    def install(
+        self, *, spec: str, log: Path, index: str | None = None, early: bool = False
+    ) -> InstalledPackage:
         """Install from metadata alone. A loopback index is reserved for controlled tests."""
         exe = str(self.package.executable)
         _ = self.run(self.uv, "venv", "--no-config", "--python", self.interpreter, ".venv")
@@ -165,6 +169,7 @@ print(sys.version_info[1],len([*m.distributions()]))""",
             "--no-config",
             "--exclude-newer",
             "7 days",
+            *(("--exclude-newer-package", f"pillow={pillow.CUTOFF}") if early else ()),
             "--python",
             exe,
             *(("--index-url", index) if index else ()),
@@ -174,14 +179,18 @@ print(sys.version_info[1],len([*m.distributions()]))""",
         return self.package
 
     def install_row(
-        self, *, row: InstallationRow, artifact: Path, digest: str, output: Path
+        self, *, row: InstallationRow, artifact: Path, digest: str, output: Path, started: datetime
     ) -> InstalledPackage:
         """Bind the install to an immutable copy and retain its resolver and freeze records."""
         target = self.workspace / artifact.name
         _ = shutil.copyfile(artifact, target)
         if hashlib.sha256(target.read_bytes()).hexdigest() != digest:
             raise ValueError("Artifact digest mismatch")
-        installed = self.install(spec=row.spec(artifact=target), log=output / "resolver.log")
+        installed = self.install(
+            spec=row.spec(artifact=target),
+            log=output / "resolver.log",
+            early=pillow.cutoff(profile=row.name, started=started),
+        )
         if hashlib.sha256(target.read_bytes()).hexdigest() != digest:
             raise ValueError("Artifact changed during installation")
         for operation in ("freeze", "check"):

@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import re
 from collections import Counter
+from datetime import datetime
 from typing import TYPE_CHECKING, Final
 
-from pydantic import TypeAdapter
+from pydantic import BaseModel, TypeAdapter
 
+from development.consumer_install import pillow
 from development.consumer_install.measurements import measurements
 from development.consumer_install.observer import process_tag
 from development.consumer_install.scenarios import installed_cases
@@ -73,7 +75,12 @@ def child_tags(row: InstallationRow, *, site: Path) -> list[str]:
 
 
 def expected_commands(
-    *, row: InstallationRow, artifact: str, inventory: Inventory, tools: HarnessTools
+    *,
+    row: InstallationRow,
+    artifact: str,
+    inventory: Inventory,
+    tools: HarnessTools,
+    started: datetime,
 ) -> list[list[str]]:
     """Specify the complete order including pre-tool journeys and the second inventory."""
     extras = f"[{','.join(row.extras)}]" if row.extras else ""
@@ -106,6 +113,11 @@ print(sys.version_info[1],len([*m.distributions()]))""",
             "--no-config",
             "--exclude-newer",
             "7 days",
+            *(
+                ("--exclude-newer-package", f"pillow={pillow.CUTOFF}")
+                if pillow.cutoff(profile=row.name, started=started)
+                else ()
+            ),
             "--python",
             _PYTHON,
             target,
@@ -182,10 +194,17 @@ print(sys.version_info[1],len([*m.distributions()]))""",
     return commands
 
 
+class _Start(BaseModel):
+    evaluated_at: datetime
+
+
 def _commands(folder: Path, *, row: InstallationRow, artifact: str, inventory: Inventory) -> None:
     commands = TypeAdapter(list[list[str]]).validate_json((folder / "commands.json").read_bytes())
     tools = HarnessTools.expected(row=row, inventory=inventory)
-    if commands != expected_commands(row=row, artifact=artifact, inventory=inventory, tools=tools):
+    started = _Start.model_validate_json((folder / "ages.json").read_bytes()).evaluated_at
+    if commands != expected_commands(
+        row=row, artifact=artifact, inventory=inventory, tools=tools, started=started
+    ):
         raise ValueError("Missing or incorrect installation command sequence")
     if (
         row.tests

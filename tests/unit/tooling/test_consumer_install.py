@@ -18,10 +18,11 @@ from hypothesis import given
 from hypothesis import strategies as st
 from pydantic import BaseModel, Field, TypeAdapter
 
-from development.consumer_install import audit
+from development.consumer_install import audit, runner
 from development.consumer_install.audit import AdvisoryAudit
-from development.consumer_install.harness import check_java
+from development.consumer_install.harness import Harness, check_java
 from development.consumer_install.installation_evidence import child_tags, expected_commands
+from development.consumer_install.installer import IndependentInstaller
 from development.consumer_install.inventory import Inventory, ResolverLog, Selection
 from development.consumer_install.matrix import (
     EXTRAS,
@@ -181,7 +182,11 @@ def test_registry_timeout_retries_the_exact_file_and_keeps_the_cooldown() -> Non
     for request in fetch.call_args_list:
         assert request.kwargs == {"host": "pypi.org", "path": "/pypi/sample/1/json"}
     ages = AdvisoryAudit.ages(
-        selections=(item,), files=files, clock=datetime(2026, 12, 7, tzinfo=UTC)
+        selections=(item,),
+        files=files,
+        clock=datetime(2026, 12, 7, tzinfo=UTC),
+        profile="core-wheel",
+        now=_START,
     )
     assert ages[0]["eligible"] is False
 
@@ -241,6 +246,10 @@ def _policy_evidence(folder: Path, *, python: str, artifact: str, row: Installat
         {**_distribution("domain-kernel", version, "direct>=1").model_dump(), "extras": EXTRAS},
         _distribution("direct", "1").model_dump(),
     ]
+    affected = "documents" in row.extras or "documents-specialty" in row.extras
+    if affected:
+        packages[1] = _distribution("direct", "1", "pillow>=10").model_dump()
+        packages.append(_distribution("pillow", "13.1.0").model_dump())
     for dist in packages:
         dist["location"] = site
     save(
@@ -268,6 +277,25 @@ def _policy_evidence(folder: Path, *, python: str, artifact: str, row: Installat
         "DEBUG Solving with exclude-newer: global: 2026-01-01T00:00:00Z",
         "DEBUG Selecting: direct==1 [compatible] (direct.whl)",
     ]
+    selected = _PILLOW if python == "3.13" else _PILLOW314
+    registry = _FILE if python == "3.13" else _FILE314
+    if affected:
+        events[5] = (
+            "DEBUG Solving with exclude-newer: global: 2026-12-26T10:00:00Z"
+            ", pillow: 2027-01-02T09:49:29.431Z"
+        )
+        events.extend(
+            (
+                "DEBUG Selecting: pillow==13.0.0 [compatible] (pillow-13.0.0-py3-none-any.whl)",
+                f"{_GET}pillow-13.0.0-py3-none-any.whl",
+                f"DEBUG Selecting: pillow==13.1.0 [compatible] ({selected.filename})",
+                f"{_GET}{selected.filename}.metadata",
+                f"Resolved {len(packages)} packages in 1ms",
+                "DEBUG Identified uncached distribution: pillow==13.1.0",
+                f"{_GET}{selected.filename}",
+                f"Prepared {len(packages)} packages in 1ms",
+            )
+        )
     if source:
         events.extend(
             (
@@ -277,41 +305,35 @@ def _policy_evidence(folder: Path, *, python: str, artifact: str, row: Installat
         )
     events.extend(
         (
-            "Installed 2 packages in 1ms",
+            f"Installed {len(packages)} packages in 1ms",
+            *([" + pillow==13.1.0"] if affected else []),
             " + direct==1",
             f" + domain-kernel=={version} (from {target})",
         )
     )
     _ = (folder / "resolver.log").write_text("\n".join([*events, "DK build environments {}"]))
     save(folder / "build.json", {"registry": [], "sdk_builtin_uv_backend": source})
+    clock = _START if affected else datetime(2026, 1, 8, tzinfo=UTC)
+    direct = Selection(name="direct", version="1", role="direct", filename="direct.whl")
+    file = audit.RegistryFile(
+        filename="direct.whl",
+        upload_time_iso_8601=datetime(2026, 1, 1, tzinfo=UTC),
+        digests={"sha256": "c" * 64},
+    )
+    selections = (direct, selected) if affected else (direct,)
+    files = (file, registry) if affected else (file,)
+    ages = AdvisoryAudit.ages(
+        selections=selections, files=files, clock=clock, profile=row.name, now=clock
+    )
+    save(folder / "ages.json", {"evaluated_at": clock.isoformat(), "files": ages})
+    save(folder / "registry.json", [f.model_dump(mode="json") for f in files])
     save(
-        folder / "ages.json",
+        folder / "audit.json",
         {
-            "evaluated_at": "2026-01-08T00:00:00Z",
-            "files": [
-                {
-                    "name": "direct",
-                    "version": "1",
-                    "filename": "direct.whl",
-                    "uploaded": "2026-01-01T00:00:00Z",
-                    "role": "direct",
-                    "registry_sha256": "c" * 64,
-                    "eligible": True,
-                }
-            ],
+            "queried_at": clock.isoformat(),
+            "osv": {f"{s.name}=={s.version}": list[str]() for s in selections},
         },
     )
-    save(
-        folder / "registry.json",
-        [
-            {
-                "filename": "direct.whl",
-                "upload_time_iso_8601": "2026-01-01T00:00:00Z",
-                "digests": {"sha256": "c" * 64},
-            }
-        ],
-    )
-    save(folder / "audit.json", {"queried_at": "2026-01-08T00:00:00Z", "osv": {"direct==1": []}})
 
 
 def _install_evidence(folder: Path, *, row: InstallationRow, artifact: str, python: str) -> None:
@@ -323,8 +345,10 @@ def _install_evidence(folder: Path, *, row: InstallationRow, artifact: str, pyth
     if "ontology" in row.extras:
         origins["pyshacl"] = site + "/pyshacl/__init__.py"
     save(folder / "origins.json", origins)
+    affected = "documents" in row.extras or "documents-specialty" in row.extras
     _ = (folder / "freeze.txt").write_text(
         f"domain-kernel @ file://<workspace>/{artifact}\ndirect==1\n"
+        + ("pillow==13.1.0\n" if affected else "")
     )
     _ = (folder / "check.txt").write_text("All installed packages are compatible\n")
     inventory = Inventory.model_validate_json((folder / "inventory.json").read_bytes())
@@ -333,7 +357,13 @@ def _install_evidence(folder: Path, *, row: InstallationRow, artifact: str, pyth
     tools = HarnessTools.expected(row=row, inventory=inventory)
     if row.tests:
         save(folder / "harness.json", tools.model_dump())
-    steps = expected_commands(row=row, artifact=artifact, inventory=inventory, tools=tools)
+    steps = expected_commands(
+        row=row,
+        artifact=artifact,
+        inventory=inventory,
+        tools=tools,
+        started=_START if affected else datetime(2026, 1, 8, tzinfo=UTC),
+    )
     tags = [
         process_tag(step[1:], site=inventory.site)
         for step in steps[7:]
@@ -1049,4 +1079,277 @@ def test_hidden_prerequisite_failure(tmp_path: Path, filename: str, reason: str)
     result.evidence[filename] = hashlib.sha256(raw.read_bytes()).hexdigest()
     save(folder / "result.json", result.model_dump())
     with pytest.raises(ValueError, match=reason):
+        _check_reports(tmp_path)
+
+
+_PILLOW = Selection(
+    name="pillow",
+    version="13.1.0",
+    role="transitive",
+    filename="pillow-13.1.0-cp313-cp313-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+)
+_UPLOAD = datetime.fromisoformat("2027-01-02T09:48:01.754247Z")
+_FILE = audit.RegistryFile.model_validate(
+    {
+        "filename": _PILLOW.filename,
+        "upload_time_iso_8601": _UPLOAD,
+        "digests": {"sha256": "1c15209a9b4597e39a83f3a125ffc84cb093b616e34ecd219cd42a37b250e626"},
+        "yanked": False,
+    }
+)
+_GET = "DEBUG Sending fresh GET request for: https://files.pythonhosted.org/packages/ab/cd/"
+_PILLOW314 = _PILLOW.model_copy(update={"filename": _PILLOW.filename.replace("cp313", "cp314")})
+_FILE314 = audit.RegistryFile(
+    filename=_PILLOW314.filename,
+    upload_time_iso_8601=datetime.fromisoformat("2027-01-02T09:48:23.379682Z"),
+    digests={"sha256": "97465538775f73884e695ea5c8ced4bbd7326ca4b54ba693d3f1079a60664f98"},
+    yanked=False,
+)
+_START = datetime(2027, 1, 2, 10, tzinfo=UTC)
+_STOP = datetime(2027, 1, 9, 9, 50, tzinfo=UTC)
+
+
+class _Artifact(BaseModel):
+    url: str
+    hash: str
+    uploaded: datetime = Field(alias="upload-time")
+
+
+class _Package(BaseModel):
+    name: str
+    version: str
+    wheels: tuple[_Artifact, ...] = ()
+    sdist: _Artifact | None = None
+
+
+def test_pillow_locked_artifacts() -> None:
+    lock = tomllib.loads((ROOT / "uv.lock").read_text())
+    packages = TypeAdapter(list[_Package]).validate_python(lock["package"])
+    (package,) = [pkg for pkg in packages if pkg.name == "pillow"]
+    assert package.version == "13.1.0"
+    assert lock["options"]["exclude-newer-span"] == "P7D"
+    assert lock["options"]["exclude-newer-package"] == {"pillow": "2027-01-02T09:49:29.431Z"}
+    files = (ROOT / "development/consumer_install/pillow-13.1.0.txt").read_bytes()
+    assert (
+        hashlib.sha256(files).hexdigest()
+        == "e692e923408fd652e9754d8c8c76244463fee55096de254ea1d20225cdd1bafe"
+    )
+    approved = {
+        name: (digest, datetime.fromisoformat(uploaded))
+        for name, digest, uploaded in (line.split() for line in files.decode().splitlines())
+    }
+    assert package.sdist is not None
+    selected = [package.sdist, *package.wheels]
+    assert len(selected) == len(approved)
+    for artifact in selected:
+        digest, uploaded = approved.pop(artifact.url.rsplit("/", 1)[1])
+        assert artifact.hash == "sha256:" + digest
+        assert artifact.uploaded == uploaded.replace(
+            microsecond=uploaded.microsecond // 1000 * 1000
+        )
+    assert not approved
+    assert datetime.now(UTC) < datetime.fromisoformat("2027-01-09T09:49:29.430889Z"), (
+        "Remove the #168 cutoff and allowlist, refresh the lock and rerun ordinary checks"
+    )
+
+
+def test_pillow_file_authorization() -> None:
+    def decision(
+        selection: Selection = _PILLOW,
+        file: audit.RegistryFile = _FILE,
+        clock: datetime = _START,
+        profile: str = "documents",
+        now: datetime = _START,
+    ) -> dict[str, object]:
+        return AdvisoryAudit.ages(
+            selections=(selection,), files=(file,), clock=clock, profile=profile, now=now
+        )[0]
+
+    assert decision()["early"] is True
+    assert decision()["eligible"] is True
+    boundary = _UPLOAD + timedelta(days=7)
+    assert decision(clock=boundary, now=boundary)["early"] is False
+    assert decision(clock=boundary, now=boundary)["eligible"] is True
+    assert decision(now=_STOP)["eligible"] is False
+    assert decision(now=boundary)["eligible"] is False
+    assert decision(clock=_UPLOAD - timedelta(seconds=1))["eligible"] is False
+    assert decision(profile="core-wheel")["eligible"] is False
+    for changes in (
+        {"name": "other"},
+        {"version": "13.0.0"},
+        {"filename": "other.whl"},
+        {"role": "build"},
+        {"role": "direct"},
+    ):
+        assert decision(selection=_PILLOW.model_copy(update=changes))["eligible"] is False
+    for changes in (
+        {"filename": "other.whl"},
+        {"digests": {"sha256": "a" * 64}},
+        {"yanked": True},
+        {"yanked": None},
+        {"upload_time_iso_8601": None},
+        {"upload_time_iso_8601": _UPLOAD - timedelta(days=8)},
+        {"upload_time_iso_8601": _UPLOAD + timedelta(microseconds=1)},
+    ):
+        assert decision(file=_FILE.model_copy(update=changes))["eligible"] is False
+    mixed = AdvisoryAudit.ages(
+        selections=(_PILLOW, _PILLOW.model_copy(update={"name": "other"})),
+        files=(_FILE, _FILE),
+        clock=_START,
+        profile="combined",
+        now=_START,
+    )
+    assert [entry["eligible"] for entry in mixed] == [True, False]
+
+
+def test_pillow_resolver_evidence(tmp_path: Path) -> None:
+    row = next(r for r in ConsumerMatrix.rows() if r.name == "documents")
+    _policy_evidence(tmp_path, python="3.13", artifact="sdk.whl", row=row)
+    inventory = Inventory.model_validate_json((tmp_path / "inventory.json").read_bytes())
+    log = (tmp_path / "resolver.log").read_text()
+    suffix = ", pillow: 2027-01-02T09:49:29.431Z"
+
+    def verify(text: str) -> None:
+        ResolverLog.verify_install(
+            log=text, inventory=inventory, row=row, artifact="sdk.whl", interval=(_START, _START)
+        )
+
+    verify(log)
+    for wrong in ("", suffix + ", other: 2027-01-02T09:49:29.431Z", suffix.replace("431", "432")):
+        with pytest.raises(ValueError, match="cutoff"):
+            verify(log.replace(suffix, wrong))
+    tools = HarnessTools.expected(row=row, inventory=inventory)
+    for clock, expected in ((_START, True), (_STOP, False)):
+        commands = expected_commands(
+            row=row, artifact="sdk.whl", inventory=inventory, tools=tools, started=clock
+        )
+        assert ("--exclude-newer-package" in commands[3]) is expected
+        assert all("--exclude-newer-package" not in step for step in commands[4:])
+
+
+def test_strict_audit_reconciliation(tmp_path: Path) -> None:
+    _reports(tmp_path)
+    folder = tmp_path / "3.13/documents"
+    result = RowResult.model_validate_json((folder / "result.json").read_bytes())
+    path = folder / "audit.json"
+    original = TypeAdapter(dict[str, object]).validate_json(path.read_bytes())
+    for legacy in (
+        {},
+        {"exception": None},
+        {
+            "exception": {
+                "advisory": "GHSA-rr9w-vmjp-9cg9",
+                "reviewed": "2026-12-22T00:45:13.627279936Z",
+                "latest": "13.0.0",
+                "expires": "2027-01-30T00:00:00Z",
+            }
+        },
+    ):
+        for finding in ("GHSA-rr9w-vmjp-9cg9", "GHSA-control", ""):
+            if not legacy and not finding:
+                continue
+            osv = TypeAdapter(dict[str, list[str]]).validate_python(original["osv"])
+            if finding:
+                osv["pillow==13.1.0" if finding.endswith("9cg9") else "direct==1"] = [finding]
+            save(path, {**original, "osv": osv, **legacy})
+            result.evidence[path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
+            save(folder / "result.json", result.model_dump())
+            with pytest.raises(ValueError, match=r"Unresolved dependency finding|extra_forbidden"):
+                _check_reports(tmp_path)
+
+
+def test_strict_runner_findings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    advisory = "GHSA-rr9w-vmjp-9cg9"
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setenv("GITHUB_SHA", "revision")
+    monkeypatch.setenv("DK_PR173_PILLOW", advisory)
+    row = next(r for r in ConsumerMatrix.rows() if r.name == "documents")
+    candidate = runner.Candidate(
+        wheel=tmp_path / "sdk.whl",
+        source=tmp_path / "sdk.tar.gz",
+        digests=_DIGESTS,
+        revision="revision",
+    )
+    _policy_evidence(tmp_path, python="3.13", artifact="sdk.whl", row=row)
+    inventory = Inventory.model_validate_json((tmp_path / "inventory.json").read_bytes())
+    selections = (_PILLOW.model_copy(update={"version": "13.0.0"}),)
+    for finding in (advisory, "GHSA-control", "clean"):
+        output = tmp_path / finding
+        findings = {"pillow==13.0.0": [] if finding == "clean" else [finding]}
+
+        def install(*, output: Path, **_kwargs: object) -> None:
+            _ = shutil.copyfile(tmp_path / "resolver.log", output / "resolver.log")
+
+        with (
+            patch.object(IndependentInstaller, "install_row", side_effect=install),
+            patch.object(Inventory, "capture", return_value=inventory),
+            patch.object(Inventory, "compare", return_value=(set(), {})),
+            patch.object(ResolverLog, "selections", return_value=selections),
+            patch.object(AdvisoryAudit, "registry", return_value=(_FILE,)),
+            patch.object(AdvisoryAudit, "check", return_value=findings),
+            patch.object(Harness, "pristine"),
+            patch.object(Harness, "regressions"),
+        ):
+            _ = runner.run(
+                row=row, python=f"3.{sys.version_info.minor}", candidate=candidate, output=output
+            )
+        result = RowResult.model_validate_json((output / "result.json").read_bytes())
+        assert result.checks["advisories"] == ("PASSED" if finding == "clean" else "FAILED")
+        raw = TypeAdapter(dict[str, object]).validate_json((output / "audit.json").read_bytes())
+        assert raw["osv"] == findings
+        assert "exception" not in raw
+
+
+def test_pillow_report_substitution(tmp_path: Path) -> None:
+    _reports(tmp_path)
+    folder = tmp_path / "3.14/documents"
+    result = RowResult.model_validate_json((folder / "result.json").read_bytes())
+    for name, before, after, reason in (
+        ("registry.json", '"yanked": false', '"yanked": true', "Unverified Pillow"),
+        ("ages.json", '"early": true', '"early": false', "Dependency age"),
+        ("commands.json", "pillow=2027", "other=2027", "command sequence"),
+        ("resolver.log", "pillow: 2027", "other: 2027", "resolver cutoff"),
+    ):
+        path = folder / name
+        original = path.read_text()
+        changed = original.replace(before, after)
+        assert changed != original
+        _ = path.write_text(changed)
+        result.evidence[name] = hashlib.sha256(path.read_bytes()).hexdigest()
+        save(folder / "result.json", result.model_dump())
+        with pytest.raises(ValueError, match=reason):
+            _check_reports(tmp_path)
+        _ = path.write_text(original)
+        result.evidence[name] = hashlib.sha256(path.read_bytes()).hexdigest()
+    save(folder / "result.json", result.model_dump())
+    _check_reports(tmp_path)
+
+
+@pytest.mark.parametrize("case", ["download", "interpreter", "missing", "ambiguous"])
+def test_pillow_installed_file(tmp_path: Path, case: str) -> None:
+    _reports(tmp_path)
+    folder = tmp_path / "3.14/documents"
+    result = RowResult.model_validate_json((folder / "result.json").read_bytes())
+    path = folder / "resolver.log"
+    log = path.read_text()
+    download = f"{_GET}{_PILLOW314.filename}\n"
+    assert log.count(download) == 1
+    if case in {"download", "interpreter"}:
+        for name in ("registry.json", "ages.json"):
+            raw = (tmp_path / "3.13/documents" / name).read_bytes()
+            _ = (folder / name).write_bytes(raw)
+            result.evidence[name] = hashlib.sha256(raw).hexdigest()
+        log = log.replace(_PILLOW314.filename, _PILLOW.filename)
+        if case == "download":
+            log = log.replace(f"{_GET}{_PILLOW.filename}\n", download)
+    elif case == "missing":
+        log = log.replace(download, "")
+    else:
+        log = log.replace(download, download + f"{_GET}{_PILLOW.filename}\n")
+    _ = path.write_text(log)
+    result.evidence[path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
+    save(folder / "result.json", result.model_dump())
+    with pytest.raises(
+        ValueError, match="Pillow interpreter" if case == "interpreter" else "Pillow download"
+    ):
         _check_reports(tmp_path)

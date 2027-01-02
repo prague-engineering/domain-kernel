@@ -12,9 +12,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import unquote, urlsplit
 
-from packaging.utils import canonicalize_name
+from packaging.utils import canonicalize_name, parse_wheel_filename
 from pydantic import BaseModel, TypeAdapter
 
+from development.consumer_install import pillow
 from development.consumer_install.matrix import EXTRAS, ROOT, UV_VERSION, project_metadata
 from development.consumer_install.policy import DependencyPolicy, Distribution
 
@@ -199,17 +200,39 @@ class ResolverLog:
         ):
             raise ValueError("Unexpected resolver build path for SDK artifact")
         cutoffs = records("DEBUG Solving with exclude-newer: global: ")
-        if not cutoffs or records("DEBUG Solving with installed Python version: ") != [
-            inventory.python
-        ] * len(cutoffs):
+        if (
+            len(cutoffs) != len(records("DEBUG Solving with exclude-newer:"))
+            or not cutoffs
+            or records("DEBUG Solving with installed Python version: ")
+            != [inventory.python] * len(cutoffs)
+        ):
             raise ValueError("Missing or inconsistent resolver environment")
         started, audited = interval
         if started.tzinfo is None or audited.tzinfo is None:
             raise ValueError("Missing timezone on resolver evidence")
+        suffix = (
+            f", pillow: {pillow.CUTOFF}" if pillow.cutoff(profile=row.name, started=started) else ""
+        )
         for value in cutoffs:
-            resolved = datetime.fromisoformat(value) + timedelta(days=7)
+            global_cutoff, sep, overrides = value.partition(",")
+            if sep + overrides != suffix:
+                raise ValueError("Unexpected resolver cutoff")
+            resolved = datetime.fromisoformat(global_cutoff) + timedelta(days=7)
             if resolved.tzinfo is None or not started <= resolved <= audited:
                 raise ValueError("Inconsistent resolver cutoff")
+
+    @classmethod
+    def installed(
+        cls, *, log: str, inventory: Inventory, direct: set[str]
+    ) -> tuple[Selection, ...]:
+        """Bind the final runtime selection to the observed target and private-cache fetch."""
+        selections = cls.selections(
+            log=log, runtime={k: v.version for k, v in inventory.indexed.items()}, direct=direct
+        )
+        for item in selections:
+            if item.name == "pillow" and item.version == "13.1.0" and item.role != "build":
+                _verify_pillow_download(log=log, inventory=inventory, filename=item.filename)
+        return selections
 
     @staticmethod
     def selections(*, log: str, runtime: dict[str, str], direct: set[str]) -> tuple[Selection, ...]:
@@ -238,6 +261,38 @@ class ResolverLog:
             name, version = key.split("==")
             result.append(Selection(name=name, version=version, filename=filename, role=role))
         return tuple(result)
+
+
+def _verify_pillow_download(*, log: str, inventory: Inventory, filename: str) -> None:
+    """Check the final fetch separately from metadata and discarded resolver candidates."""
+    # Pinned uv may fetch a source archive while solving to build its metadata.
+    # Wheels with PyPI metadata are fetched after resolution in our empty cache.
+    if filename.endswith(".whl"):
+        phases = list(
+            re.finditer(r"^(Resolved|Prepared|Installed) \d+ packages? in .+$", log, re.MULTILINE)
+        )
+        if [m[1] for m in phases] != ["Resolved", "Prepared", "Installed"]:
+            raise ValueError("Missing Pillow download phase")
+        log = log[phases[0].end() : phases[1].start()]
+        marker = "DEBUG Identified uncached distribution: pillow==13.1.0"
+        if log.splitlines().count(marker) != 1:
+            raise ValueError("Missing or ambiguous Pillow download plan")
+    downloads: set[str] = set()
+    for match in re.finditer(r"^DEBUG Sending fresh GET request for: (\S+)$", log, re.MULTILINE):
+        url = match[1]
+        name = unquote(urlsplit(url).path.rsplit("/", 1)[-1])
+        if not re.fullmatch(r"pillow-13\.1\.0(?:-.+\.whl|\.tar\.gz)", name):
+            continue
+        if not url.startswith("https://files.pythonhosted.org/packages/"):
+            raise ValueError("Unexpected Pillow download origin")
+        downloads.add(name)
+    if downloads != {filename}:
+        raise ValueError("Inconsistent Pillow download")
+    if filename.endswith(".whl"):
+        interpreter = "cp" + "".join(inventory.python.split(".")[:2])
+        tags = parse_wheel_filename(filename)[3]
+        if not any(tag.interpreter == tag.abi == interpreter for tag in tags):
+            raise ValueError("Incompatible Pillow interpreter")
 
 
 def _build_phases(log: str) -> set[str]:

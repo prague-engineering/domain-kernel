@@ -86,10 +86,8 @@ jobs:
 
   independent:
     name: Independent Python ${{ matrix.python }} (${{ matrix.group }})
-    needs: [candidate, security]
+    needs: candidate
     if: always() && !cancelled() && needs.candidate.result == 'success'
-    env:
-      DK_PR173_PILLOW: ${{ needs.security.outputs.pillow }}
     runs-on: ubuntu-latest
     # Clean Debian userspace with no system JRE. The observer also checks bundled files.
     container: debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
@@ -195,8 +193,6 @@ jobs:
     if: always() && github.event_name != 'schedule'
     name: Quality (Python ${{ matrix.python }})
     needs: [candidate, document_cache, locked, sdk, sdk_report, independent, security]
-    env:
-      DK_PR173_PILLOW: ${{ needs.security.outputs.pillow }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
@@ -619,11 +615,6 @@ jobs:
 
   security:
     name: Dependency security
-    permissions:
-      contents: read
-      pull-requests: read
-    outputs:
-      pillow: ${{ steps.audit.outputs.pillow }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -637,17 +628,7 @@ jobs:
           enable-cache: false
       # Native audit includes all extras and dependency groups without installing them.
       - name: Audit locked dependencies
-        id: audit
-        shell: bash
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
-          HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          GH_TOKEN: >-
-            ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main' ||
-            github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository &&
-            github.head_ref == 'feat/85-discovery-execution-limits') && github.token || '' }}
-        run: bash development/audit_locked.sh
+        run: uv audit --locked
 
   docs:
     if: github.event_name != 'schedule'

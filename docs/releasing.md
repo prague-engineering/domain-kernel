@@ -251,15 +251,21 @@ recorded separately.
 
 `ages.json` gives the UTC evaluation clock,
 file names, registry hashes and timestamps. Compare them with the selected
-PyPI records in `registry.json`. Unknown dates and files younger
-than seven days fail. `audit.json` records dated OSV results for the actual
-runtime and build inventories. Keep failing profiles visible even if core
-passes. An unresolved finding blocks qualification. For #75 only, retain the
-raw result and run `bash development/audit_locked.sh` separately to evaluate
-the [temporary Pillow disposition](evidence/dk1-002-installation.md#temporary-pillow-disposition).
-In affected rows `audit.json` retains both the advisory and its exception.
-Reconciliation checks the exception again against PyPI and OSV. This
-disposition never applies to a release. Do not narrow a runtime
+PyPI records in `registry.json`. Unknown dates fail. Files must be at least seven days old.
+The [#168 amendment](https://github.com/prague-engineering/domain-kernel/issues/168#issuecomment-8304494148)
+temporarily admits only [verified Pillow 13.1.0 files](../development/consumer_install/pillow-13.1.0.txt)
+in affected document installations. Each file returns to ordinary checks at
+168 hours. An early report cannot be replayed after that point. The hard stop
+is January 9, 2027 at 09:50 UTC. `audit.json` records dated OSV results for
+runtime and build inventories. Any unresolved finding blocks qualification.
+
+Keep #168 open. At January 9, 2027 09:49:29.430889 UTC, remove the static
+Pillow cutoff from `pyproject.toml` so it cannot exclude future upgrades.
+Regenerate the lock with uv and retire the list, temporary checks and
+installer arguments together. Review the cleanup and confirm ordinary
+age checks, strict audits and all fresh rows on main before closing #168.
+
+Do not narrow a runtime
 constraint without a reproducer. The existing `soupsieve>=4.0.0` minimum
 covers Beautiful Soup dependencies of Docling and notebook conversion
 ([GHSA-mmhr-3c5m-f64f](https://github.com/advisories/GHSA-mmhr-3c5m-f64f),

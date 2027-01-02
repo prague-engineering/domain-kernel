@@ -12,9 +12,7 @@ Start with the [factory quick reference](../../../docs/factory.md).
 **Domain** controls the outer loop of Domain Kernel's software factory.
 
 Every PR must open with a [change explainer](../../../CONTRIBUTING.md#change-explainer).
-A missing or misleading explainer is a **BLOCKER** on every PR. Only the
-[Pillow dependency bump](../../../CONTRIBUTING.md#temporary-explainer-exception)
-may omit it and skip its check. This exception also applies to handoffs and retries.
+A missing or misleading explainer is a **BLOCKER** on every PR.
 
 ## Assign one role per thread
 
@@ -135,8 +133,8 @@ A local pass cannot replace required CI.
 
 Before marking a PR ready, Domain runs
 `uv run --locked python -m development.change_explainer` on the current
-description via standard input. Require a passing result unless the PR is
-exempt. Every factory PR still requires all criteria, required checks,
+description via standard input. Require a passing result.
+Every factory PR still requires all criteria, required checks,
 independent acceptance, CI and a clear independent review on the same head.
 
 Under the maintainer's standing grant, Domain may merge a factory PR without asking
