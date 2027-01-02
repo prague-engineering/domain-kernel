@@ -103,14 +103,19 @@ class _Case:
         )
 
 
+@pytest.fixture
+def identity() -> tuple[str, str]:
+    return "orders", "1"
+
+
 @pytest_asyncio.fixture
 async def case(
-    database_backend: DatabaseBackend, request: pytest.FixtureRequest
+    database_backend: DatabaseBackend, request: pytest.FixtureRequest, identity: tuple[str, str]
 ) -> AsyncIterator[_Case]:
     reader = _Reader(
         dk.PipelineDescriptor(
-            name="orders",
-            version="1",
+            name=identity[0],
+            version=identity[1],
             kinds=(dk.DefinitionKind.CONCEPT,),
             reinvocation_safety=getattr(request, "param", dk.ReinvocationSafety.SAFE),
         )
@@ -154,6 +159,7 @@ async def test_repeat_preflight(case: _Case) -> None:
     assert len(case.reader.calls) == _TWO_ENTRIES
 
 
+@pytest.mark.parametrize("identity", [("orders", "1"), ("Warehouse Reader", "1")])
 async def test_repeat_refusals(case: _Case, database_backend: DatabaseBackend) -> None:
     plan = await case.plan()
     model = await case.reopen()
@@ -183,12 +189,21 @@ async def test_repeat_refusals(case: _Case, database_backend: DatabaseBackend) -
 
 
 @pytest.mark.parametrize("choice", [_ACCEPT, _VERIFIED])
+@pytest.mark.parametrize(
+    ("identity", "redacted"),
+    [(("orders", "1"), False), (("Warehouse Reader", "1"), True), (("orders", "release 1"), True)],
+)
 async def test_authorized_repeat(
-    case: _Case, database_backend: DatabaseBackend, choice: dk.RecoveryDisposition
+    case: _Case,
+    database_backend: DatabaseBackend,
+    choice: dk.RecoveryDisposition,
+    *,
+    redacted: bool,
 ) -> None:
     plan = await case.plan()
     model = await case.reopen()
     (first,) = (await model.get_discovery_history(run_id=plan.run_id)).invocations
+    assert first.descriptor == (None if redacted else case.reader.descriptor)
     receipt = await case.decide(plan, choice)
     assert len(case.reader.calls) == 1
     result = await model.resume_discovery(run_id=plan.run_id)
@@ -205,6 +220,8 @@ async def test_authorized_repeat(
         for item in history.recovery
     )
     assert previous == first
+    assert current.descriptor == first.descriptor
+    assert current.strategy == first.strategy
     assert previous.outcome == "failed"
     assert current.predecessor_id == first.id
     assert current.id == repeated.manifest.invocation_id
@@ -212,6 +229,8 @@ async def test_authorized_repeat(
     assert history.recovery_decisions == (replace(receipt, consumed=True),)
     async with database_backend.factory()() as tx, tx.begin(read_only=True):
         run = await tx.discovery_runs.get(scope=model.scope, run_id=result.id)
+        assert run.ledger
+        assert tuple(row.header for row in run.ledger.invocations) == (previous, current)
         (admission,) = run.admissions
         submission = admission.frame.submission
         assert submission

@@ -30,6 +30,7 @@ if TYPE_CHECKING:
     from domain_kernel.discovery.application.services.execution_writer import ExecutionWriter
     from domain_kernel.discovery.application.services.proposal_service import ProposalService
     from domain_kernel.discovery.domain.snapshots.extraction_intent import ExtractionIntent
+    from domain_kernel.discovery.domain.value_objects.pipeline_descriptor import PipelineDescriptor
     from domain_kernel.discovery.domain.value_objects.proposal_submission import ProposalSubmission
     from domain_kernel.discovery.domain.value_objects.recovery_receipt import RecoveryReceipt
     from domain_kernel.discovery.domain.value_objects.reported_usage import ReportedUsage
@@ -108,7 +109,13 @@ class ReaderRecorder:
             )
         )
 
-    def _custom_grant(self, *, owner: ProposalService) -> RecoveryReceipt | None:
+    def _custom_grant(
+        self,
+        *,
+        invocation_id: StrategyInvocationId,
+        strategy: str,
+        public_descriptor: PipelineDescriptor | None,
+    ) -> RecoveryReceipt | None:
         """Check both declarations, the exact new invocation and one independent decision."""
         ledger = self.writer.ledger
         for row in reversed(ledger.invocations):
@@ -124,9 +131,10 @@ class ReaderRecorder:
             if (
                 prior.id != self.writer.current.header.id
                 or not prior.declares_safe
-                or owner.scope.descriptor != prior.descriptor
+                or prior.strategy != strategy
+                or prior.descriptor != public_descriptor
                 or prior.policy != self.writer.profile.identity
-                or owner.scope.manifest.invocation_id.value != plan.planned_attempt_id
+                or invocation_id.value != plan.planned_attempt_id
                 or receipt is None
                 or receipt.disposition
                 not in (
@@ -156,7 +164,18 @@ class ReaderRecorder:
         ):
             raise AdmissionService.refusal()
         rows = writer.ledger.invocations
-        grant = self._custom_grant(owner=owner)
+        strategy = writer.key.fingerprint("strategy", RecordCodec.to_value(value=descriptor))
+        public_descriptor = (
+            descriptor
+            if AttemptPolicy.identifier(descriptor.name) is not None
+            and AttemptPolicy.identifier(descriptor.version) is not None
+            else None
+        )
+        grant = self._custom_grant(
+            invocation_id=manifest.invocation_id,
+            strategy=strategy,
+            public_descriptor=public_descriptor,
+        )
         if self.entered != (grant is not None):
             raise AdmissionService.refusal()
         started = monotonic()
@@ -171,15 +190,8 @@ class ReaderRecorder:
                     id=manifest.invocation_id,
                     run_id=manifest.run_id,
                     predecessor_id=rows[-1].header.id if rows else None,
-                    strategy=writer.key.fingerprint(
-                        "strategy", RecordCodec.to_value(value=descriptor)
-                    ),
-                    descriptor=(
-                        descriptor
-                        if AttemptPolicy.identifier(descriptor.name) is not None
-                        and AttemptPolicy.identifier(descriptor.version) is not None
-                        else None
-                    ),
+                    strategy=strategy,
+                    descriptor=public_descriptor,
                     boundary="custom",
                     declaration=descriptor.reinvocation_safety,
                     declaration_source="absent"
