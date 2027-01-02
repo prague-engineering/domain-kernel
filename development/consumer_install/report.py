@@ -12,12 +12,12 @@ from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, Field, TypeAdapter
 
+from development.consumer_install import pillow
 from development.consumer_install.audit import RegistryFile
 from development.consumer_install.installation_evidence import check_installation
 from development.consumer_install.inventory import Inventory, ResolverLog, Selection
 from development.consumer_install.matrix import PYTHONS, ROOT, UV_VERSION, ConsumerMatrix
 from development.consumer_install.measurements import verify_measurements
-from development.consumer_install.pillow import PillowException
 from development.consumer_install.policy import DependencyPolicy
 from development.consumer_install.scenarios import check_controls, installed_cases, require_exact
 
@@ -131,6 +131,7 @@ class _Builds(BaseModel):
 class _FileDate(Selection):
     registry_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
     eligible: Literal[True]
+    early: bool
     uploaded: datetime
 
 
@@ -139,10 +140,9 @@ class _Dates(BaseModel):
     files: tuple[_FileDate, ...]
 
 
-class _Audit(BaseModel):
+class _Audit(BaseModel, extra="forbid"):
     queried_at: datetime
     osv: dict[str, list[str]]
-    exception: PillowException | None = None
 
 
 def _check_audit(
@@ -191,22 +191,27 @@ def _check_audit(
         or audit.osv.keys() != {f"{s.name}=={s.version}" for s in selections}
     ):
         raise ValueError("Incomplete dependency evidence")
-    allowed = PillowException.assess(
-        selections=selections,
-        findings=audit.osv,
-        profile=row.name,
-        revision=result.revision,
-        now=datetime.now(UTC),
-    )
-    if audit.exception != allowed or (any(audit.osv.values()) and allowed is None):
+    if any(audit.osv.values()):
         raise ValueError("Unresolved dependency finding")
-    if not all(
-        DependencyPolicy.eligible(
+    runtime = [s.version for s in selections if s.name == "pillow" and s.role != "build"]
+    if runtime != (["13.1.0"] if row.name in pillow.PROFILES else []):
+        raise ValueError("Unexpected Pillow installation")
+    now = datetime.now(UTC)
+    if audit.queried_at > now:
+        raise ValueError("Future audit evidence")
+    for s, remote in zip(dates.files, registry, strict=True):
+        ordinary = DependencyPolicy.eligible(
             uploaded_at=s.uploaded, evaluated_at=dates.evaluated_at, role=s.role
         )
-        for s in dates.files
-    ):
-        raise ValueError("Dependency age violation")
+        if s.name == "pillow" and s.version == "13.1.0" and not remote.verified(selection=s):
+            raise ValueError("Unverified Pillow artifact")
+        if s.early == ordinary or (
+            not ordinary
+            and not remote.authorized(
+                profile=row.name, selection=s, evaluated=dates.evaluated_at, now=now
+            )
+        ):
+            raise ValueError("Dependency age violation")
 
 
 def reconcile(*, reports: Path, digests: dict[str, str], source: str) -> None:

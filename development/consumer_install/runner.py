@@ -17,7 +17,6 @@ from development.consumer_install.audit import AdvisoryAudit
 from development.consumer_install.harness import Harness
 from development.consumer_install.installer import IndependentInstaller
 from development.consumer_install.inventory import Inventory, ResolverLog
-from development.consumer_install.pillow import PillowException
 from development.consumer_install.report import RowResult, check_evidence, required, save
 
 if TYPE_CHECKING:
@@ -66,7 +65,13 @@ class _Attempt:
         try:
             files = AdvisoryAudit.registry(selections)
             save(self.output / "registry.json", [f.model_dump(mode="json") for f in files])
-            ages = AdvisoryAudit.ages(selections=selections, files=files, clock=clock)
+            ages = AdvisoryAudit.ages(
+                selections=selections,
+                files=files,
+                clock=clock,
+                profile=self.row.name,
+                now=datetime.now(UTC),
+            )
             save(self.output / "ages.json", {"evaluated_at": clock.isoformat(), "files": ages})
             self.result.checks["age"] = (
                 "PASSED" if all(item["eligible"] for item in ages) else "FAILED"
@@ -77,25 +82,7 @@ class _Attempt:
         now = datetime.now(UTC)
         record = {"queried_at": now.isoformat(), "osv": findings}
         save(self.output / "audit.json", record)
-        if any(findings.values()):
-            self.result.checks["advisories"] = "FAILED"
-            exception = PillowException.assess(
-                selections=selections,
-                findings=findings,
-                profile=self.row.name,
-                revision=self.result.revision,
-                now=now,
-            )
-            if exception is None:
-                return
-            save(
-                self.output / "audit.json",
-                {**record, "exception": exception.model_dump(mode="json")},
-            )
-            _ = sys.stderr.write(
-                f"{self.row.name}: {exception.advisory} until {exception.expires}\n"
-            )
-        self.result.checks["advisories"] = "PASSED"
+        self.result.checks["advisories"] = "FAILED" if any(findings.values()) else "PASSED"
 
     def consumers(self, inventory: Inventory) -> None:
         """Always retain evidence of attempted imports and network access."""
@@ -123,6 +110,7 @@ class _Attempt:
             artifact=self.artifact,
             digest=self.result.digests[self.artifact.name],
             output=self.output,
+            started=clock,
         )
         self.result.checks["installation"] = "PASSED"
         inventory = Inventory.capture(installer=self.installer, artifact=self.artifact)

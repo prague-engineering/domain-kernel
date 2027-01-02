@@ -15,6 +15,7 @@ from urllib.parse import unquote, urlsplit
 from packaging.utils import canonicalize_name
 from pydantic import BaseModel, TypeAdapter
 
+from development.consumer_install import pillow
 from development.consumer_install.matrix import EXTRAS, ROOT, UV_VERSION, project_metadata
 from development.consumer_install.policy import DependencyPolicy, Distribution
 
@@ -199,15 +200,24 @@ class ResolverLog:
         ):
             raise ValueError("Unexpected resolver build path for SDK artifact")
         cutoffs = records("DEBUG Solving with exclude-newer: global: ")
-        if not cutoffs or records("DEBUG Solving with installed Python version: ") != [
-            inventory.python
-        ] * len(cutoffs):
+        if (
+            len(cutoffs) != len(records("DEBUG Solving with exclude-newer:"))
+            or not cutoffs
+            or records("DEBUG Solving with installed Python version: ")
+            != [inventory.python] * len(cutoffs)
+        ):
             raise ValueError("Missing or inconsistent resolver environment")
         started, audited = interval
         if started.tzinfo is None or audited.tzinfo is None:
             raise ValueError("Missing timezone on resolver evidence")
+        suffix = (
+            f", pillow: {pillow.CUTOFF}" if pillow.cutoff(profile=row.name, started=started) else ""
+        )
         for value in cutoffs:
-            resolved = datetime.fromisoformat(value) + timedelta(days=7)
+            global_cutoff, sep, overrides = value.partition(",")
+            if sep + overrides != suffix:
+                raise ValueError("Unexpected resolver cutoff")
+            resolved = datetime.fromisoformat(global_cutoff) + timedelta(days=7)
             if resolved.tzinfo is None or not started <= resolved <= audited:
                 raise ValueError("Inconsistent resolver cutoff")
 

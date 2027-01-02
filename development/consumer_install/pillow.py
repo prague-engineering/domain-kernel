@@ -1,23 +1,13 @@
-"""Temporary repository disposition for an unpatched optional document dependency."""
+"""Temporary file-level age authorization under #168, amendment 8304494148."""
 
 from __future__ import annotations
 
-import os
-from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Final
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Final
 
-from pydantic import BaseModel
-
-from development.consumer_install.audit import fetch_metadata
-from development.consumer_install.matrix import project_metadata
-
-if TYPE_CHECKING:
-    from development.consumer_install.inventory import Selection
-
-_ADVISORY: Final = "GHSA-rr9w-vmjp-9cg9"
-_EXPIRES: Final = datetime(2027, 1, 30, tzinfo=UTC)
-_REVIEWED: Final = "2026-12-22T00:45:13.627279936Z"
-_PROFILES: Final = frozenset(
+CUTOFF: Final = "2027-01-02T09:49:29.431Z"  # uv truncates upload times to milliseconds.
+PROFILES: Final = frozenset(
     {
         "documents",
         "documents-specialty",
@@ -27,85 +17,18 @@ _PROFILES: Final = frozenset(
         "combined",
     }
 )
+# PyPI 13.1.0, checked 2027-01-02 10:28:21 UTC. All 61 locked files were non-yanked.
+APPROVED: Final = frozenset(
+    (name, digest, datetime.fromisoformat(upload))
+    for name, digest, upload in (
+        line.split()
+        for line in Path(__file__).with_name("pillow-13.1.0.txt").read_text().splitlines()
+    )
+)
+_LAST: Final = max(upload for _, _, upload in APPROVED) + timedelta(days=7)
+STOP: Final = datetime(2027, 1, 9, 9, 50, tzinfo=UTC)
 
 
-class _Info(BaseModel):
-    version: str
-
-
-class _PyPI(BaseModel):
-    info: _Info
-
-
-class _Range(BaseModel):
-    events: list[dict[str, str]]
-
-
-class _Affected(BaseModel):
-    ranges: list[_Range]
-
-
-class _Record(BaseModel):
-    id: str
-    modified: str
-    affected: list[_Affected]
-    withdrawn: datetime | None = None
-
-
-class PillowException(BaseModel):
-    """Retain the finding, its reviewed OSV revision and the latest registry version."""
-
-    advisory: str
-    reviewed: str
-    latest: str
-    expires: datetime
-
-    @classmethod
-    def assess(
-        cls,
-        *,
-        selections: tuple[Selection, ...],
-        findings: dict[str, list[str]],
-        profile: str,
-        revision: str,
-        now: datetime,
-    ) -> PillowException | None:
-        """Fail closed on any other finding, release, OSV change or expired authorization."""
-        affected = {key: items for key, items in findings.items() if items}
-        authorized = (
-            os.environ.get("GITHUB_ACTIONS") == "true"
-            and os.environ.get("DK_PR173_PILLOW") == _ADVISORY
-            and os.environ.get("GITHUB_SHA") == revision
-        )
-        if (
-            not authorized
-            or now >= _EXPIRES
-            or profile not in _PROFILES
-            or [(s.version, s.role) for s in selections if s.name == "pillow"]
-            != [("13.0.0", "transitive")]
-            or affected != {"pillow==13.0.0": [_ADVISORY]}
-            or project_metadata().version != "0.1.0a1"
-        ):
-            return None
-        release = _PyPI.model_validate_json(
-            fetch_metadata(host="pypi.org", path="/pypi/pillow/json")
-        )
-        record = _Record.model_validate_json(
-            fetch_metadata(host="api.osv.dev", path=f"/v1/vulns/{_ADVISORY}")
-        )
-        # Re-review even a non-fix change to the precise unpatched OSV record.
-        if (
-            release.info.version != "13.0.0"
-            or record.id != _ADVISORY
-            or record.modified != _REVIEWED
-            or record.withdrawn is not None
-            or [e for a in record.affected for r in a.ranges for e in r.events]
-            != [{"introduced": "0"}, {"last_affected": "13.0.0"}]
-        ):
-            return None
-        return cls(
-            advisory=record.id,
-            reviewed=record.modified,
-            latest=release.info.version,
-            expires=_EXPIRES,
-        )
+def cutoff(*, profile: str, started: datetime) -> bool:
+    """Drop the installer argument as soon as the last approved file ages in."""
+    return profile in PROFILES and min(t for _, _, t in APPROVED) <= started < min(_LAST, STOP)
