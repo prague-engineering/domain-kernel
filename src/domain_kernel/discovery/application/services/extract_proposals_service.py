@@ -180,9 +180,12 @@ class ExtractProposalsService(ExtractProposals):
         self._guidance.require_retention(prompt=prompt, enabled=self._settings.retain_guidance)
 
     @override
-    def require_discovery(self) -> None:
-        """Reject gateways that cannot accept structured discovery requests."""
+    def require_discovery(self, *, reinvocation: bool = False) -> None:
+        """Check the selected reader declaration or structured gateway capability."""
         if self._custom is not None:
+            if self._settings.descriptor is None:
+                raise AdmissionService.refusal()
+            self._settings.descriptor.require_compatible(reinvocation=reinvocation)
             return
         gateway = self._settings.gateway
         if (

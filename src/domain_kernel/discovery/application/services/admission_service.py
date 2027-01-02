@@ -194,6 +194,26 @@ class AdmissionService:
                 raise StaleStateError(message="Recover the exact captured admission evidence.")
 
     @staticmethod
+    def reader_key(*, run: DiscoveryRun, key: str) -> str:
+        """Follow only consumed reader decisions from the exact consolidation key."""
+        ledger = run.ledger
+        if ledger is None or not ledger.decisions:
+            return key
+        for index, row in enumerate(ledger.invocations):
+            if row.key != key or row.header.boundary != "custom":
+                continue
+            choice = ledger.decision(previous=row.header.id.value)
+            if choice is None or not choice.consumed:
+                break
+            key = choice.plan.planned_attempt_id
+            if index + 1 >= len(ledger.invocations):
+                raise AdmissionService.refusal()
+            successor = ledger.invocations[index + 1]
+            if successor.key != key or successor.header.id.value != key:
+                raise AdmissionService.refusal()
+        return key
+
+    @staticmethod
     def _invocation(
         *,
         run: DiscoveryRun,
@@ -204,6 +224,7 @@ class AdmissionService:
     ) -> StrategyInvocationId:
         """Recover the issuance owner even if the resumed extraction has a new draft ID."""
         if run.ledger is not None:
+            key = AdmissionService.reader_key(run=run, key=key)
             for record in run.ledger.invocations:
                 if record.key != key:
                     continue

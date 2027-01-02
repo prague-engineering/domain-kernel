@@ -92,9 +92,10 @@ class EvidenceManifestService:
         captures: tuple[AuthorizedCapture, ...],
         context: ContentHash,
         limits: EvidenceReadLimits,
+        planned: str | None = None,
     ) -> EvidenceManifest:
         """Bind exact ordered selections, context and effective allowances to a fresh namespace."""
-        invocation_id = StrategyInvocationId(value=uuid4().hex)
+        invocation_id = StrategyInvocationId(value=planned if planned is not None else uuid4().hex)
         digest = Hashing.hash_json(
             value=(
                 "evidence-manifest-v1",

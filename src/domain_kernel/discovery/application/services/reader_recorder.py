@@ -30,6 +30,7 @@ if TYPE_CHECKING:
     from domain_kernel.discovery.application.services.execution_writer import ExecutionWriter
     from domain_kernel.discovery.application.services.proposal_service import ProposalService
     from domain_kernel.discovery.domain.snapshots.extraction_intent import ExtractionIntent
+    from domain_kernel.discovery.domain.value_objects.pipeline_descriptor import PipelineDescriptor
     from domain_kernel.discovery.domain.value_objects.proposal_submission import ProposalSubmission
     from domain_kernel.discovery.domain.value_objects.recovery_receipt import RecoveryReceipt
     from domain_kernel.discovery.domain.value_objects.reported_usage import ReportedUsage
@@ -49,7 +50,7 @@ class ReaderRecorder:
     def entered(self) -> bool:
         """A missing entry is distinct from a reader that returned nothing."""
         rows = self.writer.ledger.invocations
-        return bool(rows and rows[-1].key == self.writer.extraction.invocation.idempotency_key)
+        return bool(rows and rows[-1].key == self.writer.reader_key)
 
     async def compact(self, *, intent: ExtractionIntent) -> None:
         """Recover exactly the same ordered evidence issuance across worker takeover."""
@@ -108,7 +109,13 @@ class ReaderRecorder:
             )
         )
 
-    def _custom_grant(self, *, owner: ProposalService) -> RecoveryReceipt | None:
+    def _custom_grant(
+        self,
+        *,
+        invocation_id: StrategyInvocationId,
+        strategy: str,
+        public_descriptor: PipelineDescriptor | None,
+    ) -> RecoveryReceipt | None:
         """Check both declarations, the exact new invocation and one independent decision."""
         ledger = self.writer.ledger
         for row in reversed(ledger.invocations):
@@ -122,10 +129,12 @@ class ReaderRecorder:
                 run=self.writer.owner.run, reader=prior, ledger=ledger
             )
             if (
-                not prior.declares_safe
-                or owner.scope.descriptor != prior.descriptor
+                prior.id != self.writer.current.header.id
+                or not prior.declares_safe
+                or prior.strategy != strategy
+                or prior.descriptor != public_descriptor
                 or prior.policy != self.writer.profile.identity
-                or owner.scope.manifest.invocation_id.value != plan.planned_attempt_id
+                or invocation_id.value != plan.planned_attempt_id
                 or receipt is None
                 or receipt.disposition
                 not in (
@@ -147,8 +156,7 @@ class ReaderRecorder:
         manifest = scope.manifest
         descriptor = scope.descriptor
         if (
-            self.entered
-            or manifest.run_id != writer.owner.run.snapshot.id
+            manifest.run_id != writer.owner.run.snapshot.id
             or owner.reader.freeze().context
             != SubmissionService.context(
                 run=writer.owner.run, descriptor=descriptor, approved=scope.context
@@ -156,11 +164,25 @@ class ReaderRecorder:
         ):
             raise AdmissionService.refusal()
         rows = writer.ledger.invocations
-        self.started = monotonic()
+        strategy = writer.key.fingerprint("strategy", RecordCodec.to_value(value=descriptor))
+        public_descriptor = (
+            descriptor
+            if AttemptPolicy.identifier(descriptor.name) is not None
+            and AttemptPolicy.identifier(descriptor.version) is not None
+            else None
+        )
+        grant = self._custom_grant(
+            invocation_id=manifest.invocation_id,
+            strategy=strategy,
+            public_descriptor=public_descriptor,
+        )
+        if self.entered != (grant is not None):
+            raise AdmissionService.refusal()
+        started = monotonic()
         await writer.save(
-            verified=self._custom_grant(owner=owner),
+            verified=grant,
             record=InvocationRecord(
-                key=writer.extraction.invocation.idempotency_key,
+                key=grant.plan.planned_attempt_id if grant else writer.reader_key,
                 issued=(),
                 header=ReaderInvocation(
                     policy=writer.profile.identity,
@@ -168,15 +190,8 @@ class ReaderRecorder:
                     id=manifest.invocation_id,
                     run_id=manifest.run_id,
                     predecessor_id=rows[-1].header.id if rows else None,
-                    strategy=writer.key.fingerprint(
-                        "strategy", RecordCodec.to_value(value=descriptor)
-                    ),
-                    descriptor=(
-                        descriptor
-                        if AttemptPolicy.identifier(descriptor.name) is not None
-                        and AttemptPolicy.identifier(descriptor.version) is not None
-                        else None
-                    ),
+                    strategy=strategy,
+                    descriptor=public_descriptor,
                     boundary="custom",
                     declaration=descriptor.reinvocation_safety,
                     declaration_source="absent"
@@ -189,7 +204,7 @@ class ReaderRecorder:
                 ),
             ),
         )
-
+        self.started = started
         await writer.check_entry(custom=True)
 
     async def returned(self, *, submission: ProposalSubmission) -> None:

@@ -198,6 +198,8 @@ class RunDiscoveryService(RunDiscovery):
             schema=schema,
             revisions=revisions,
         )
+        if run.snapshot.status in _RECOVERABLE:
+            self._require_repeat(run)
         if not run.exact and run.snapshot.status in _IN_FLIGHT:
             return await self._advance(run=run, on_progress=on_progress)
 
@@ -539,10 +541,18 @@ class RunDiscoveryService(RunDiscovery):
             ceiling=int(ledger.profile.limits["discovery.max_output_bytes"].effective or 0),
         )
 
+    def _require_repeat(self, run: DiscoveryRun) -> None:
+        """Check safety before either retry path can resume an unfinished reader."""
+        if run.ledger and run.ledger.invocations and run.sealed is None:
+            prior = run.ledger.invocations[-1].header
+            if prior.boundary == "custom" and prior.outcome != "returned":
+                self._resume_gateway(run=run).require_discovery(reinvocation=True)
+
     def _require_recovery(self, run: DiscoveryRun) -> None:
         """An identical start can reclaim the same unfinished run as resume."""
         if run.sealed is not None or run.admissions or (run.ledger and run.ledger.invocations):
             self._guidance.require_processing(run.snapshot.id.value)
+            self._require_repeat(run)
 
     async def _preflight_resume(
         self, *, run_id: DiscoveryRunId, reply: VerifiedResponse | None

@@ -433,8 +433,16 @@ class ReadEvidenceService:
                 )
         except TimeoutError:
             raise EvidenceReadError(reason=EvidenceReadReason.DEADLINE_EXCEEDED) from None
+        ledger = selections.ledger if isinstance(selections, DiscoveryRun) else None
+        planned = None
+        if ledger and ledger.invocations:
+            prior = ledger.invocations[-1].header
+            decision = ledger.decision(previous=prior.id.value)
+            if prior.boundary == "custom" and decision and not decision.consumed:
+                planned = decision.plan.planned_attempt_id
         del selections
         scope = EvidenceManifestService.manifest(
+            planned=planned,
             run_id=DiscoveryRunId(value=operation.idempotency_key),
             captures=authorized,
             context=Hashing.hash_bytes(content=RecordCodec.encode(value=context)),
