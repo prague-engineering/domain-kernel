@@ -170,9 +170,9 @@ def _check_audit(
         artifact=result.artifact,
         interval=(dates.evaluated_at, audit.queried_at),
     )
-    selections = ResolverLog.selections(
+    selections = ResolverLog.installed(
         log=log,
-        runtime={k: dist.version for k, dist in inventory.indexed.items()},
+        inventory=inventory,
         direct=inventory.direct(extras=result.extras),
     )
     builtin = "Performing direct build for domain-kernel @" in log

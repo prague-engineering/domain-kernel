@@ -277,12 +277,25 @@ def _policy_evidence(folder: Path, *, python: str, artifact: str, row: Installat
         "DEBUG Solving with exclude-newer: global: 2026-01-01T00:00:00Z",
         "DEBUG Selecting: direct==1 [compatible] (direct.whl)",
     ]
+    selected = _PILLOW if python == "3.13" else _PILLOW314
+    registry = _FILE if python == "3.13" else _FILE314
     if affected:
         events[5] = (
             "DEBUG Solving with exclude-newer: global: 2026-12-26T10:00:00Z"
             ", pillow: 2027-01-02T09:49:29.431Z"
         )
-        events.append(f"DEBUG Selecting: pillow==13.1.0 [compatible] ({_PILLOW.filename})")
+        events.extend(
+            (
+                "DEBUG Selecting: pillow==13.0.0 [compatible] (pillow-13.0.0-py3-none-any.whl)",
+                f"{_GET}pillow-13.0.0-py3-none-any.whl",
+                f"DEBUG Selecting: pillow==13.1.0 [compatible] ({selected.filename})",
+                f"{_GET}{selected.filename}.metadata",
+                f"Resolved {len(packages)} packages in 1ms",
+                "DEBUG Identified uncached distribution: pillow==13.1.0",
+                f"{_GET}{selected.filename}",
+                f"Prepared {len(packages)} packages in 1ms",
+            )
+        )
     if source:
         events.extend(
             (
@@ -307,8 +320,8 @@ def _policy_evidence(folder: Path, *, python: str, artifact: str, row: Installat
         upload_time_iso_8601=datetime(2026, 1, 1, tzinfo=UTC),
         digests={"sha256": "c" * 64},
     )
-    selections = (direct, _PILLOW) if affected else (direct,)
-    files = (file, _FILE) if affected else (file,)
+    selections = (direct, selected) if affected else (direct,)
+    files = (file, registry) if affected else (file,)
     ages = AdvisoryAudit.ages(
         selections=selections, files=files, clock=clock, profile=row.name, now=clock
     )
@@ -1084,6 +1097,14 @@ _FILE = audit.RegistryFile.model_validate(
         "yanked": False,
     }
 )
+_GET = "DEBUG Sending fresh GET request for: https://files.pythonhosted.org/packages/ab/cd/"
+_PILLOW314 = _PILLOW.model_copy(update={"filename": _PILLOW.filename.replace("cp313", "cp314")})
+_FILE314 = audit.RegistryFile(
+    filename=_PILLOW314.filename,
+    upload_time_iso_8601=datetime.fromisoformat("2027-01-02T09:48:23.379682Z"),
+    digests={"sha256": "97465538775f73884e695ea5c8ced4bbd7326ca4b54ba693d3f1079a60664f98"},
+    yanked=False,
+)
 _START = datetime(2027, 1, 2, 10, tzinfo=UTC)
 _STOP = datetime(2027, 1, 9, 9, 50, tzinfo=UTC)
 
@@ -1302,3 +1323,33 @@ def test_pillow_report_substitution(tmp_path: Path) -> None:
         result.evidence[name] = hashlib.sha256(path.read_bytes()).hexdigest()
     save(folder / "result.json", result.model_dump())
     _check_reports(tmp_path)
+
+
+@pytest.mark.parametrize("case", ["download", "interpreter", "missing", "ambiguous"])
+def test_pillow_installed_file(tmp_path: Path, case: str) -> None:
+    _reports(tmp_path)
+    folder = tmp_path / "3.14/documents"
+    result = RowResult.model_validate_json((folder / "result.json").read_bytes())
+    path = folder / "resolver.log"
+    log = path.read_text()
+    download = f"{_GET}{_PILLOW314.filename}\n"
+    assert log.count(download) == 1
+    if case in {"download", "interpreter"}:
+        for name in ("registry.json", "ages.json"):
+            raw = (tmp_path / "3.13/documents" / name).read_bytes()
+            _ = (folder / name).write_bytes(raw)
+            result.evidence[name] = hashlib.sha256(raw).hexdigest()
+        log = log.replace(_PILLOW314.filename, _PILLOW.filename)
+        if case == "download":
+            log = log.replace(f"{_GET}{_PILLOW.filename}\n", download)
+    elif case == "missing":
+        log = log.replace(download, "")
+    else:
+        log = log.replace(download, download + f"{_GET}{_PILLOW.filename}\n")
+    _ = path.write_text(log)
+    result.evidence[path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
+    save(folder / "result.json", result.model_dump())
+    with pytest.raises(
+        ValueError, match="Pillow interpreter" if case == "interpreter" else "Pillow download"
+    ):
+        _check_reports(tmp_path)

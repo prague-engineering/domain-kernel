@@ -53,9 +53,7 @@ class _Attempt:
         save(self.output / "lock-diff.json", diff)
         self.result.checks["lock"] = "PASSED"
         log = (self.output / "resolver.log").read_text()
-        selections = ResolverLog.selections(
-            log=log, runtime={k: v.version for k, v in inventory.indexed.items()}, direct=direct
-        )
+        selections = ResolverLog.installed(log=log, inventory=inventory, direct=direct)
         builtin = "Performing direct build for domain-kernel @" in log
         builds = [s.model_dump() for s in selections if s.role == "build"]
         save(self.output / "build.json", {"sdk_builtin_uv_backend": builtin, "registry": builds})
