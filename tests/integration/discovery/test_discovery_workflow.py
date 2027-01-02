@@ -355,7 +355,7 @@ class _Reader:
     async def discover(self, *, request: dk.DiscoveryInput) -> dk.ProposalBatch:
         del request
         self.calls += 1
-        raise AssertionError("Custom execution is unavailable")
+        raise AssertionError("Setup must not invoke the reader")
 
 
 async def test_custom_selection_stays_with_handles(database_backend: DatabaseBackend) -> None:
@@ -386,8 +386,8 @@ async def test_custom_selection_stays_with_handles(database_backend: DatabaseBac
         reopened = await (await client.get_project(name="custom")).get_model(name="local")
         for model in (created, reopened):
             assert vars(model)["_discovery_pipeline"] is reader
-            with pytest.raises(dk.UnsupportedCapabilityError, match="custom discovery"):
-                _ = await model.discover(sources=(source.revision,), idempotency_key="fresh")
+            with pytest.raises(dk.MissingCapabilityError, match="model gateway"):
+                _ = await model.extract_proposals(source_revisions=(source.revision,))
         for safety in (None, *dk.ReinvocationSafety):
             declared = replace(reader.descriptor, reinvocation_safety=safety)
             if safety is dk.ReinvocationSafety.SAFE:
@@ -397,7 +397,8 @@ async def test_custom_selection_stays_with_handles(database_backend: DatabaseBac
                     declared.require_compatible(reinvocation=True)
             assert reader.calls == 0
             assert not (await reopened.list_discovery_runs()).items
-        build.assert_not_called()
+        assert build.call_count == len((created, reopened))
+        build.reset_mock()
         _ = await (await provider.get_project(name="custom")).get_model(name="local")
         build.assert_called_once()
     assert not gateway.requests

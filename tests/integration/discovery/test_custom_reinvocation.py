@@ -1,4 +1,4 @@
-"""Exercise private coordinated recovery while public reader selection remains gated."""
+"""Exercise coordinated recovery through the public reader selection."""
 
 from __future__ import annotations
 
@@ -71,12 +71,7 @@ class _Case:
     source: dk.SourceRevision
 
     async def reopen(self) -> dk.Model:
-        model = await self.project.get_model(name="orders")
-        # Use the private coordinated composition until public execution is enabled.
-        extraction = self.project._extraction(coordinated=True)  # pyright: ignore[reportPrivateUsage]  # noqa: SLF001
-        assert extraction is not None
-        vars(model).update(_extraction=extraction, _discovery_pipeline=None)
-        return model
+        return await self.project.get_model(name="orders")
 
     async def start(self, key: str = "read") -> dk.DiscoveryResult:
         return await (await self.reopen()).discover(

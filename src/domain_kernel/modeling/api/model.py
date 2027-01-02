@@ -96,7 +96,6 @@ from domain_kernel.shared.domain.value_objects.unit_definition import UnitDefini
 from domain_kernel.shared.errors.missing_capability_error import MissingCapabilityError
 from domain_kernel.shared.errors.scope_mismatch_error import ScopeMismatchError
 from domain_kernel.shared.errors.stale_state_error import StaleStateError
-from domain_kernel.shared.errors.unsupported_capability_error import UnsupportedCapabilityError
 from domain_kernel.shared.validators.runtime_type_validation import RuntimeTypeValidation
 from domain_kernel.shared.validators.sequence_validation import SequenceValidation
 from domain_kernel.shared.validators.text_validation import TextValidation
@@ -734,7 +733,7 @@ class Model:
         on_progress: ProgressCallback | None = None,
     ) -> DiscoveryDraft:
         """Extract evidence-backed typed proposals through the client's configured gateway."""
-        if self._extraction is None:
+        if self._extraction is None or self._discovery_pipeline is not None:
             raise MissingCapabilityError(message="Configure a model gateway to extract proposals.")
         for instructions in (additional_instructions, prompt_override):
             if instructions is not None:
@@ -753,15 +752,11 @@ class Model:
         )
 
     def _discovery_workflow(self) -> RunDiscovery:
-        """Bind durable writes to this model and its configured extraction gateway."""
+        """Bind durable writes to this model and its selected discovery reader."""
         from domain_kernel.discovery.application.services.run_discovery_service import (  # noqa: PLC0415 - Load provider schemas only for discovery writes.
             RunDiscoveryService,
         )
 
-        if self._discovery_pipeline is not None:
-            raise UnsupportedCapabilityError(
-                message="Cannot execute custom discovery yet. Select a gateway alone."
-            )
         return RunDiscoveryService(
             scope=self.scope,
             resources=DiscoveryResources(resources=self._resources).discovery,
