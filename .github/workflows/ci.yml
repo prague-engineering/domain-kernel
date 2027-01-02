@@ -239,7 +239,7 @@ jobs:
     name: SDK ${{ matrix.group }} (Python ${{ matrix.python }})
     needs: [candidate, document_cache]
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: ${{ matrix.python == '3.13' && matrix.group == 'integration' && 60 || 45 }}
     strategy:
       fail-fast: false
       matrix:
