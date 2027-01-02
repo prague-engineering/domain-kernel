@@ -35,6 +35,7 @@ from domain_kernel.shared.infrastructure.persistence.repositories import (
 from tests.support.persistence.database_backend import DatabaseBackend
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
     from pathlib import Path
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
@@ -51,10 +52,16 @@ def _invoke(*, actor: str = "editor", key: str | None = "workflow") -> Invocatio
     )
 
 
-async def _matching_requests(*, database_backend: DatabaseBackend) -> list[OperationOutcome]:
+async def _matching_requests(
+    *,
+    database_backend: DatabaseBackend,
+    before_contender: Callable[[], Awaitable[None]] | None = None,
+) -> list[OperationOutcome]:
     invocation = _invoke()
 
     async def request(*, owner: str) -> OperationOutcome:
+        if before_contender is not None and owner != "worker-0":
+            await before_contender()
         factory = database_backend.factory()
         async with factory() as transaction, transaction.begin():
             claim = await transaction.operations.claim(invocation=invocation, owner=owner)
@@ -134,6 +141,12 @@ async def test_busy_contender_finishes_all_sibling_transactions(
     held, released, unblock = asyncio.Event(), asyncio.Event(), asyncio.Event()
     complete = idempotency.SqlAlchemyIdempotencyRepository.complete
 
+    contender_entries: list[bool] = []
+
+    async def enter_contention() -> None:
+        _ = await held.wait()
+        contender_entries.append(held.is_set())
+
     async def hold_uncommitted(
         repository: idempotency.SqlAlchemyIdempotencyRepository,
         *,
@@ -142,6 +155,8 @@ async def test_busy_contender_finishes_all_sibling_transactions(
         outcome: OperationOutcome,
     ) -> None:
         await complete(repository, invocation=invocation, lease=lease, outcome=outcome)
+        # Exercise a handoff slower than the one-second SQLite busy timeout.
+        await asyncio.sleep(1.1)
         held.set()
         try:
             _ = await unblock.wait()
@@ -153,7 +168,10 @@ async def test_busy_contender_finishes_all_sibling_transactions(
         try:
             async with asyncio.timeout(10):
                 with pytest.raises(ExceptionGroup) as failure:
-                    _ = await _matching_requests(database_backend=backend)
+                    _ = await _matching_requests(
+                        database_backend=backend, before_contender=enter_contention
+                    )
+            assert contender_entries == [True] * 5
             assert held.is_set()
             assert released.is_set()
             for error in failure.value.exceptions:
